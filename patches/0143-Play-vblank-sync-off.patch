@@ -1,0 +1,18 @@
+diff --git a/Source/ee/Ee_SubSystem.h b/Source/ee/Ee_SubSystem.h
+--- a/Source/ee/Ee_SubSystem.h
++++ b/Source/ee/Ee_SubSystem.h
+@@ -34,10 +34,12 @@
+ 		//instead of returning after each one (on by default)
+ 		static inline bool g_stayInSlice = true;
+ 		//Threaded VU1: wait (up to 20 ms) for the worker to finish what is queued at each
+-		//vblank start (on by default). Off: the EE goes on preparing the next frame while
++		//vblank start (off by default). Off: the EE goes on preparing the next frame while
+ 		//VU1 works; games that wait for their drawing do it through VIF1 status or GS
+ 		//FINISH/SIGNAL, which still wait for the worker (vu1_vblank_sync)
+-		static inline bool g_vblankVu1Sync = true;
++		//Off by default since 28 Nov 2026: Vita RE4 (VS*, three rounds) steady 4.70-4.82 to 5.14-5.25 game
++		//fps (+9%), the emulation thread 197-202 to 180-183 ms a game frame; PC RE4 identical
++		static inline bool g_vblankVu1Sync = false;
+ 		//Diagnostics (PC runner): EE I/O reads [0] and writes [1] per 16-byte register slot of
+ 		//0x10000000-0x1000FFFF (slot 4096: 0x12000000 GS registers, 4097: anything else)
+ 		static inline bool g_ioCounts = false;

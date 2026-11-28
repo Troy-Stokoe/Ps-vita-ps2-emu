@@ -1361,6 +1361,24 @@ headers and comments. The ideas worth testing are in the brief's "Not done yet" 
   waiting for ring room, and after each pass of the VIF1 DMA channel (`CChannel::m_executed`).
   A held tag record (`vif_merge`) publishes the ones before it. PC: RE4 screenshots identical
   with 8 and 32; SH2 with threaded VU1, every shot common to both runs identical.
+  - **Vita (VB*, three rounds, eboot `pubb`):** VIFqueue 9-10 ms a game frame with any setting;
+    steady fps off 4.78/4.74/4.82, 8: 4.85/4.76/4.82, 32: 4.86/4.71/4.70. No gain: the
+    synchronisation was not where VIFqueue's time goes. **Off.**
+- **The vblank wait for the VU1 worker, again (VS*, three rounds):** `vu1_vblank_sync=0` (the
+  emulation thread no longer waits up to 20 ms at each vblank for the worker to finish what is
+  queued). Steady fps 4.82/4.70/4.77 to **5.25/5.20/5.14 (+9%)**; the emulation thread 197-202
+  to 180-183 ms a game frame (its 27-30 ms "VU1" wait gone; VU1quiet ~7 instead). On 23 Nov it
+  gave nothing because the time moved to waiting for the GS thread, which was the limit then.
+  PC: RE4 screenshots identical; SH2 with threaded VU1 (gameplay to vblank 5300) looks the same,
+  5 of 20 shots differ slightly (values up to 19: a logo fade a moment apart and the
+  time-dependent film grain). Games that wait for their drawing do it through VIF1 status or GS
+  FINISH/SIGNAL, which still wait for the worker. **Off by default since 28 Nov (patch 0143)**;
+  it only matters with `threaded_vu1`.
+- **The IOP on its own thread, again (VT*, three rounds, `iop_batch=8 iop_lag=32`):** on core 2
+  (with the VU1 worker) 3.98-4.06 fps against 4.72-4.80 (-16%: VU1 wait 48-49 ms, VU1quiet
+  15-17, IOPlag 9). On core 3: 4.96/4.95/4.81 against 4.72/4.80/4.74 (+2-5%; the IOP's ~20 ms
+  leave the emulation thread, the VU1 wait grows 27-30 to 34-37). In November it lost 12% on
+  core 3; the emulation thread is now the wall, so moving work off it pays.
 
 ### Suggestions from readers (Reddit, 17 Nov 2026), with their status
 
