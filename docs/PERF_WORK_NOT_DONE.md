@@ -1389,6 +1389,34 @@ headers and comments. The ideas worth testing are in the brief's "Not done yet" 
   12). The three are close to balanced: a gain now needs cuts on all of them, or on the
   read-backs, which hold up both the GS thread and whoever waits for it.
 
+### Targets with stale rows relaid out on the GPU (28 Nov 2026, `stale_relayout`, on)
+
+- **Where the read-backs came from (PC, `--state-breaks`, `--readback-liveness`):** 70% of RE4's
+  read-back pixels were one pattern, about once a game frame. A texture is streamed into page row
+  3 (rows 96-128) of the 512 wide target at 0x310000; the transfer is not whole pages, so the
+  rows are read back first, and since they sit in the middle of the dirty rectangle the whole
+  target goes (asked 96-128, got 0-448: 229,000 pixels). The memory is then used as a 256 wide
+  target: the old target now has stale rows (GS memory newer there), the GPU relayout refused
+  targets with stale rows, so everything came back as uploads. Of the transfer read-back blocks,
+  258,072 of 610,176 were overwritten unread and most of the rest went straight back to the GPU;
+  only 151 of 1,202 transfer read-backs were never read at all (so a lazy skip of whole
+  read-backs would save little).
+- **`stale_relayout`:** a target with stale rows is copied into the new layout on the GPU like
+  any other; its stale pages are not copied and become stale rows of the new target when they
+  land on whole page rows of it (`StaleBandInNew`; also in the "front" partial relayout, where a
+  trimmed target keeps its stale rows shifted). Downloads never write stale rows back to GS
+  memory; `MarkRowsStale` leaves rows that are stale already. General: any game that reuses a
+  render target's memory in another layout after writing textures into part of it.
+- **PC:** RE4 read-back pixels 48.5M to 34.0M (-30%), uploads 31.8M to 19.8M (-38%), screenshots
+  identical; SH2 (threaded, to vblank 5300) never has a target with stale rows: identical.
+- **Vita (VL*, three rounds, ms a game frame):** GS thread download 33-34 to **9**, upload 14-15
+  to ~4 (glReadPixels and the wait 24.4 to 3.1, uploads' GS memory reads 9.2 to 2.1, their GL
+  5.0 to 1.5), GS idle 18-22 to 39-45; steady game fps 5.09/5.19/5.11 to 5.57/5.37/5.17.
+  **On by default.**
+- **Tried and removed:** reading back only the rows a transfer touches and making them stale
+  (one more read-back a frame: 36.6M pixels), and that plus whole-page transfers (pictures
+  changed, 55.8M).
+
 ### Suggestions from readers (Reddit, 17 Nov 2026), with their status
 
 A commenter suggested bypassing the standard GXM driver path, relying on CapUnlocker, an

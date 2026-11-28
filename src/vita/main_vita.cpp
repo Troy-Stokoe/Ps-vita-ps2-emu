@@ -444,7 +444,7 @@ namespace
 		else if(key == "target_pixels_neon") TargetPixels::g_neonColumns = value != 0; //32-bit target pixels moved by NEON per block column (exact; on)
 		else if(key == "target_pixels_prefetch") TargetPixels::g_prefetchBlocks = static_cast<uint32_t>(value); //blocks ahead to prefetch (2)
 		else if(key == "texture_index") CTextureCache::g_indexedLookup = value != 0; //texture cache lookups by key hash (exact; on)
-		else if(key == "stale_relayout") CGSH_Hardware::g_staleRelayout = value != 0; //targets with stale rows copied into a new layout on the GPU, stale rows carried (off until measured)
+		else if(key == "stale_relayout") CGSH_Hardware::g_staleRelayout = value != 0; //targets with stale rows copied into a new layout on the GPU, stale rows carried (on since 28 Nov: GS download 33 to 9 ms a game frame in RE4)
 		else if(key == "block_coherency") CGSH_Hardware::g_blockCoherency = value != 0; //per-block stale/clean target tracking (docs/BLOCK_COHERENCY.md; off)
 		else if(key == "resize_on_gpu") CGSH_Hardware::g_resizeOnGpu = value != 0; //target shrinks and trims copy rows by drawing (exact; on)
 		else if(key == "fast_skin_loop") CGSH_Hardware::g_fastSkinLoop = value != 0; //skinning batch vertices by a loop of their own (exact; on)

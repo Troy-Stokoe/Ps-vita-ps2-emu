@@ -327,7 +327,8 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--no-gpu-upload")) CGSH_Hardware::g_gpuUpload = false; //target uploads with glTexSubImage2D
 		else if(!std::strcmp(argv[i], "--no-texture-index")) CTextureCache::g_indexedLookup = false; //texture cache lookups compare every entry
 		else if(!std::strcmp(argv[i], "--readback-liveness")) CGSH_Hardware::g_readbackLiveness = true; //read-back blocks later read or not
-		else if(!std::strcmp(argv[i], "--stale-relayout")) CGSH_Hardware::g_staleRelayout = true; //targets with stale rows copied into a new layout on the GPU
+		else if(!std::strcmp(argv[i], "--stale-relayout")) CGSH_Hardware::g_staleRelayout = true; //targets with stale rows copied into a new layout on the GPU (the default)
+		else if(!std::strcmp(argv[i], "--no-stale-relayout")) CGSH_Hardware::g_staleRelayout = false;
 		else if(!std::strcmp(argv[i], "--block-coherency")) CGSH_Hardware::g_blockCoherency = true; //per-block stale/clean target tracking
 		else if(!std::strcmp(argv[i], "--no-resize-on-gpu")) CGSH_Hardware::g_resizeOnGpu = false; //shrinks and trims with glCopyTexSubImage2D
 		else if(!std::strcmp(argv[i], "--no-fast-skin-loop")) CGSH_Hardware::g_fastSkinLoop = false; //skinning batches through the generic world loop

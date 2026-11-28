@@ -399,8 +399,10 @@ public:
 	static inline uint64 g_liveNeededBy[16][16] = {}; //reader: 0 texture, 1 CLUT, 2 local copy, 3 local to host, 4 display, 5+ upload (by cause % 10)
 	static inline bool g_blockCoherency = false; //block_coherency (docs/BLOCK_COHERENCY.md)
 	//stale_relayout: a target with stale rows (GS memory newer there) is copied into a new layout on the
-	//GPU too, its stale rows carried over as stale rows of the new target; downloads skip stale rows (off)
-	static inline bool g_staleRelayout = false;
+	//GPU too, its stale rows carried over as stale rows of the new target; downloads skip stale rows (on)
+	//On since 28 Nov 2026: Vita RE4 (VL*, three rounds) GS thread download 33-34 to 9 ms, upload 14-15 to ~4 ms a
+	//game frame, steady 5.09-5.19 to 5.17-5.57 game fps; PC RE4 and SH2 identical
+	static inline bool g_staleRelayout = true;
 	static inline uint64 g_staleRelayoutSkips = 0, g_staleRelayouts = 0;
 	static inline std::map<std::string, std::pair<uint64, uint64>> g_downloadCauses; //host --state-breaks: read-backs by cause and target
 	static inline uint64 g_blockTransfers = 0, g_blockReadBacks = 0, g_blockResolves = 0, g_blockFlattens = 0;
