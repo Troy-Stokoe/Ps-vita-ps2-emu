@@ -1379,6 +1379,15 @@ headers and comments. The ideas worth testing are in the brief's "Not done yet" 
   15-17, IOPlag 9). On core 3: 4.96/4.95/4.81 against 4.72/4.80/4.74 (+2-5%; the IOP's ~20 ms
   leave the emulation thread, the VU1 wait grows 27-30 to 34-37). In November it lost 12% on
   core 3; the emulation thread is now the wall, so moving work off it pays.
+  - **With `vu1_vblank_sync=0` (VC*, three rounds):** inline 5.16/5.18/5.34, core 3
+    5.23/5.21/5.15: no gain. The IOP's ~20 ms leave the emulation thread, which then waits
+    instead (VU1quiet 16-18, GSwait 9-11). **Stays off.**
+- **Where the three threads stand now (VC3_in, ms a game frame, 5.3 game fps):** emulation
+  thread 176 (EE 86, VIFcopy 21, IOP+kernel+io 21, VIFqueue 9, relay 15, waits ~9); VU1 worker
+  187 with 36 idle (native skinning 63, world handler 39, DIRECT 17, unpack 16, VIF commands 9);
+  GS thread 184 with 19 idle (read-back downloads 32, feedWrite 16, uploads 14, retained world
+  12). The three are close to balanced: a gain now needs cuts on all of them, or on the
+  read-backs, which hold up both the GS thread and whoever waits for it.
 
 ### Suggestions from readers (Reddit, 17 Nov 2026), with their status
 
