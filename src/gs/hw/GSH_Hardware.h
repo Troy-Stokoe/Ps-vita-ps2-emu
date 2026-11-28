@@ -383,11 +383,25 @@ public:
 	//reads them before a later read-back replaces them (what a deferred read-back could skip)
 	static inline bool g_readbackLiveness = false;
 	static inline std::vector<uint8> g_liveBlocks; //0 none, else 1 + the read-back's cause
+	//By read-back: the read-back each block came from, and per read-back its cause, blocks and
+	//whether any of them was read (a lazy read-back could skip the ones never read)
+	static inline std::vector<uint32> g_liveEvent;
+	struct LIVE_EVENT
+	{
+		uint8 cause = 0;
+		bool read = false;
+		uint32 blocks = 0;
+	};
+	static inline std::vector<LIVE_EVENT> g_liveEvents;
 	static inline uint64 g_liveDownloaded[16] = {}, g_liveNeeded[16] = {}, g_liveSuperseded[16] = {}, g_liveOverwritten[16] = {};
 	void LivenessDownloaded(uint32 start, uint32 end);
 	void LivenessRead(uint32 start, uint32 size, uint32 reader);
 	static inline uint64 g_liveNeededBy[16][16] = {}; //reader: 0 texture, 1 CLUT, 2 local copy, 3 local to host, 4 display, 5+ upload (by cause % 10)
 	static inline bool g_blockCoherency = false; //block_coherency (docs/BLOCK_COHERENCY.md)
+	//stale_relayout: a target with stale rows (GS memory newer there) is copied into a new layout on the
+	//GPU too, its stale rows carried over as stale rows of the new target; downloads skip stale rows (off)
+	static inline bool g_staleRelayout = false;
+	static inline uint64 g_staleRelayoutSkips = 0, g_staleRelayouts = 0;
 	static inline std::map<std::string, std::pair<uint64, uint64>> g_downloadCauses; //host --state-breaks: read-backs by cause and target
 	static inline uint64 g_blockTransfers = 0, g_blockReadBacks = 0, g_blockResolves = 0, g_blockFlattens = 0;
 	static inline bool g_resizeOnGpu = true;
@@ -535,6 +549,8 @@ private:
 	TARGET* FindTargetContaining(uint32 ptr, uint32 fbw, uint32 psm, uint32 rows, uint32& offsetX, uint32& offsetY);
 	void DeleteTarget(TARGET&);
 	// Same pixel size, inside the new target's memory [start, end): copy instead of a read-back.
+	//stale_relayout: where the old target's stale rows land in the new one (false: not on whole page rows)
+	bool StaleBandInNew(const TARGET& old, const TARGET& target, uint32& newBegin, uint32& newEnd) const;
 	bool CanRelayout(const TARGET& old, const TARGET& target, uint32 start, uint32 end) const;
 	void RelayoutTarget(TARGET& old, TARGET& target);
 public:

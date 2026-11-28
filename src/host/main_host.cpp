@@ -327,6 +327,7 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--no-gpu-upload")) CGSH_Hardware::g_gpuUpload = false; //target uploads with glTexSubImage2D
 		else if(!std::strcmp(argv[i], "--no-texture-index")) CTextureCache::g_indexedLookup = false; //texture cache lookups compare every entry
 		else if(!std::strcmp(argv[i], "--readback-liveness")) CGSH_Hardware::g_readbackLiveness = true; //read-back blocks later read or not
+		else if(!std::strcmp(argv[i], "--stale-relayout")) CGSH_Hardware::g_staleRelayout = true; //targets with stale rows copied into a new layout on the GPU
 		else if(!std::strcmp(argv[i], "--block-coherency")) CGSH_Hardware::g_blockCoherency = true; //per-block stale/clean target tracking
 		else if(!std::strcmp(argv[i], "--no-resize-on-gpu")) CGSH_Hardware::g_resizeOnGpu = false; //shrinks and trims with glCopyTexSubImage2D
 		else if(!std::strcmp(argv[i], "--no-fast-skin-loop")) CGSH_Hardware::g_fastSkinLoop = false; //skinning batches through the generic world loop
@@ -813,6 +814,8 @@ int main(int argc, char** argv)
 			const auto& irq = Iop::CSpuBase::g_irqStats;
 			if(CIopBios::g_callCounting)
 				for(const auto& entry : CIopBios::g_callCounts) std::printf("iopcall %s %u\n", entry.first.c_str(), entry.second);
+			std::printf("stale relayout: relayouts carrying stale rows %llu, downloads skipping stale rows %llu\n", (unsigned long long)CGSH_Hardware::g_staleRelayouts,
+			            (unsigned long long)CGSH_Hardware::g_staleRelayoutSkips);
 			if(g_audioHash) std::printf("audio: %llu samples, hash %016llx\n", (unsigned long long)CAudioHashHandler::samples, (unsigned long long)CAudioHashHandler::hash);
 			std::printf("spu irq: reraises %u ignored %u at_longer_gap %u; hits %u, cleared by read %u, by control %u\n", ad[0], ad[1], ad[2],
 			            irq[0].load() + irq[1].load(), irq[3].load(), irq[4].load());
@@ -843,6 +846,17 @@ int main(int argc, char** argv)
 				if(CGSH_Hardware::g_blockCoherency)
 					std::printf("block coherency: %llu transfers by blocks, %llu blocks read back, %llu stale runs uploaded, %llu targets flattened\n", (unsigned long long)CGSH_Hardware::g_blockTransfers,
 					            (unsigned long long)CGSH_Hardware::g_blockReadBacks, (unsigned long long)CGSH_Hardware::g_blockResolves, (unsigned long long)CGSH_Hardware::g_blockFlattens);
+				if(CGSH_Hardware::g_readbackLiveness)
+				{
+					uint64 events[16] = {}, unread[16] = {}, unreadBlocks[16] = {};
+					for(const auto& e : CGSH_Hardware::g_liveEvents)
+					{
+						events[e.cause]++;
+						if(!e.read) { unread[e.cause]++; unreadBlocks[e.cause] += e.blocks; }
+					}
+					for(unsigned int cause = 0; cause < 16; cause++)
+						if(events[cause]) std::printf("read-backs, cause %u: %llu, never read %llu (%llu blocks)\n", cause, (unsigned long long)events[cause], (unsigned long long)unread[cause], (unsigned long long)unreadBlocks[cause]);
+				}
 				if(CGSH_Hardware::g_readbackLiveness)
 				{
 					for(int cause = 0; cause < 16; cause++)

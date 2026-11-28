@@ -796,7 +796,8 @@ CGSH_Hardware::TARGET* CGSH_Hardware::FindTarget(uint32 fbp, uint32 fbw, uint32 
 		{
 			const TARGET& old = **it;
 			uint32 overlapRows = 0;
-			bool take = (PsmClass(old.psm) == PsmClass(target->psm)) && !old.depthUsed && (old.staleBegin >= old.staleEnd) && (old.validRows != 0) &&
+			bool hasStale = old.staleBegin < old.staleEnd;
+			bool take = (PsmClass(old.psm) == PsmClass(target->psm)) && !old.depthUsed && (!hasStale || g_staleRelayout) && (old.validRows != 0) &&
 			            (old.fbp >= start) && (old.fbp < end) && (old.width == old.fbw * 64) && (target->width == target->fbw * 64);
 			if(take)
 			{
@@ -807,6 +808,15 @@ CGSH_Hardware::TARGET* CGSH_Hardware::FindTarget(uint32 fbp, uint32 fbw, uint32 
 				uint32 rowBytes = std::max<uint32>(surface.pagesPerRow, 1) * 8192;
 				overlapRows = ((end - old.fbp) / rowBytes) << surface.phShift;
 				take = (oldEnd > end) && (((end - old.fbp) % rowBytes) == 0) && (overlapRows != 0) && (overlapRows < old.validRows);
+				if(take && hasStale)
+				{
+					//stale_relayout: stale rows either all in the rows copied (and landing on whole page rows
+					//of the new target) or all in the rows the old target keeps
+					TARGET copied = old;
+					copied.validRows = overlapRows;
+					uint32 bandBegin = 0, bandEnd = 0;
+					take = (old.staleBegin >= overlapRows) || ((old.staleEnd <= overlapRows) && StaleBandInNew(copied, *target, bandBegin, bandEnd));
+				}
 			}
 			if(take)
 			{
@@ -916,6 +926,17 @@ void CGSH_Hardware::TrimTargetFront(TARGET& target, uint32 rows)
 	auto shift = [rows](uint32 value) { return (value > rows) ? value - rows : 0; };
 	target.validRows = shift(target.validRows);
 	target.drawnRows = shift(target.drawnRows);
+	if(target.staleBegin < target.staleEnd)
+	{
+		//stale_relayout: stale rows the target keeps move up with it
+		if(target.staleEnd <= rows)
+			target.staleBegin = target.staleEnd = 0;
+		else
+		{
+			target.staleBegin = shift(target.staleBegin);
+			target.staleEnd -= rows;
+		}
+	}
 	if(target.gpuDirty)
 	{
 		if(target.dirtyY1 <= rows)
@@ -1008,11 +1029,35 @@ void CGSH_Hardware::CopyRegionOnGpu(GLuint texture, uint32 width, uint32 height,
 	DrawCopyQuads(texture, framebuffer, width, height, quad);
 }
 
+bool CGSH_Hardware::StaleBandInNew(const TARGET& old, const TARGET& target, uint32& newBegin, uint32& newEnd) const
+{
+	newBegin = newEnd = 0;
+	if(old.staleBegin >= old.staleEnd) return true;
+	if(!g_staleRelayout) return false;
+	// stale_relayout: the old target's stale rows (whole page rows) land on whole page rows of the new
+	// one; those rows of the new target are stale too (filled from GS memory when used)
+	GS_SURFACE oldSurface, newSurface;
+	oldSurface.Init(old.psm, old.fbp, old.fbw);
+	newSurface.Init(target.psm, target.fbp, target.fbw);
+	if(oldSurface.phShift != newSurface.phShift) return false;
+	uint32 pageH = 1 << oldSurface.phShift;
+	if(((old.staleBegin % pageH) != 0) || ((old.staleEnd % pageH) != 0) || (old.staleEnd > old.validRows)) return false;
+	int32 oldPerRow = std::max<int32>(oldSurface.pagesPerRow, 1), newPerRow = std::max<int32>(newSurface.pagesPerRow, 1);
+	int32 firstPage = (static_cast<int32>(old.fbp) - static_cast<int32>(target.fbp)) / 8192;
+	int32 bandFirst = firstPage + static_cast<int32>(old.staleBegin / pageH) * oldPerRow;
+	int32 bandCount = static_cast<int32>((old.staleEnd - old.staleBegin) / pageH) * oldPerRow;
+	if((bandFirst < 0) || ((bandFirst % newPerRow) != 0) || ((bandCount % newPerRow) != 0)) return false;
+	newBegin = static_cast<uint32>(bandFirst / newPerRow) * pageH;
+	newEnd = newBegin + static_cast<uint32>(bandCount / newPerRow) * pageH;
+	return newEnd <= target.height;
+}
+
 bool CGSH_Hardware::CanRelayout(const TARGET& old, const TARGET& target, uint32 start, uint32 end) const
 {
 	if(PsmClass(old.psm) != PsmClass(target.psm)) return false;
 	if(old.fbp < target.fbp) return false;
-	if(old.staleBegin < old.staleEnd) return false;
+	uint32 bandBegin = 0, bandEnd = 0;
+	if(!StaleBandInNew(old, target, bandBegin, bandEnd)) return false;
 	if(old.flaggedBlocks != 0) return false; //block_coherency: read back (skipping its flagged blocks) instead
 	if(old.validRows == 0) return false;
 	// Everything it holds (its valid rows) must land inside the new target.
@@ -1073,6 +1118,8 @@ void CGSH_Hardware::RelayoutTarget(TARGET& old, TARGET& target)
 	{
 		uint32 sx = (page % oldPerRow) * pageW, sy = (page / oldPerRow) * pageH;
 		uint32 h = std::min(pageH, old.validRows - sy);
+		//stale_relayout: stale pages are not copied (the new target's rows for them are stale)
+		if(g_staleRelayout && (old.staleBegin < old.staleEnd) && (sy < old.staleEnd) && (sy + h > old.staleBegin)) continue;
 		uint32 newPage = static_cast<uint32>(firstPage + static_cast<int32>(page));
 		uint32 dx = (newPage % newPerRow) * pageW, dy = (newPage / newPerRow) * pageH;
 		if((dy >= target.height) || (dx >= target.width) || (sx >= old.width)) continue;
@@ -1098,6 +1145,19 @@ void CGSH_Hardware::RelayoutTarget(TARGET& old, TARGET& target)
 			dirtyX1 = std::max<int32>(dirtyX1, dx + pageW);
 			dirtyY1 = std::max<int32>(dirtyY1, dy + h);
 		}
+	}
+	uint32 bandBegin = 0, bandEnd = 0;
+	if(g_staleRelayout && (old.staleBegin < old.staleEnd) && StaleBandInNew(old, target, bandBegin, bandEnd) && (bandBegin < bandEnd))
+	{
+		bool hasStale = target.staleBegin < target.staleEnd;
+		if(hasStale && ((bandBegin > target.staleEnd) || (bandEnd < target.staleBegin)))
+		{
+			UploadStaleRows(target, target.staleEnd); //one range per target
+			hasStale = false;
+		}
+		target.staleBegin = hasStale ? std::min(target.staleBegin, bandBegin) : bandBegin;
+		target.staleEnd = hasStale ? std::max(target.staleEnd, bandEnd) : bandEnd;
+		g_staleRelayouts++;
 	}
 	if(quads.empty()) return;
 
@@ -1572,6 +1632,8 @@ void CGSH_Hardware::MarkRowsStale(TARGET& target, uint32 rowBegin, uint32 rowEnd
 	// GPU pixels not written back yet cannot be replaced from GS memory later.
 	bool dirtyRows = target.gpuDirty && (target.dirtyY0 < rowEnd) && (rowBegin < target.dirtyY1);
 	bool hasStale = target.staleBegin < target.staleEnd;
+	//stale_relayout: rows already stale (a hole in the dirty rectangle) stay so
+	if(g_staleRelayout && hasStale && (rowBegin >= target.staleBegin) && (rowEnd <= target.staleEnd)) return;
 	if(hasStale && ((rowBegin > target.staleEnd) || (rowEnd < target.staleBegin)))
 	{
 		// One range per target: a separate older one is uploaded now.
@@ -2105,10 +2167,23 @@ void CGSH_Hardware::DownloadTarget(TARGET& target, uint32 rowBegin, uint32 rowEn
 				std::memcpy(keep.back().second.data(), m_pRAM + address, 256);
 			}
 	}
-	if(g_targetPixelBlocks)
-		TargetPixels::Write(m_pRAM, target.psm, target.fbp, target.fbw, x0, y0, width, height, pixels);
+	auto writeRows = [&](uint32 r0, uint32 r1) {
+		if(r0 >= r1) return;
+		const uint32* rows = pixels + (r0 - y0) * width;
+		if(g_targetPixelBlocks)
+			TargetPixels::Write(m_pRAM, target.psm, target.fbp, target.fbw, x0, r0, width, r1 - r0, rows);
+		else
+			TargetPixels::WritePixels(m_pRAM, target.psm, target.fbp, target.fbw, x0, r0, width, r1 - r0, rows, width);
+	};
+	if(g_staleRelayout && (target.staleBegin < target.staleEnd) && (target.staleBegin < y0 + height) && (target.staleEnd > y0))
+	{
+		//stale_relayout: stale rows hold newer bytes in GS memory than on the GPU: not written back
+		writeRows(y0, std::max(y0, target.staleBegin));
+		writeRows(std::min(y0 + height, target.staleEnd), y0 + height);
+		g_staleRelayoutSkips++;
+	}
 	else
-		TargetPixels::WritePixels(m_pRAM, target.psm, target.fbp, target.fbw, x0, y0, width, height, pixels, width);
+		writeRows(y0, y0 + height);
 	for(const auto& [address, bytes] : keep) std::memcpy(m_pRAM + address, bytes.data(), 256);
 	uint32 start = 0, end = 0;
 	RowsToBytes(target, y0, y0 + height, start, end);
@@ -2165,11 +2240,16 @@ bool CGSH_Hardware::DiscardDirtyRows(TARGET& target, uint32 rowBegin, uint32 row
 void CGSH_Hardware::LivenessDownloaded(uint32 start, uint32 end)
 {
 	if(g_liveBlocks.empty()) g_liveBlocks.resize(RAMSIZE / 256, 0);
+	if(g_liveEvent.empty()) g_liveEvent.resize(RAMSIZE / 256, 0);
 	uint32 cause = std::min<uint32>(m_roundTripCause, 15);
+	uint32 event = static_cast<uint32>(g_liveEvents.size());
+	g_liveEvents.push_back({static_cast<uint8>(cause), false, 0});
 	for(uint32 b = start / 256; (b < (end + 255) / 256) && (b < g_liveBlocks.size()); b++)
 	{
 		if(g_liveBlocks[b]) g_liveSuperseded[g_liveBlocks[b] - 1]++;
 		g_liveBlocks[b] = static_cast<uint8>(1 + cause);
+		g_liveEvent[b] = event;
+		g_liveEvents[event].blocks++;
 		g_liveDownloaded[cause]++;
 	}
 }
@@ -2182,6 +2262,7 @@ void CGSH_Hardware::LivenessRead(uint32 start, uint32 size, uint32 reader)
 		if(!g_liveBlocks[b]) continue;
 		g_liveNeeded[g_liveBlocks[b] - 1]++;
 		g_liveNeededBy[g_liveBlocks[b] - 1][reader]++;
+		g_liveEvents[g_liveEvent[b]].read = true;
 		g_liveBlocks[b] = 0;
 	}
 }
