@@ -50,6 +50,7 @@
 #include "ControllerInfo.h"
 #include "MpegHle.h"
 #include "ee/Vif.h"
+#include "iop/IopBios.h"
 #include "Vu1Stats.h"
 #include "Vu1Verify.h"
 #include "Re4Skin.h"
@@ -66,6 +67,29 @@
 
 namespace
 {
+	bool g_audioHash = false;
+	// --audio-hash: takes the mixed samples (never short of buffers) and hashes them
+	class CAudioHashHandler : public CSoundHandler
+	{
+	public:
+		static inline uint64_t hash = 14695981039346656037ULL;
+		static inline uint64_t samples = 0;
+		void Reset() override {}
+		void Write(int16* data, unsigned int count, unsigned int) override
+		{
+			for(unsigned int i = 0; i < count; i++)
+			{
+				hash = (hash ^ static_cast<uint16_t>(data[i])) * 1099511628211ULL;
+			}
+			samples += count;
+			// AUDIO_DUMP=FILE: the samples written out too (16-bit stereo, 48 kHz)
+			static FILE* dump = std::getenv("AUDIO_DUMP") ? std::fopen(std::getenv("AUDIO_DUMP"), "wb") : nullptr;
+			if(dump) std::fwrite(data, sizeof(int16), count, dump);
+		}
+		bool HasFreeBuffers() override { return true; }
+		void RecycleBuffers() override {}
+	};
+
 	bool WritePpm(const std::string& path, const std::vector<uint32_t>& pixels, uint32_t width, uint32_t height)
 	{
 		FILE* file = std::fopen(path.c_str(), "wb");
@@ -321,6 +345,13 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--image-no-copy")) CGSHandler::g_imageNoCopy = true; //DIRECT image data to the GS thread without a copy
 		else if(!std::strcmp(argv[i], "--vif-ring-kb") && (i + 1 < argc)) CVpu::g_asyncRingSize = static_cast<uint32>(std::atoi(argv[++i])) * 1024; //VIF1 ring size (power of 2, >= 128)
 		else if(!std::strcmp(argv[i], "--spu-slow-reads")) Iop::CSubSystem::g_spuSlowCounts = new std::map<uint32, uint64>(); //SPU reads and DMAs that pause the mixer, by address
+		else if(!std::strcmp(argv[i], "--vif-publish-batch") && i + 1 < argc) CVpu::g_publishBatch = std::max(1, std::atoi(argv[++i]));
+		else if(!std::strcmp(argv[i], "--audio-hash")) g_audioHash = true;
+		else if(!std::strcmp(argv[i], "--iop-calls")) CIopBios::g_callCounting = true; //IOP HLE calls and syscalls counted, listed at the end
+		else if(!std::strcmp(argv[i], "--spu-irq-adaptive")) Iop::CSubSystem::g_spuIrqAdaptive = true;
+		else if(!std::strcmp(argv[i], "--no-spu-irq-adaptive")) Iop::CSubSystem::g_spuIrqAdaptive = false;
+		else if(!std::strcmp(argv[i], "--spu-irq-adaptive-max") && i + 1 < argc) Iop::CSubSystem::g_spuIrqAdaptiveMax = std::atoi(argv[++i]);
+		else if(!std::strcmp(argv[i], "--spu-irq-ticks") && i + 1 < argc) Iop::CSubSystem::g_spuIrqCheckDelay = std::atoi(argv[++i]);
 		else if(!std::strcmp(argv[i], "--no-spu-adma-full-fast")) Iop::CSubSystem::g_fastSpuAdmaFull = false;
 		else if(!std::strcmp(argv[i], "--spu-adma-full-fast")) Iop::CSubSystem::g_fastSpuAdmaFull = true; //ADMA into a full input buffer answered without pausing the mixer
 		else if(!std::strcmp(argv[i], "--flush-sites")) CGSH_Hardware::g_flushSites = new std::map<int, uint64>(); //fixed function draws by the FlushBatch call that ended them
@@ -385,6 +416,8 @@ int main(int argc, char** argv)
 	config.interlacedRendering = interlaced;
 	config.frameSkip = frameSkip;
 	config.padFactory = [presses]() { return new CPH_Script(presses); };
+	// --audio-hash: the mixed sound output hashed (FNV-1a over the samples), to check that a timing change keeps it
+	if(g_audioHash) config.soundFactory = []() -> CSoundHandler* { return new CAudioHashHandler(); };
 	if(benchExit)
 	{
 		config.frameHook = [targetFrames](uint64_t frame, uint64_t eeExecuted) {
@@ -773,6 +806,15 @@ int main(int argc, char** argv)
 				for(int m = 0; m < 4; m++)
 					std::printf("reuse DIRECT mode %d: %.1f MB, %.1f MB repeated\n", m, CVpu::g_reuseDirectMode[m][0] / 1048576.0, CVpu::g_reuseDirectMode[m][1] / 1048576.0);
 			if(Re4Skin::g_modelCheck) Re4Skin::PrintModelStats();
+		}
+		{
+			const auto& ad = Iop::CSubSystem::g_spuIrqAdaptStats;
+			const auto& irq = Iop::CSpuBase::g_irqStats;
+			if(CIopBios::g_callCounting)
+				for(const auto& entry : CIopBios::g_callCounts) std::printf("iopcall %s %u\n", entry.first.c_str(), entry.second);
+			if(g_audioHash) std::printf("audio: %llu samples, hash %016llx\n", (unsigned long long)CAudioHashHandler::samples, (unsigned long long)CAudioHashHandler::hash);
+			std::printf("spu irq: reraises %u ignored %u at_longer_gap %u; hits %u, cleared by read %u, by control %u\n", ad[0], ad[1], ad[2],
+			            irq[0].load() + irq[1].load(), irq[3].load(), irq[4].load());
 		}
 		if(Iop::CSubSystem::g_spuSlowCounts)
 			for(auto& [addr, n] : *Iop::CSubSystem::g_spuSlowCounts) std::printf("spu slow read %08X: %llu\n", addr, (unsigned long long)n);

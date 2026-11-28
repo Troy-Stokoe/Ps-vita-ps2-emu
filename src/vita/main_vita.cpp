@@ -344,6 +344,9 @@ namespace
 		else if(key == "cheap_exits") settings.cheapExits = value != 0;
 		else if(key == "pinned_fields") settings.pinnedFields = value != 0;
 		else if(key == "fast_ram") settings.fastRam = value != 0;
+		else if(key == "spu_irq_adaptive") Iop::CSubSystem::g_spuIrqAdaptive = value != 0; //ignored SPU2 interrupt raises back off
+		else if(key == "spu_irq_adaptive_max") Iop::CSubSystem::g_spuIrqAdaptiveMax = std::max(100, static_cast<int>(value));
+		else if(key == "vif_publish_batch") CVpu::g_publishBatch = std::max<uint32>(1, static_cast<uint32>(value)); //VIF1 ring records published to the worker in batches (1: each)
 		else if(key == "spu_irq_edge") Iop::CSubSystem::g_spuIrqEdge = value != 0;
 		else if(key == "spu_irq_ticks") Iop::CSubSystem::g_spuIrqCheckDelay = std::max(100, static_cast<int>(value)); //1000 by default
 		else if(key == "iop_stay_in_slice") settings.iopStayInSlice = value != 0;
@@ -1604,6 +1607,8 @@ namespace
 								const auto& irq = Iop::CSpuBase::g_irqStats;
 								std::fprintf(calls, "spu_irq set_input %u set_watcher %u watcher_hits %u cleared_read %u cleared_ctrl %u\n",
 								             irq[0].load(), irq[1].load(), irq[2].load(), irq[3].load(), irq[4].load());
+								const auto& ad = Iop::CSubSystem::g_spuIrqAdaptStats;
+								std::fprintf(calls, "spu_irq reraises %u ignored %u at_longer_gap %u\n", ad[0], ad[1], ad[2]);
 								for(unsigned int i = 0; i < 0x400; i++)
 								{
 									uint32 reads = Iop::CSpu2::g_reads[i].load(), writes = Iop::CSpu2::g_writes[i].load();

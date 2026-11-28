@@ -1,0 +1,110 @@
+diff --git a/Source/iop/Iop_SubSystem.cpp b/Source/iop/Iop_SubSystem.cpp
+--- a/Source/iop/Iop_SubSystem.cpp
++++ b/Source/iop/Iop_SubSystem.cpp
+@@ -312,6 +312,7 @@
+ #endif
+ 	else if(address >= CSpu2::REGS_BEGIN && address <= CSpu2::REGS_END)
+ 	{
++		CSpu2::g_accessCount++; //spu_irq_adaptive: the driver touched the SPU2
+ 		//A sound driver polls voices' levels (RE4: ENVX of 24 voices, over and over):
+ 		//aligned loads of values the mixer writes, so no pause is needed for them
+ 		uint32 offset = address - CSpu2::REGS_BEGIN;
+@@ -404,6 +405,7 @@
+ #endif
+ 	else if(address >= CSpu2::REGS_BEGIN && address <= CSpu2::REGS_END)
+ 	{
++		CSpu2::g_accessCount++;
+ 		if(!m_spuQueueWrite || !m_spuQueueWrite(address, value, true))
+ 		{
+ 			SyncSpu();
+@@ -481,7 +483,15 @@
+ 		m_dmaUpdateTicks -= g_dmaUpdateDelay;
+ 	}
+ 	m_spuIrqUpdateTicks += ticks;
+-	if(m_spuIrqUpdateTicks >= g_spuIrqCheckDelay)
++	int spuIrqDelay = (g_spuIrqAdaptive && m_spuIrqDelay) ? m_spuIrqDelay : g_spuIrqCheckDelay;
++	if(spuIrqDelay != g_spuIrqCheckDelay)
++	{
++		//At a longer gap, a new IRQ address hit or an SPU2 access by the driver brings the check
++		//forward to this slice, so the driver sees them no later than before
++		uint32 hits = CSpuBase::g_irqStats[0].load(std::memory_order_relaxed) + CSpuBase::g_irqStats[1].load(std::memory_order_relaxed);
++		if((hits != m_spuIrqHitsSeen) || (CSpu2::g_accessCount != m_spuAccessSeen)) spuIrqDelay = 0;
++	}
++	if(m_spuIrqUpdateTicks >= spuIrqDelay)
+ 	{
+ 		bool irqPending = false;
+ 		irqPending |= m_spuCore0.GetIrqPending();
+@@ -490,15 +500,32 @@
+ 		uint32 hits = CSpuBase::g_irqStats[0].load(std::memory_order_relaxed) + CSpuBase::g_irqStats[1].load(std::memory_order_relaxed);
+ 		bool newHit = (hits != m_spuIrqHitsSeen);
+ 		m_spuIrqHitsSeen = hits;
++		uint32 accesses = CSpu2::g_accessCount;
++		bool touched = (accesses != m_spuAccessSeen);
++		m_spuAccessSeen = accesses;
+ 		if(irqPending)
+ 		{
++			if(m_spuIrqRaised)
++			{
++				g_spuIrqAdaptStats[0]++;
++				bool ignored = !touched && !newHit;
++				if(ignored) g_spuIrqAdaptStats[1]++;
++				if(spuIrqDelay != g_spuIrqCheckDelay) g_spuIrqAdaptStats[2]++;
++				if(g_spuIrqAdaptive)
++					m_spuIrqDelay = ignored ? std::min(spuIrqDelay * 2, std::max(g_spuIrqAdaptiveMax, g_spuIrqCheckDelay)) : 0;
++			}
+ 			if(!g_spuIrqEdge || newHit) m_intc.AssertLine(CIntc::LINE_SPU2);
++			m_spuIrqRaised = true;
+ 		}
+ 		else
+ 		{
+ 			m_intc.ClearLine(CIntc::LINE_SPU2);
++			m_spuIrqRaised = false;
++			m_spuIrqDelay = 0;
+ 		}
+-		m_spuIrqUpdateTicks -= g_spuIrqCheckDelay;
++		m_spuIrqUpdateTicks -= spuIrqDelay;
++		//A slice longer than the gap leaves a backlog that would fire a check at every later slice
++		if(g_spuIrqAdaptive && (m_spuIrqUpdateTicks > g_spuIrqCheckDelay)) m_spuIrqUpdateTicks = 0;
+ 	}
+ }
+ 
+diff --git a/Source/iop/Iop_SubSystem.h b/Source/iop/Iop_SubSystem.h
+--- a/Source/iop/Iop_SubSystem.h
++++ b/Source/iop/Iop_SubSystem.h
+@@ -47,6 +47,14 @@
+ 		//Once per hit: line 9 366000 -> 5300 interrupts, but its driver then calls libsd
+ 		//4x as often (it loops on it) and the intro is slower (20.3 against 20.6). Off.
+ 		static inline bool g_spuIrqEdge = false;
++		//spu_irq_adaptive: while the IRQ flag stays set, each raise that the sound driver ignores (no
++		//SPU2 register access and no new IRQ address hit since the previous raise) doubles the time
++		//to the next one, up to g_spuIrqAdaptiveMax IOP ticks. Any access or hit goes back to
++		//g_spuIrqCheckDelay. Drivers that answer each interrupt keep the old timing.
++		static inline bool g_spuIrqAdaptive = false;
++		static inline int g_spuIrqAdaptiveMax = 8000;
++		//Statistics: 0 raises while the flag stays set, 1 of them ignored, 2 checks at the longer gaps
++		static inline uint32 g_spuIrqAdaptStats[3] = {};
+ 		static inline uint64 g_tickPartUs[5] = {};
+ 
+ 		void NotifyVBlankStart();
+@@ -125,5 +133,8 @@
+ 		int m_dmaUpdateTicks = 0;
+ 		int m_spuIrqUpdateTicks = 0;
+ 		uint32 m_spuIrqHitsSeen = 0; //g_spuIrqEdge: IRQ address hits already raised
++		int m_spuIrqDelay = 0; //spu_irq_adaptive: ticks to the next check (0: g_spuIrqCheckDelay)
++		bool m_spuIrqRaised = false; //the line was asserted at the previous check
++		uint32 m_spuAccessSeen = 0; //CSpu2::g_accessCount at the previous check
+ 	};
+ }
+diff --git a/Source/iop/Iop_Spu2.h b/Source/iop/Iop_Spu2.h
+--- a/Source/iop/Iop_Spu2.h
++++ b/Source/iop/Iop_Spu2.h
+@@ -20,6 +20,9 @@
+ 		uint32 WriteRegister(uint32, uint32);
+ 		//Profiling (g_countAccesses): register reads and writes by (address - 0x1F900000) / 2
+ 		static inline bool g_countAccesses = false;
++		//Register reads and writes by the IOP (counted by CSubSystem on the IOP thread): spu_irq_adaptive tells from it whether the
++		//sound driver did anything with the SPU2 between two raises of its interrupt
++		static inline uint32 g_accessCount = 0;
+ 		static inline std::atomic<uint32> g_reads[0x400] = {};
+ 		static inline std::atomic<uint32> g_writes[0x400] = {};
+ 

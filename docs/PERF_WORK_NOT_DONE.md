@@ -1313,7 +1313,7 @@ headers and comments. The ideas worth testing are in the brief's "Not done yet" 
   - `spu_irq_ticks=4000`: 8-9 / 7 / <0.5, 193/197/195, 4.88/4.81/4.82 (+2.4%); audio underruns
     unchanged (~46-47k a run either way; sound always underruns at this speed)
   - The re-raise interval is an emulator heuristic, not hardware behaviour; a larger one may
-    starve a driver that counts on it. Not changed yet (the user decides: global or RE4 only).
+    starve a driver that counts on it. Not changed: a second set (VA*, below) shows no gain.
 - **Baseline with all defaults of 27 Nov (VR*_off):** steady 4.80/4.75/4.87 game fps (476/471/486
   game frames in 120 s). Emulation thread 195-200 ms a game frame, of which waiting for VU1
   26-28: about 171 ms of its own work.
@@ -1329,6 +1329,38 @@ headers and comments. The ideas worth testing are in the brief's "Not done yet" 
   overwrites first. Dropping them needs liveness across linked blocks (a larger project).
 - **IOP:** about 440 IOP interrupts a game frame, 165 of them the SPU2 IRQ line (RE4's driver never
   clears the flag; the edge-triggered variant made it poll more, 26 Nov). Not a quick win.
+
+### SPU2 IRQ back-off by driver behaviour, VIF1 records published in batches (28 Nov 2026, patches 0141, 0142)
+
+- **`spu_irq_adaptive` (patch 0141, off):** the general version of `spu_irq_ticks=4000`, measured
+  per game instead of set per title. While the SPU2 IRQ flag stays set, a re-raise counts as
+  ignored when the driver made no SPU2 register access (counted on the IOP thread, in
+  `CSubSystem`'s register paths, so also with the threaded mixer) and there was no new IRQ
+  address hit since the previous one. Each ignored one doubles the gap to the next, up to
+  `spu_irq_adaptive_max` (8000) IOP ticks; any access or hit brings the next check to the current
+  slice and the gap back to 1000. A slice longer than the gap left a backlog that fired a check
+  at every later slice (on the PC the default is in effect "every slice"); adaptive mode drops it.
+  - PC, RE4 (state_b2, 420 vblanks): 98% of re-raises are ignored (373k of 381k); adaptive cuts
+    re-raises to 44-50k (-88%), screenshots identical, run 13.3 to 11.9 s. Sound (new host
+    `--audio-hash`, `AUDIO_DUMP=FILE`, compared with a lag search): same loudness, no drift, but
+    a different waveform from 3.2 s on. Fixed gaps of 1100, 2000 and 4000 give the default's
+    exact sound on the PC (the slices are longer than those gaps).
+  - The interrupts are not really ignored: with fewer of them RE4's sound thread gets the IOP
+    time and spends it polling (new host `--iop-calls`: libsd calls 2-3x, thread calls ~2x).
+  - SH2: no SPU2 IRQ at all (0 re-raises), so nothing changes.
+  - **Vita (VA*, three rounds, eboot `irqad`):** IOP / IOPkernel / IOPio ms a game frame and
+    steady fps: default 10-11 / 7 / 3, 4.90/4.81; adaptive 13 / 8 / 5, 4.78/4.61 (worse: the
+    driver's polling costs more than the interrupts); `spu_irq_ticks=4000` 9 / 7-8 / <0.5,
+    4.77/4.90. **Adaptive stays off.** The fixed 4000 ties the default in this set (its +2.4% of
+    the VI* set was within the drift), so nothing is changed for RE4 either.
+- **`vif_publish_batch` (patch 0142, off until measured):** the emulation thread published each
+  VIF1 ring record to the worker (an atomic add on a counter the worker also writes, a release
+  store, a sequentially consistent wake check): RE4 ~9,000 records a game frame, the bulk of
+  VIFqueue's ~10 ms. Now once per N records, and always before anything judges the worker's state
+  (`IsAsyncQuiet`, which every wait goes through), before the overflow queue is used, before
+  waiting for ring room, and after each pass of the VIF1 DMA channel (`CChannel::m_executed`).
+  A held tag record (`vif_merge`) publishes the ones before it. PC: RE4 screenshots identical
+  with 8 and 32; SH2 with threaded VU1, every shot common to both runs identical.
 
 ### Suggestions from readers (Reddit, 17 Nov 2026), with their status
 

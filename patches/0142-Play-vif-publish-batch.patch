@@ -1,0 +1,149 @@
+diff --git a/Source/ee/Vpu.h b/Source/ee/Vpu.h
+--- a/Source/ee/Vpu.h
++++ b/Source/ee/Vpu.h
+@@ -162,6 +162,13 @@
+ 	static inline bool g_directPrefetch = false;
+ 	static inline bool g_directPool = true; //on since 27 Nov 2026: Vita worker VIFdirect 20 to 17.3 ms a game frame (RE4)
+ 	static inline uint64 g_directPoolHits = 0, g_directPoolMisses = 0;
++	//vif_publish_batch: the EE thread publishes ring records to the worker (the queued count, the
++	//write position, a wake check: barriers and an atomic add on a line the worker also writes)
++	//once per this many records instead of for each one (RE4: ~9,000 records a game frame). Also
++	//published when a DMA channel pass ends and before any check of the worker's state. 1: each.
++	static inline uint32 g_publishBatch = 1;
++	//EE thread: publishes the records not yet published (vif_publish_batch)
++	void PublishPending();
+ 	void QueuePath3Mask(bool masked);
+ 	//True when the worker touches no VIF1 state: nothing queued, or it waits for the EE
+ 	//(VIF1 stalled on an interrupt or a stopped program). VIF1 state is then the EE's.
+@@ -169,6 +176,7 @@
+ 	{
+ 		//EE thread only (as every caller): a held tag record is published before VIF1 state is judged
+ 		if(m_asyncHeld) const_cast<CVpu*>(this)->PublishHeld();
++		if(m_asyncUnpublished) const_cast<CVpu*>(this)->PublishPending();
+ 		return (m_asyncQueued.load(std::memory_order_acquire) == 0) || m_asyncStalled.load(std::memory_order_acquire);
+ 	}
+ 	//EE thread: waits until IsAsyncQuiet()
+@@ -353,6 +361,10 @@
+ 	uint32 m_asyncHeldOffset = 0; //its ring offset
+ 	uint32 m_asyncHeldEnd = 0;    //ring position after it
+ 	void PublishHeld();
++	//vif_publish_batch (EE thread): ring records written but not yet published, and the ring
++	//position after them
++	uint32 m_asyncUnpublished = 0;
++	uint32 m_asyncUnpublishedWrite = 0;
+ 	std::atomic<uint32> m_asyncQueued = 0; //records queued and not finished
+ 	std::atomic<bool> m_asyncStalled = false;
+ 	bool m_asyncInProgress = false; //worker only
+diff --git a/Source/ee/Vpu.cpp b/Source/ee/Vpu.cpp
+--- a/Source/ee/Vpu.cpp
++++ b/Source/ee/Vpu.cpp
+@@ -359,6 +359,7 @@
+ 	};
+ 	if(m_asyncOverflow.load(std::memory_order_acquire))
+ 	{
++		if(m_asyncUnpublished) PublishPending(); //ring records go before the overflow queue's
+ 		std::lock_guard<std::mutex> lock(m_asyncMutex);
+ 		if(m_asyncOverflow.load(std::memory_order_relaxed))
+ 		{
+@@ -368,7 +369,7 @@
+ 		}
+ 	}
+ 	uint32 need = sizeof(ASYNC_RECORD) + ((size + 15) & ~15u);
+-	uint32 write = m_asyncWrite.load(std::memory_order_relaxed);
++	uint32 write = m_asyncUnpublished ? m_asyncUnpublishedWrite : m_asyncWrite.load(std::memory_order_relaxed);
+ 	uint32 offset = write & (m_asyncRingSize - 1);
+ 	uint32 filler = (offset + need > m_asyncRingSize) ? (m_asyncRingSize - offset) : 0;
+ 	uint32 occupied = write + filler + need - m_asyncReadSeen;
+@@ -380,6 +381,7 @@
+ 	if(occupied > g_asyncStats.ringPeak.load(std::memory_order_relaxed)) g_asyncStats.ringPeak.store(occupied, std::memory_order_relaxed);
+ 	if(occupied > m_asyncRingSize)
+ 	{
++		if(m_asyncUnpublished) PublishPending(); //the worker can only free what it sees
+ 		g_asyncStats.ringWaits.fetch_add(1, std::memory_order_relaxed);
+ 		//Full: wait for the worker, unless it cannot make room (stalled on the EE) or takes
+ 		//too long; then the overflow queue
+@@ -431,17 +433,36 @@
+ 		}
+ 	}
+ 	g_asyncStats.packets.store(g_asyncStats.packets.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); //EE thread only: no read-modify-write
++	if(g_publishBatch > 1)
++	{
++		m_asyncUnpublished++;
++		m_asyncUnpublishedWrite = write + need;
++		if(m_asyncUnpublished >= g_publishBatch) PublishPending();
++		return;
++	}
+ 	m_asyncQueued.fetch_add(1, std::memory_order_acq_rel);
+ 	m_asyncWrite.store(write + need, std::memory_order_release);
+ 	EmuProfile::CScope wakeScope(EmuProfile::SECTION_VIF_WAKE);
+ 	WakeWorker();
+ }
+ 
++void CVpu::PublishPending()
++{
++	if(m_asyncUnpublished == 0) return;
++	m_asyncQueued.fetch_add(m_asyncUnpublished, std::memory_order_acq_rel);
++	m_asyncWrite.store(m_asyncUnpublishedWrite, std::memory_order_release);
++	m_asyncUnpublished = 0;
++	EmuProfile::CScope wakeScope(EmuProfile::SECTION_VIF_WAKE);
++	WakeWorker();
++}
++
+ void CVpu::PublishHeld()
+ {
++	//The held record comes after any not yet published: they go with it
+ 	m_asyncHeld = false;
+ 	g_asyncStats.packets.store(g_asyncStats.packets.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); //EE thread only: no read-modify-write
+-	m_asyncQueued.fetch_add(1, std::memory_order_acq_rel);
++	m_asyncQueued.fetch_add(1 + m_asyncUnpublished, std::memory_order_acq_rel);
++	m_asyncUnpublished = 0;
+ 	m_asyncWrite.store(m_asyncHeldEnd, std::memory_order_release);
+ 	EmuProfile::CScope wakeScope(EmuProfile::SECTION_VIF_WAKE);
+ 	WakeWorker();
+diff --git a/Source/ee/Dmac_Channel.h b/Source/ee/Dmac_Channel.h
+--- a/Source/ee/Dmac_Channel.h
++++ b/Source/ee/Dmac_Channel.h
+@@ -83,6 +83,9 @@
+ 		void ExecuteSourceChain();
+ 		void ExecuteDestinationChain();
+ 		void SetReceiveHandler(const DmaReceiveHandler&);
++		//Called after each pass of a started channel (Execute): vif_publish_batch publishes the
++		//VIF1 records the pass queued
++		std::function<void()> m_executed;
+ 
+ 		CHCR m_CHCR;
+ 		uint32 m_nMADR;
+diff --git a/Source/ee/Dmac_Channel.cpp b/Source/ee/Dmac_Channel.cpp
+--- a/Source/ee/Dmac_Channel.cpp
++++ b/Source/ee/Dmac_Channel.cpp
+@@ -144,6 +144,7 @@
+ 			assert(0);
+ 			break;
+ 		}
++		if(m_executed) m_executed();
+ 	}
+ }
+ 
+diff --git a/Source/ee/DMAC.h b/Source/ee/DMAC.h
+--- a/Source/ee/DMAC.h
++++ b/Source/ee/DMAC.h
+@@ -113,6 +113,8 @@
+ 	void Reset();
+ 
+ 	void SetChannelTransferFunction(unsigned int, const Dmac::DmaReceiveHandler&);
++	//VIF1's channel: called after each pass (vif_publish_batch)
++	void SetVif1ExecutedHandler(const std::function<void()>& handler) { m_D1.m_executed = handler; }
+ 
+ 	uint32 GetRegister(uint32);
+ 	void SetRegister(uint32, uint32);
+diff --git a/Source/ee/Ee_SubSystem.cpp b/Source/ee/Ee_SubSystem.cpp
+--- a/Source/ee/Ee_SubSystem.cpp
++++ b/Source/ee/Ee_SubSystem.cpp
+@@ -156,6 +156,7 @@
+ 
+ 	m_dmac.SetChannelTransferFunction(CDMAC::CHANNEL_ID_VIF0, std::bind(&CVif::ReceiveDMA, &m_vpu0->GetVif(), PLACEHOLDER_1, PLACEHOLDER_2, PLACEHOLDER_3, PLACEHOLDER_4));
+ 	m_dmac.SetChannelTransferFunction(CDMAC::CHANNEL_ID_VIF1, std::bind(&CVif::ReceiveDMA, &m_vpu1->GetVif(), PLACEHOLDER_1, PLACEHOLDER_2, PLACEHOLDER_3, PLACEHOLDER_4));
++	m_dmac.SetVif1ExecutedHandler([this]() { if(CVpu::g_publishBatch > 1) m_vpu1->PublishPending(); });
+ 	m_dmac.SetChannelTransferFunction(CDMAC::CHANNEL_ID_GIF,
+ 	                                  [this](uint32 address, uint32 qwc, uint32 direction, bool tagIncluded) {
+ 		                                  //PATH1 packets kicked by a threaded VU1 come first
