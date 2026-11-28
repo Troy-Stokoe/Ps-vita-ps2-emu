@@ -17,7 +17,7 @@ state on the Vita: RE4 gameplay 1.5-2.1 game fps with RE4's profile alone (was 0
 
 | Item | State | Setting | PC result |
 |---|---|---|---|
-| P1 asynchronous VU1 | Done (patch 0097); on in RE4's profile since 16 Nov (Vita-tested), off for other games | `vu1_async=1` with `threaded_vu1=1` (PC: `--mtvu --vu1-async`) | 393 game frames in 900 vblanks (threaded VU1: 349, no thread: 393). EE thread 65 → 46 ms per game frame, VU1 thread 26 → 19 ms. Pictures correct. 0 VIF1 stalls, 0 PATH3 syncs in gameplay |
+| P1 asynchronous VU1 | Done (patch 0097); on in RE4's profile since 16 Nov (Vita-tested), **on for every game since 28 Nov** (patch 0144; the first-boot tuner no longer tries the VU1 thread off) | `vu1_async=1` with `threaded_vu1=1` (PC: `--mtvu --vu1-async`) | 393 game frames in 900 vblanks (threaded VU1: 349, no thread: 393). EE thread 65 → 46 ms per game frame, VU1 thread 26 → 19 ms. Pictures correct. 0 VIF1 stalls, 0 PATH3 syncs in gameplay |
 | R1 RE4 depth-blur skip | Done; on in RE4's profile since 16 Nov | `re4_skip_dof=176` (PC: `--re4-skip-dof 176`) | Real time for the 900 vblanks 41.6 s -> 24.7 s with `vu1_async` (same 393 game frames); 202 draws skipped per game frame. The background loses its blur; the green line along the top edge goes too |
 | W3 RE4 skinning as native code | Done (23 Nov): translated ahead of time (`tools/vu_aot.py`, `src/common/Re4Skin.gen.cpp`, patch 0105), bit-exact against the JIT; with 4 vblanks of GS lead (patch 0106) | `re4_skin=1`, `gs_frames_ahead=4` (both in RE4's profile; PC: `--re4-skin`, `--gs-frames-ahead 4`, `--skin-verify`) | PC: 68,269 programs compared, no difference. Vita, 120 s of gameplay: 213 -> 230/234/235 game frames (PATH_TO_30FPS.md, W3) |
 | V1 RE4 world on the GPU | First half done: `gpu_world` draws right, also on the Vita since the one-batch-per-draw fix (16 Nov); on in RE4's profile (retained geometry still to do) | `re4_vu1_hle=1 gpu_world=1` | 0.10-0.15% of pixels differ from the CPU path. All of P1 + R1 + V1 together: 393 game frames in 23.6 s (threaded VU1 alone: 349 in 38.5 s) |
@@ -1388,6 +1388,49 @@ headers and comments. The ideas worth testing are in the brief's "Not done yet" 
   GS thread 184 with 19 idle (read-back downloads 32, feedWrite 16, uploads 14, retained world
   12). The three are close to balanced: a gain now needs cuts on all of them, or on the
   read-backs, which hold up both the GS thread and whoever waits for it.
+
+### The VU1 thread and asynchronous VIF1 for every game (28 Nov 2026, patch 0144, user's decision)
+
+- `threaded_vu1` was already the Vita's default, but the first-boot tuner tried each game with it
+  off and kept whichever measured faster; `vu1_async` was on in RE4's profile only. Now:
+  `vu1_async` defaults to on (`CVpu::g_asyncVif1`, patch 0144; it only acts with the VU1 thread,
+  so the PC runner without `--mtvu` is unchanged), the tuner no longer tries the VU1 thread off
+  (frame skip is still tuned), and older tuning files on the Vita no longer turn it off. The
+  player's own setting (in-game menu, per game) and game profiles still can (`threaded_vu1=0`,
+  `vu1_async=0` for a game that glitches).
+- Checked on the two games here: RE4 (profile had both since 16 Nov) and SH2 on the PC with
+  `--mtvu --vu1-async` to gameplay (vblank 5300), shots as without async VIF1. Other games are
+  not checked: this is the general default by decision, with the per-game switches as the way
+  out.
+- `tests/auto_tuner_tests.cpp`: the VU1 cases now check that the tuner never tries the thread
+  off and keeps the player's setting.
+- **A deadlock found by the switch (host tests `elf_boot_test_vu1_wait_mtvu`, `_mtspu`):** a VU1
+  program that spins until the EE delivers a flag with a second VIF1 UNPACK (allowed on the
+  hardware) never ended with asynchronous VIF1. The worker ran a program started from a VIF1
+  record to its end before taking the next record, so the flag never came. Now a program the
+  worker starts runs inline for up to 100 slices (500,000 cycles, as the EE thread gives one
+  without the thread), so ordinary programs behave as before; one still running after that is
+  left to the worker loop, which takes queued VIF1 data between its slices, and VIF1 commands
+  that must wait for it (MSCAL, FLUSH) wait without being reported as a stall to the EE
+  (`vu1_async_while_running`, on; PC `--no-vu1-async-while-running`). Host tests pass; RE4
+  screenshots identical; SH2 (threaded) shows only its usual film-grain differences.
+- The PC runner's end-of-run dump no longer reads VIF1 registers while the worker is busy (that
+  read waits for the worker and hung the dump itself).
+
+### Switches left off, measured again on the 28 Nov defaults (runs VX*, three rounds, eboot rev1)
+
+Game frames in 120 s of RE4 gameplay:
+
+| Setting | Game frames | Verdict |
+|---|---|---|
+| off | 500 / 500 / 500 | |
+| `gs_shaders=1` | 483 / 480 / 485 | -3%: stays off |
+| `readback_finish=1` (correct read-backs) | 463 / 456 / 459 | -8%: stays off (was -24% when read-backs cost more) |
+| `jit_regions=1` | 422 / 419 / 417 | -16%: stays off |
+| `tier2=1` | 271 / 492 / 474 | stays off |
+
+None of the four gains in gameplay now; `readback_finish` costs much less than before
+`stale_relayout` but still 8%.
 
 ### Targets with stale rows relaid out on the GPU (28 Nov 2026, `stale_relayout`, on)
 

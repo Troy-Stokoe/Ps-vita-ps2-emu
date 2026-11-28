@@ -423,6 +423,7 @@ namespace
 		else if(key == "vu_no_clamp") { if(value) CVuBasicBlock::g_extraCompileHints |= VUShared::COMPILEHINT_NO_CLAMPING; else CVuBasicBlock::g_extraCompileHints &= ~VUShared::COMPILEHINT_NO_CLAMPING; }
 		else if(key == "vu1_wait_on_stall") CVpu::g_waitOnVifStall = value != 0;
 		else if(key == "vu1_async") CVpu::g_asyncVif1 = value != 0;                //VIF1 work on the VU1 thread (needs threaded_vu1)
+		else if(key == "vu1_async_while_running") CVpu::g_asyncWhileRunning = value != 0; //the worker takes queued VIF1 data between a long program's slices (on)
 		else if(key == "vu1_async_path3_sync") CVpu::g_asyncPath3Sync = value != 0; //PATH3 waits for queued VIF1 work (on)
 		else if(key == "re4_vu1_hle") Re4Vu1Hle::Enable(value != 0); //RE4: world vertex program without VU1
 		else if(key == "gs_frames_ahead") CGSHandler::g_framesAhead = value; //vblanks the emulation thread may lead the GS thread (2-4)
@@ -514,7 +515,9 @@ namespace
 		{
 			for(const auto& [key, value] : *profile) ApplySetting(settings, key, value);
 		}
+		bool threadedVu1 = settings.threadedVu1;
 		tuned = ApplySettingsFile(settings, AutoTunePathFor(gamePath));
+		settings.threadedVu1 = threadedVu1; //older tuning files chose it; it is on for every game now (the player's own setting still applies)
 		playerFile = ApplySettingsFile(settings, SettingsPathFor(gamePath));
 		return settings;
 	}

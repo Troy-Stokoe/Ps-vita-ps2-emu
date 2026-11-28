@@ -1,0 +1,86 @@
+diff --git a/Source/ee/Vpu.h b/Source/ee/Vpu.h
+--- a/Source/ee/Vpu.h
++++ b/Source/ee/Vpu.h
+@@ -135,7 +135,11 @@
+ 	//the DMA ends at once; the worker unpacks it and runs the programs (PCSX2's MTVU design).
+ 	//The EE no longer waits for VU1 except at sync points (VIF1 or VU1 register access, VU1
+ 	//memory, PATH3, vblank, save states).
+-	static inline bool g_asyncVif1 = false;
++	//On for every game since 28 Nov 2026 (was RE4's profile only since 16 Nov): with the threaded VU1 it took
++	//RE4 from 0.6-0.8 to 1.5-2.1 game fps; SH2 on the PC reaches gameplay with it, shots as without
++	static inline bool g_asyncVif1 = true;
++	//Asynchronous VIF1: the worker takes queued VIF1 data between a running program's slices (vu1_async_while_running, on)
++	static inline bool g_asyncWhileRunning = true;
+ 	//Asynchronous VIF1: a GIF DMA (PATH3) waits for the queued VIF1 work first, so texture
+ 	//uploads stay after the draws queued before them (vu1_async_path3_sync, on)
+ 	static inline bool g_asyncPath3Sync = true;
+@@ -319,7 +323,7 @@
+ 		return !m_workPending.load(std::memory_order_acquire) && (m_vuState.load(std::memory_order_acquire) != VU_STATE_RUNNING) && IsAsyncQuiet();
+ 	}
+ 	//Worker: runs queued VIF1 data until the queue is empty or VIF1 stalls (true if it did work)
+-	bool ProcessAsyncQueue();
++	bool ProcessAsyncQueue(bool whileRunning = false);
+ 	//Queued VIF1 data: a ring the EE thread writes and the worker reads in place, no lock
+ 	//(records: a 16-byte header, then the data padded to 16 bytes; a record never wraps).
+ 	//Positions count bytes and wrap at 2^32. When the ring has no room and the worker cannot
+diff --git a/Source/ee/Vpu.cpp b/Source/ee/Vpu.cpp
+--- a/Source/ee/Vpu.cpp
++++ b/Source/ee/Vpu.cpp
+@@ -185,8 +185,17 @@
+ 		{
+ 			while((m_vuState == VU_STATE_RUNNING) && !m_stopWorker)
+ 			{
+-				EmuProfile::CScope jitScope(EmuProfile::SECTION_VU1_JIT);
+-				ExecuteInternal(5000);
++				{
++					EmuProfile::CScope jitScope(EmuProfile::SECTION_VU1_JIT);
++					ExecuteInternal(5000);
++				}
++				//Asynchronous VIF1: queued VIF1 data goes on while the program runs, as on the hardware
++				//(UNPACKs into VU memory do not wait for it). A program spinning until VIF1 delivers a
++				//flag otherwise never ends (host test elf_boot_test_vu1_wait_mtvu). Commands that wait
++				//for the program (MSCAL, FLUSH...) leave the rest for after it.
++				if(g_asyncWhileRunning && IsAsync() && (m_vuState == VU_STATE_RUNNING) && (m_asyncQueued.load(std::memory_order_acquire) != 0) &&
++				   !m_asyncStalled.load(std::memory_order_acquire))
++					ProcessAsyncQueue(true);
+ 			}
+ 			//A program the EE started may be what a stalled VIF1 waits for
+ 			if(m_asyncInProgress) m_asyncStalled.store(false, std::memory_order_release);
+@@ -230,7 +239,7 @@
+ 	}
+ }
+ 
+-bool CVpu::ProcessAsyncQueue()
++bool CVpu::ProcessAsyncQueue(bool whileRunning)
+ {
+ 	bool worked = false;
+ 	while(!m_stopWorker)
+@@ -286,6 +295,11 @@
+ 		}
+ 		if(!finished)
+ 		{
++			//Between a running program's slices: VIF1 waits for it (the packet in progress goes on
++			//after it); not a stall the EE has to resolve
++			if(whileRunning) return worked;
++			//A program the worker left running (above): VIF1 waits for it, WorkerProc runs it
++			if(g_asyncWhileRunning && (m_vuState == VU_STATE_RUNNING) && m_workPending.load(std::memory_order_acquire)) return worked;
+ 			//VIF1 stalls (interrupt, or a stopped program): the EE resumes it
+ 			g_asyncStats.stalls.fetch_add(1, std::memory_order_relaxed);
+ 			m_asyncStalled.store(true, std::memory_order_release);
+@@ -1018,11 +1032,14 @@
+ 	m_vuState = VU_STATE_RUNNING;
+ 	if(IsWorkerThread())
+ 	{
+-		//Asynchronous VIF1: the worker started the program, it runs it now
+-		while((m_vuState == VU_STATE_RUNNING) && !m_stopWorker)
++		//Asynchronous VIF1: the worker started the program, it runs it now. One still running after
++		//as many slices as the EE thread gives a program (spinning until VIF1 delivers something)
++		//goes on in WorkerProc, between queued VIF1 data (vu1_async_while_running)
++		for(uint32 i = 0; (m_vuState == VU_STATE_RUNNING) && !m_stopWorker && (!g_asyncWhileRunning || (i < 100)); i++)
+ 		{
+ 			ExecuteInternal(5000);
+ 		}
++		if(m_vuState == VU_STATE_RUNNING) m_workPending.store(true, std::memory_order_release);
+ 		return;
+ 	}
+ 	if(m_threaded)

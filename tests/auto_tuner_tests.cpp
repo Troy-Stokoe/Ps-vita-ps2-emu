@@ -47,17 +47,21 @@ namespace
 
 int main()
 {
-	// VU1 on its own core helps (+20%): kept on; turning it off is tried and rejected.
+	// The VU1 thread is on for every game (28 Nov 2026): never tried off, even where off would be faster.
+	{
+		bool triedOff = false;
+		auto choice = Run([&](const CAutoTuner::CHOICE& c, unsigned int t) {
+			if(!c.threadedVu1) triedOff = true;
+			return SAMPLE{(c.threadedVu1 ? 28.0f : 33.0f) + Noise(t), 0.05f};
+		});
+		Check(choice.threadedVu1 && !triedOff, "the VU1 thread is not a tuning choice");
+	}
+	// Nor turned on by the tuner when the player's settings have it off.
 	{
 		CAutoTuner::CHOICE start;
 		start.threadedVu1 = false;
 		auto choice = Run([](const CAutoTuner::CHOICE& c, unsigned int t) { return SAMPLE{(c.threadedVu1 ? 36.0f : 30.0f) + Noise(t), 0.05f}; }, nullptr, start);
-		Check(choice.threadedVu1, "a 20% gain from threaded VU1 is kept");
-	}
-	// Threaded VU1 hurts (synchronization): turned off.
-	{
-		auto choice = Run([](const CAutoTuner::CHOICE& c, unsigned int t) { return SAMPLE{(c.threadedVu1 ? 28.0f : 33.0f) + Noise(t), 0.05f}; });
-		Check(!choice.threadedVu1, "threaded VU1 that slows the game down is turned off");
+		Check(!choice.threadedVu1, "the player's VU1 setting stays");
 	}
 	// No difference: settings stay as they were.
 	{
@@ -69,11 +73,11 @@ int main()
 	{
 		bool trialSeen = false;
 		auto choice = Run([&](const CAutoTuner::CHOICE& c, unsigned int t) {
-			if(!c.threadedVu1) trialSeen = true;
+			if(c.frameSkip) trialSeen = true;
 			float scene = trialSeen ? 40.0f : 30.0f; //lighter from the trial on, whatever the settings
 			return SAMPLE{scene + Noise(t), 0.05f};
 		});
-		Check(choice.threadedVu1, "a scene change during a trial is not taken for a gain");
+		Check(choice.frameSkip == 0, "a scene change during a trial is not taken for a gain");
 	}
 	// Full speed already: no trials at all.
 	{
@@ -113,9 +117,9 @@ int main()
 	{
 		auto choice = Run([](const CAutoTuner::CHOICE& c, unsigned int t) {
 			if((t % 10) < 3) return SAMPLE{2.0f, 0.8f}; //a load every 10 seconds
-			return SAMPLE{(c.threadedVu1 ? 30.0f : 24.0f) + Noise(t), 0.05f};
+			return SAMPLE{(c.frameSkip ? 30.0f : 24.0f) + Noise(t), 0.05f};
 		});
-		Check(choice.threadedVu1, "loading seconds don't count in measurements");
+		Check(choice.frameSkip == 1, "loading seconds don't count in measurements");
 	}
 	// The player changing settings stops tuning.
 	{

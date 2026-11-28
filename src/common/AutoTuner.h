@@ -156,8 +156,8 @@ private:
 			switch(m_nextCandidate++)
 			{
 			case 0:
-				trial.threadedVu1 = !m_base.threadedVu1;
-				break;
+				//The VU1 thread is on for every game (28 Nov 2026): not a tuning choice any more
+				continue;
 			case 1:
 				if((m_base.frameSkip != 0) || (m_baseA >= targetFps * SLOW_FOR_FRAME_SKIP)) continue;
 				trial.frameSkip = 1;
