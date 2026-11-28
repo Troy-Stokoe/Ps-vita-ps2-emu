@@ -1289,6 +1289,14 @@ headers and comments. The ideas worth testing are in the brief's "Not done yet" 
   it writes (for a tag record, its data's length). Vita (VR*, three pairs): VIFcopy 21/22/21 against
   21/21/21 ms a game frame, game fps within the spread. No gain: the copy's cold side is the
   source. Off.
+- **Two more prefetches, both off (28 Nov, runs VF*):**
+  - `feed_prefetch_dest` (patch 0140): transfer writes prefetch the GS memory block 2 ahead for
+    writing. feedWrite 16 to 17 ms a game frame in all six pairs. The first three rounds showed
+    game fps +2.5% (4.68/4.67/4.73 against 4.86/4.73/4.82), but three more pairs reversed it
+    (4.81/4.88/4.82 against 4.72/4.81/4.71): run-to-run drift. Off. A lesson for reading A/Bs:
+    an effect seen only in game fps, with its own section not moving, needs a second set.
+  - `direct_prefetch` (patch 0138): the worker copies DIRECT packets in 256-byte chunks with the
+    source 512 bytes ahead. Worker VIFdirect 17/17/17 either way. Off.
 - **Baseline with all defaults of 27 Nov (VR*_off):** steady 4.80/4.75/4.87 game fps (476/471/486
   game frames in 120 s). Emulation thread 195-200 ms a game frame, of which waiting for VU1
   26-28: about 171 ms of its own work.

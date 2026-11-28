@@ -1,0 +1,37 @@
+diff --git a/Source/gs/GsTransferWrite.h b/Source/gs/GsTransferWrite.h
+--- a/Source/gs/GsTransferWrite.h
++++ b/Source/gs/GsTransferWrite.h
+@@ -42,6 +42,9 @@
+ 	// rows a transfer row apart, more streams than the A9 prefetches by itself (the same pattern
+ 	// made render target read-backs 32% faster with it)
+ 	inline bool g_prefetch = true;
++	// feed_prefetch_dest: the GS memory block 2 ahead is prefetched for writing too (the 4 MB of GS
++	// memory is mostly out of the caches: each block's stores missed)
++	inline bool g_prefetchDest = false;
+ 	// feed_neon (off until measured on the Vita): PSMCT32 blocks written by columns. A block is four
+ 	// 64-byte columns; a column holds two transfer rows' 8 pixels, 2 pixels from each row in turn
+ 	// (checked against Play's page offsets: ColumnLayoutMatches). One column: two 32-byte loads, four
+@@ -200,6 +203,11 @@
+ 					{
+ 						for(uint32 r = 0; r < Storage::BLOCKHEIGHT; r++) __builtin_prefetch(base + 2 * Storage::BLOCKWIDTH + r * rrw, 0);
+ 					}
++					if(g_prefetchDest && (k + 2 < blocks))
++					{
++						uint8* ahead = ram + BlockAddress<Storage>(pointer, bufferWidth, (x + (k + 2) * Storage::BLOCKWIDTH) % 2048, y, 1);
++						for(uint32 l = 0; l < CGsPixelFormats::BLOCKSIZE; l += 64) __builtin_prefetch(ahead + l, 1);
++					}
+ 					if(columns)
+ 						WriteColumnsBlock32(block, reinterpret_cast<const uint32*>(base), rrw);
+ 					else
+@@ -457,6 +465,11 @@
+ 				{
+ 					for(uint32 r = 0; r < Storage::BLOCKHEIGHT; r++) __builtin_prefetch(rows + Storage::BLOCKWIDTH + r * (rrw / 2), 0);
+ 				}
++				if(g_prefetchDest && (k + 2 < blocks))
++				{
++					uint8* ahead = ram + BlockAddress<Storage>(pointer, bufferWidth, (x + (k + 2) * Storage::BLOCKWIDTH) % 2048, y, 2);
++					for(uint32 l = 0; l < CGsPixelFormats::BLOCKSIZE; l += 64) __builtin_prefetch(ahead + l, 1);
++				}
+ 				if(WritePsmt4Block(block, rows, rrw / 2, tables)) dirty = true;
+ 			}
+ 			return true;
