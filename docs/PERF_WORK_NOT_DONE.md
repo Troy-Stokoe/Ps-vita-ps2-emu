@@ -1416,6 +1416,15 @@ headers and comments. The ideas worth testing are in the brief's "Not done yet" 
 - **Tried and removed:** reading back only the rows a transfer touches and making them stale
   (one more read-back a frame: 36.6M pixels), and that plus whole-page transfers (pictures
   changed, 55.8M).
+- **Left as it is: empty copies of 0x390000.** With `stale_relayout` the "front" relayout trims
+  0x310000's leftover rows onto 0x390000, where a 512x256 target already exists; the copy's rows
+  later go and it stays (up to 5 at once, ~2.5 MB of GPU memory; `RemoveTargetsOverlapping` only
+  sees targets with valid rows, and `FindTarget` returns the first match only). Removing such
+  copies at each frame (PC: 54 removed, shots identical) raised read-backs again (cause 5 24.7M
+  to 29.7M pixels, carried relayouts 146 to 95): `FindTarget` sizes a new target only up to the
+  next target in use, and a target at 0x390000 is what keeps 0x310000 at 512x256. The Vita
+  numbers above were measured with the copies present. A cleaner fix sizes targets without
+  relying on such leftovers.
 
 ### Suggestions from readers (Reddit, 17 Nov 2026), with their status
 
