@@ -1417,6 +1417,24 @@ headers and comments. The ideas worth testing are in the brief's "Not done yet" 
 - The PC runner's end-of-run dump no longer reads VIF1 registers while the worker is busy (that
   read waits for the worker and hung the dump itself).
 
+### Cross-block guest register liveness: measured, not built (28 Nov 2026)
+
+- **Question (from the user, after RPCS3's first-boot compiling):** can work done once, at first
+  boot, cut EE time? Compiled code is already cached between runs (`ux0:data/VitaPS2/jitcache`,
+  keyed by eboot and code-changing modes); steady gameplay compiles almost nothing (JIT ~2 ms a
+  game frame). The 86 ms are the code running, so only a better compile could help.
+- **The candidate with room:** dropping guest register stores at block ends that every path
+  overwrites before reading (an analysis that could run from the cached block graph).
+- **`tools/ee_dead_stores.py`** (RE4, VY2's eehot/eeram, 189 hot blocks, 60% of EE samples): the
+  Vita's ARM code of each block is compiled on the PC and its context stores counted; the MIPS
+  code is decoded and liveness at the exits followed through static successors (unknown
+  instructions, jr/jalr, syscalls and the search limit count as reading everything). **18% of
+  the guest register stores are dead** (depth 4 and up: the same), mostly v0, t0, t1, v1, a0.
+- **Size:** context loads and stores are ~9% of the hot code's ARM instructions; the dead stores
+  are about 1% of them, under 1 ms of the EE's 86 ms a game frame. Against that, a block compiled
+  with assumptions about its successors would have to be invalidated when their code changes
+  (overlays), a new dependency for every JIT exit path. **Not built.**
+
 ### Switches left off, measured again on the 28 Nov defaults (runs VX*, three rounds, eboot rev1)
 
 Game frames in 120 s of RE4 gameplay:
