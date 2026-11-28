@@ -1297,6 +1297,23 @@ headers and comments. The ideas worth testing are in the brief's "Not done yet" 
     an effect seen only in game fps, with its own section not moving, needs a second set.
   - `direct_prefetch` (patch 0138): the worker copies DIRECT packets in 256-byte chunks with the
     source 512 bytes ahead. Worker VIFdirect 17/17/17 either way. Off.
+- **VU0 macro runs continue across stores through sp (patch 0136):** a store addressed through sp
+  goes to the stack (RAM) and cannot start VU0, so it no longer ends a run (RE4's VU0 helpers spill
+  to the stack). Hot code 19.23 to 19.17 ARM instructions per EE instruction; PC exact (RE4
+  identical; SH2 gameplay identical, two title shots differ as between two runs without it).
+  `tools/ee_vu0_share.py`: 18.4% of RE4's EE samples fall in buckets with VU0 macro code; the
+  flag work left there is ~2-3% of EE time, so lazy macro flags (computing them only when read)
+  are not worth their risk.
+- **SPU2 IRQ settings in gameplay (28 Nov, runs VI*, three rounds):** RE4's sound driver never
+  clears its SPU2 IRQ flag; Play re-raises line 9 every `spu_irq_ticks` (1000) IOP cycles while it
+  stays set: ~165 interrupts a game frame. IOP sections (IOP / IOPkernel / IOPio) and steady fps:
+  - default: 10-11 / 7 / 3, emulation thread 196/204/204, 4.84/4.66/4.67 fps
+  - `spu_irq_edge=1` (once per hit): 12 / 6 / 4, 200/200/204, 4.75/4.75/4.64: no better (the
+    driver polls more)
+  - `spu_irq_ticks=4000`: 8-9 / 7 / <0.5, 193/197/195, 4.88/4.81/4.82 (+2.4%); audio underruns
+    unchanged (~46-47k a run either way; sound always underruns at this speed)
+  - The re-raise interval is an emulator heuristic, not hardware behaviour; a larger one may
+    starve a driver that counts on it. Not changed yet (the user decides: global or RE4 only).
 - **Baseline with all defaults of 27 Nov (VR*_off):** steady 4.80/4.75/4.87 game fps (476/471/486
   game frames in 120 s). Emulation thread 195-200 ms a game frame, of which waiting for VU1
   26-28: about 171 ms of its own work.

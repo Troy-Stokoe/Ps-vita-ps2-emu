@@ -67,7 +67,7 @@ diff --git a/Source/ee/COP_VU.cpp b/Source/ee/COP_VU.cpp
  	m_nIT = m_nFT;
  	m_nIS = m_nFS;
  	m_nID = m_nFD;
-@@ -71,6 +123,83 @@
+@@ -71,6 +123,86 @@
  	}
  }
  
@@ -89,7 +89,9 @@ diff --git a/Source/ee/COP_VU.cpp b/Source/ee/COP_VU.cpp
 +{
 +	uint32 major = opcode >> 26;
 +	if(major == 0x36) return MACRO_NEUTRAL;  //LQC2
-+	if(major == 0x3E) return MACRO_BOUNDARY; //SQC2: a store (the VIF0 FIFO can start VU0)
++	//A store through sp goes to the stack (RAM): it cannot start VU0 (stack spills are common in VU0 code)
++	bool stackStore = (((opcode >> 21) & 0x1F) == 29);
++	if(major == 0x3E) return stackStore ? MACRO_NEUTRAL : MACRO_BOUNDARY; //SQC2: a store (the VIF0 FIFO can start VU0)
 +	if(major == 0x12)
 +	{
 +		uint32 rs = (opcode >> 21) & 0x1F;
@@ -128,8 +130,9 @@ diff --git a/Source/ee/COP_VU.cpp b/Source/ee/COP_VU.cpp
 +		return MACRO_BOUNDARY;                                         //DIV, SQRT, RSQRT, WAITQ, others
 +	}
 +	//EE instructions: stores (a VIF0 or DMA register can start VU0), syscall/break, COP0 end runs
-+	if((major >= 0x28) && (major <= 0x2F)) return MACRO_BOUNDARY; //SB..SWR, SDL/SDR
-+	if((major == 0x39) || (major == 0x3F) || (major == 0x1F)) return MACRO_BOUNDARY; //SWC1, SD, SQ
++	if((major >= 0x28) && (major <= 0x2E)) return stackStore ? MACRO_NEUTRAL : MACRO_BOUNDARY; //SB..SWR
++	if(major == 0x2F) return MACRO_BOUNDARY;                                                  //CACHE
++	if((major == 0x39) || (major == 0x3F) || (major == 0x1F)) return stackStore ? MACRO_NEUTRAL : MACRO_BOUNDARY; //SWC1, SD, SQ
 +	if(major == 0x10) return MACRO_BOUNDARY;                    //COP0
 +	if((major == 0x00) && (((opcode & 0x3F) == 0x0C) || ((opcode & 0x3F) == 0x0D))) return MACRO_BOUNDARY; //SYSCALL, BREAK
 +	return MACRO_NEUTRAL;
@@ -151,7 +154,7 @@ diff --git a/Source/ee/COP_VU.cpp b/Source/ee/COP_VU.cpp
  //////////////////////////////////////////////////
  //General Instructions
  //////////////////////////////////////////////////
-@@ -388,7 +517,7 @@
+@@ -388,7 +520,7 @@
  //03
  void CCOP_VU::VADDbc()
  {
@@ -160,7 +163,7 @@ diff --git a/Source/ee/COP_VU.cpp b/Source/ee/COP_VU.cpp
  }
  
  //04
-@@ -397,7 +526,7 @@
+@@ -397,7 +529,7 @@
  //07
  void CCOP_VU::VSUBbc()
  {
@@ -169,7 +172,7 @@ diff --git a/Source/ee/COP_VU.cpp b/Source/ee/COP_VU.cpp
  }
  
  //08
-@@ -406,7 +535,7 @@
+@@ -406,7 +538,7 @@
  //0B
  void CCOP_VU::VMADDbc()
  {
@@ -178,7 +181,7 @@ diff --git a/Source/ee/COP_VU.cpp b/Source/ee/COP_VU.cpp
  }
  
  //0C
-@@ -415,7 +544,7 @@
+@@ -415,7 +547,7 @@
  //0F
  void CCOP_VU::VMSUBbc()
  {
@@ -187,7 +190,7 @@ diff --git a/Source/ee/COP_VU.cpp b/Source/ee/COP_VU.cpp
  }
  
  //10
-@@ -442,13 +571,13 @@
+@@ -442,13 +574,13 @@
  //1B
  void CCOP_VU::VMULbc()
  {
@@ -203,7 +206,7 @@ diff --git a/Source/ee/COP_VU.cpp b/Source/ee/COP_VU.cpp
  }
  
  //1D
-@@ -460,7 +589,7 @@
+@@ -460,7 +592,7 @@
  //1E
  void CCOP_VU::VMULi()
  {
@@ -212,7 +215,7 @@ diff --git a/Source/ee/COP_VU.cpp b/Source/ee/COP_VU.cpp
  }
  
  //1F
-@@ -472,67 +601,67 @@
+@@ -472,67 +604,67 @@
  //20
  void CCOP_VU::VADDq()
  {
@@ -291,7 +294,7 @@ diff --git a/Source/ee/COP_VU.cpp b/Source/ee/COP_VU.cpp
  }
  
  //2B
-@@ -544,19 +673,19 @@
+@@ -544,19 +676,19 @@
  //2C
  void CCOP_VU::VSUB()
  {
@@ -314,7 +317,7 @@ diff --git a/Source/ee/COP_VU.cpp b/Source/ee/COP_VU.cpp
  }
  
  //2F
-@@ -653,31 +782,31 @@
+@@ -653,31 +785,31 @@
  //
  void CCOP_VU::VADDAbc()
  {
@@ -351,7 +354,7 @@ diff --git a/Source/ee/COP_VU.cpp b/Source/ee/COP_VU.cpp
  }
  
  //////////////////////////////////////////////////
-@@ -699,25 +828,25 @@
+@@ -699,25 +831,25 @@
  //07
  void CCOP_VU::VMULAq()
  {
@@ -381,7 +384,7 @@ diff --git a/Source/ee/COP_VU.cpp b/Source/ee/COP_VU.cpp
  }
  
  //0C
-@@ -776,25 +905,25 @@
+@@ -776,25 +908,25 @@
  //08
  void CCOP_VU::VMADDAq()
  {
@@ -411,7 +414,7 @@ diff --git a/Source/ee/COP_VU.cpp b/Source/ee/COP_VU.cpp
  }
  
  //0C
-@@ -847,25 +976,25 @@
+@@ -847,25 +979,25 @@
  //07
  void CCOP_VU::VMULAi()
  {
@@ -441,7 +444,7 @@ diff --git a/Source/ee/COP_VU.cpp b/Source/ee/COP_VU.cpp
  }
  
  //0B
-@@ -924,13 +1053,13 @@
+@@ -924,13 +1056,13 @@
  //08
  void CCOP_VU::VMADDAi()
  {
