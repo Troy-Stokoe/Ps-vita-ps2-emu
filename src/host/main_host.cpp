@@ -314,7 +314,8 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--vu1-vblank-sync")) Ee::CSubSystem::g_vblankVu1Sync = true; //vu1_vblank_sync=1
 		else if(!std::strcmp(argv[i], "--no-fast-packed")) CGIF::g_fastPacked = false; //gif_fast_packed=0
 		else if(!std::strcmp(argv[i], "--no-bulk-unpack")) CVif::g_bulkUnpack = false; //bulk_unpack=0
-		else if(!std::strcmp(argv[i], "--no-feed-compare")) GsTransferWrite::g_compare = false; //transfer writes store without comparing
+		else if(!std::strcmp(argv[i], "--no-feed-compare")) GsTransferWrite::g_compare = false; //transfer writes store without comparing (the default)
+		else if(!std::strcmp(argv[i], "--feed-compare")) GsTransferWrite::g_compare = true; //transfer writes compare the old bytes (unchanged transfers skipped)
 		else if(!std::strcmp(argv[i], "--no-clip-reject")) CGSH_Hardware::g_clipReject = false; //every clipped world triangle through the CPU clipper
 		else if(!std::strcmp(argv[i], "--clip-reject-check")) CGSH_Hardware::g_clipRejectCheck = true; //rejected triangles clipped anyway: any drawn is a mismatch
 		else if(!std::strcmp(argv[i], "--no-world-share-slots")) CGSH_Hardware::g_worldShareSlots = false; //one draw per world slot batch

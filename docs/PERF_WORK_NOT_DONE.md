@@ -1437,6 +1437,13 @@ headers and comments. The ideas worth testing are in the brief's "Not done yet" 
   SH2's film grain), as two runs without it do. One lazy run started alongside an RE4 run diverged
   (2,483 game frames): load on the PC changes SH2's timing.
 - **On by default for every game** (`CTextureCache::g_lazyTexels`; PC `--no-lazy-texels`).
+- **`feed_compare=0` for every game (patch 0145):** SH2 sends ~2.8 MB of images a game frame (PC
+  `--feed-shapes`: 256x256 PSMCT32 most of all), and only 920 of 73,623 transfers (1.2%) change no
+  byte; comparing reads the old bytes of cold GS memory first. Vita (SC*, three rounds, lazy texels
+  off): feedWrite 110/114/112 to **41/41/40 ms** a game frame, GS idle 259-262 to 317-323, game
+  frames 167/167/160 to 169/171/163 (SH2's wall is VU1). PC: SH2 shots identical. RE4's profile had
+  it since 25 Nov. The cost: a transfer resending the same bytes (menus) refreshes the textures
+  and targets on it instead of being skipped; `feed_compare=1` per game brings the compare back.
 
 ### Cross-block guest register liveness: measured, not built (28 Nov 2026)
 

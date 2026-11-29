@@ -93,6 +93,9 @@ namespace
 int main()
 {
 	std::mt19937 rng(1234);
+	//The checks compare the "changed" answers of compare mode; store only (the default since 28 Nov 2026) is
+	//checked against it in each case
+	GsTransferWrite::g_compare = true;
 	if(!GsTransferWrite::GetPsmt4BlockTables().valid || !GsTransferWrite::GetBlockChunks<CGsPixelFormats::STORAGEPSMCT32>().valid)
 	{
 		std::printf("FAIL: PSMT4 or PSMCT32 block tables not built (layout not as expected)\n");

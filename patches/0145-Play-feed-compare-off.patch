@@ -1,0 +1,28 @@
+diff --git a/Source/gs/GsTransferWrite.h b/Source/gs/GsTransferWrite.h
+--- a/Source/gs/GsTransferWrite.h
++++ b/Source/gs/GsTransferWrite.h
+@@ -37,7 +37,9 @@
+ 	// changes nothing then leaves textures and targets alone). false: they only store and report a
+ 	// change, which is always exact, only that skip is lost (feed_compare=0: Resident Evil 4,
+ 	// where 0.03% of transfers change nothing and the reads of the old bytes cost memory time).
+-	inline bool g_compare = true;
++	// Off for every game since 28 Nov 2026: Vita SH2 gameplay (SC*, three rounds) feedWrite 110-114 to 40-41 ms a
++	// game frame (1.2% of its transfers change nothing); PC SH2 shots identical
++	inline bool g_compare = false;
+ 	// The source rows of the block 2 ahead are prefetched (feed_prefetch): a block reads 8 or 16
+ 	// rows a transfer row apart, more streams than the A9 prefetches by itself (the same pattern
+ 	// made render target read-backs 32% faster with it)
+@@ -401,6 +403,13 @@
+ 		typedef CGsPixelFormats::STORAGEPSMT4 Storage;
+ 		const auto& tables = GetPsmt4BlockTables();
+ 		if(!tables.valid) return trials;
++		//The "changed" answer is checked: compare mode (off by default since 28 Nov 2026)
++		struct COMPARE_ON
++		{
++			bool saved = g_compare;
++			COMPARE_ON() { g_compare = true; }
++			~COMPARE_ON() { g_compare = saved; }
++		} compareOn;
+ 		const uint32* pageOffsets = CGsPixelFormats::CPixelIndexor<Storage>::GetPageOffsets();
+ 		uint32 seed = 0x12345678;
+ 		auto next = [&seed]() { seed = seed * 1664525 + 1013904223; return static_cast<uint8>(seed >> 24); };

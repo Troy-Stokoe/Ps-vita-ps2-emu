@@ -431,7 +431,7 @@ namespace
 		else if(key == "group_submit") Re4Vu1Hle::g_groupSubmit = value != 0; //consecutive world/skin batches as one GS call (on)
 		else if(key == "fast_scope") EmuProfile::g_fastScope = value != 0; //profiler scopes find their thread by the thread register (on)
 		else if(key == "gxm_drain_every") g_drainEvery = static_cast<uint32_t>(value); //timed sceGxmFinish after every Nth present (measuring only, 0)
-		else if(key == "feed_compare") GsTransferWrite::g_compare = value != 0; //transfer writes compare old bytes (skips unchanged transfers; on)
+		else if(key == "feed_compare") GsTransferWrite::g_compare = value != 0; //transfer writes compare old bytes (skips unchanged transfers; off since 28 Nov: SH2 feedWrite 110 to 41 ms)
 		else if(key == "gs_wait_split") g_gsWaitSplit = value != 0; //GS sections split into running/ready/blocked samples (measuring, off)
 		else if(key == "clip_reject") CGSH_Hardware::g_clipReject = value != 0; //world triangles wholly outside one clip plane skip the CPU clipper (exact; on)
 		else if(key == "world_share_slots") CGSH_Hardware::g_worldShareSlots = value != 0; //world batches with the same constants share a draw (exact; on)
