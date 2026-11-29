@@ -1,5 +1,6 @@
 // VuRec verification harness: the IR interpreter against the existing JIT, block by block.
 #include "VuRecVerify.h"
+#include <algorithm>
 #include <cstddef>
 #include <cstdio>
 #include <map>
@@ -24,6 +25,9 @@ namespace
 		std::string error;
 		CFunction function;
 		size_t original = 0, optimized = 0; //IR instructions
+		std::vector<uint32_t> opCounts;    //per Op, in the optimized function
+		uint64_t executions = 0;
+		std::string captured;              //Dump() before optimizing
 	};
 
 	struct VERIFY
@@ -38,6 +42,7 @@ namespace
 		OPT_STATS optStats;
 		uint64_t weightedOriginal = 0, weightedOptimized = 0; //IR instructions times executions
 		std::map<uint32_t, uint64_t> mismatchByBlock;
+		std::vector<uint64_t> opWeighted = std::vector<uint64_t>(static_cast<size_t>(Op::Return) + 1, 0);
 	};
 
 	VERIFY g_verify;
@@ -114,8 +119,12 @@ namespace
 			if(entry->ok)
 			{
 				entry->original = CountInstructions(entry->function);
+				entry->captured = Dump(entry->function);
 				if(g_verify.optimize) Optimize(entry->function, g_verify.optStats);
 				entry->optimized = CountInstructions(entry->function);
+				entry->opCounts.assign(static_cast<size_t>(Op::Return) + 1, 0);
+				for(const auto& b : entry->function.blocks)
+					for(ValueId id : b.insts) entry->opCounts[static_cast<size_t>(entry->function.insts[id].op)]++;
 			}
 		}
 		return *entry;
@@ -134,6 +143,8 @@ namespace
 
 		g_verify.weightedOriginal += entry.original;
 		g_verify.weightedOptimized += entry.optimized;
+		entry.executions++;
+		for(size_t n = 0; n < entry.opCounts.size(); n++) g_verify.opWeighted[n] += entry.opCounts[n];
 		auto memory = reinterpret_cast<uint8_t*>(context.m_vuMem);
 		MIPSSTATE before = context.m_State;
 		std::vector<uint8_t> memoryBefore(memory, memory + g_verify.memSize);
@@ -225,7 +236,41 @@ std::string VuRec::VerifySummary()
 		    << static_cast<double>(g_verify.weightedOptimized) / g_verify.verified << " optimized\n";
 		const auto& s = g_verify.optStats;
 		out << "  optimizer (blocks compiled): loads forwarded " << s.loadsForwarded << ", lanes extracted " << s.lanesExtracted << ", stores removed "
-		    << s.storesRemoved << ", folded " << s.folded << ", branches folded " << s.branchesFolded << ", dead " << s.removed << "\n";
+		    << s.storesRemoved << ", folded " << s.folded << ", branches folded " << s.branchesFolded << ", dead " << s.removed << ", cse " << s.cse << "\n";
+		std::vector<std::pair<uint64_t, size_t>> ops;
+		for(size_t n = 0; n < g_verify.opWeighted.size(); n++)
+			if(g_verify.opWeighted[n]) ops.push_back({g_verify.opWeighted[n], n});
+		std::sort(ops.rbegin(), ops.rend());
+		out << "  IR per block execution by op (static, optimized):";
+		for(const auto& [w, n] : ops) out << " " << OpName(static_cast<Op>(n)) << " " << static_cast<double>(w) / g_verify.verified;
+		out << "\n";
+
+		//The hottest blocks, captured and optimized, for working on the passes
+		std::vector<std::pair<uint64_t, const ENTRY*>> hot;
+		uint64_t pairs = 0;
+		for(const auto& [block, entry] : g_verify.entries)
+		{
+			if(!entry->ok) continue;
+			hot.push_back({entry->executions * entry->optimized, entry.get()});
+			pairs += entry->executions * ((entry->function.end - entry->function.begin) / 8 + 1);
+		}
+		out << "  VU pairs per block execution: " << static_cast<double>(pairs) / g_verify.verified << "\n";
+		std::sort(hot.rbegin(), hot.rend());
+		if(FILE* file = std::fopen("vurec_hot.txt", "w"))
+		{
+			for(size_t n = 0; n < hot.size() && n < 6; n++)
+			{
+				const auto& e = *hot[n].second;
+				std::fprintf(file, "==== block %04X-%04X: %llu executions, %zu IR captured, %zu optimized (%.1f%% of all IR run)\n",
+				             e.function.begin, e.function.end, static_cast<unsigned long long>(e.executions), e.original, e.optimized,
+				             100.0 * hot[n].first / g_verify.weightedOptimized);
+				std::fputs("---- captured\n", file);
+				std::fputs(e.captured.c_str(), file);
+				std::fputs("---- optimized\n", file);
+				std::fputs(Dump(e.function).c_str(), file);
+			}
+			std::fclose(file);
+		}
 	}
 	return out.str();
 }

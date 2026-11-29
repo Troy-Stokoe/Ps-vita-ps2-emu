@@ -1,6 +1,8 @@
 // VuRec optimization passes (docs/VU_RECOMPILER.md). Each keeps the function's results exactly the
 // same; the verification harness checks the optimized function against the existing JIT.
 #include "VuRecOpt.h"
+#include <algorithm>
+#include <cstring>
 #include <map>
 #include <set>
 #include <vector>
@@ -56,12 +58,14 @@ namespace
 		{
 			for(int pass = 0; pass < 3; pass++)
 			{
-				for(auto& block : m_f.blocks) ForwardFields(block, stats);
+				ForwardFieldsGlobal(stats);
 				Rewrite();
 				for(auto& block : m_f.blocks) Fold(block, stats);
 				Rewrite();
+				Cse(stats);
+				Rewrite();
 			}
-			for(auto& block : m_f.blocks) DeadStores(block, stats);
+			DeadStoresGlobal(stats);
 			DeadCode(stats);
 		}
 
@@ -110,6 +114,38 @@ namespace
 			return info;
 		}
 
+		//The context bytes [lo, hi) a LoadRef/StoreRef(Masked) can touch, when its reference is a
+		//context field plus an index bounded by an 'and' with a constant (the flag rings: index & 7)
+		bool ContextRange(const CInst& access, uint32_t& lo, uint32_t& hi) const
+		{
+			const auto& base = m_f.insts[access.a];
+			if(base.op != Op::FieldRef) return false;
+			uint32_t size = (access.type == Type::V128) ? 16 : 4;
+			uint32_t scale = ((access.op == Op::LoadRef) || (access.op == Op::StoreRef)) ? access.scale : 1;
+			uint32_t maxIndex = 0;
+			if(access.b)
+			{
+				uint32_t value = 0;
+				const auto& index = m_f.insts[access.b];
+				if(IsConst(access.b, value)) maxIndex = value;
+				else if((index.op == Op::And) && IsConst(index.b, value)) maxIndex = value;
+				else if((index.op == Op::And) && IsConst(index.a, value)) maxIndex = value;
+				else return false;
+				if(maxIndex > 0x10000) return false;
+			}
+			lo = base.offset;
+			hi = base.offset + maxIndex * scale + size;
+			return true;
+		}
+
+		bool IsConstV(ValueId id, uint32_t (&value)[4]) const
+		{
+			const auto& inst = m_f.insts[id];
+			if((inst.op != Op::Const) || (inst.type != Type::V128)) return false;
+			std::memcpy(value, inst.cst, 16);
+			return true;
+		}
+
 		bool IsConst(ValueId id, uint32_t& value) const
 		{
 			const auto& inst = m_f.insts[id];
@@ -137,9 +173,96 @@ namespace
 			uint32_t size;
 		};
 
-		void ForwardFields(CBlock& block, OPT_STATS& stats)
+		typedef std::map<uint32_t, KNOWN> KNOWN_MAP;
+
+		std::vector<uint32_t> Successors(const CBlock& block) const
 		{
-			std::map<uint32_t, KNOWN> known;
+			std::vector<uint32_t> result;
+			if(block.insts.empty()) return result;
+			const auto& last = m_f.insts[block.insts.back()];
+			if(last.op == Op::Jmp) result.push_back(last.target);
+			else if(last.op == Op::CondJmp)
+			{
+				result.push_back(last.target);
+				if(last.next != last.target) result.push_back(last.next);
+			}
+			return result;
+		}
+
+		//Reachable blocks in reverse post-order from the entry
+		std::vector<uint32_t> ReversePostOrder() const
+		{
+			std::vector<uint32_t> order;
+			if(m_f.blocks.empty()) return order;
+			std::vector<uint8_t> seen(m_f.blocks.size(), 0);
+			std::vector<std::pair<uint32_t, size_t>> stack;
+			stack.push_back({0, 0});
+			seen[0] = 1;
+			while(!stack.empty())
+			{
+				uint32_t blockIndex = stack.back().first;
+				auto successors = Successors(m_f.blocks[blockIndex]);
+				size_t& next = stack.back().second;
+				if(next < successors.size())
+				{
+					uint32_t s = successors[next++];
+					if(!seen[s])
+					{
+						seen[s] = 1;
+						stack.push_back({s, 0});
+					}
+					continue;
+				}
+				order.push_back(blockIndex);
+				stack.pop_back();
+			}
+			std::reverse(order.begin(), order.end());
+			return order;
+		}
+
+		//Field forwarding across blocks: a block starts with what all of its predecessors know at
+		//their ends (a predecessor not done yet, a back edge, knows nothing). A value known on every
+		//path into a block was defined on every path, so its definition dominates the block
+		void ForwardFieldsGlobal(OPT_STATS& stats)
+		{
+			auto order = ReversePostOrder();
+			std::vector<std::vector<uint32_t>> preds(m_f.blocks.size());
+			for(uint32_t b : order)
+				for(uint32_t s : Successors(m_f.blocks[b])) preds[s].push_back(b);
+			std::vector<KNOWN_MAP> exits(m_f.blocks.size());
+			std::vector<uint8_t> done(m_f.blocks.size(), 0);
+			for(uint32_t b : order)
+			{
+				KNOWN_MAP entry;
+				bool first = true;
+				for(uint32_t p : preds[b])
+				{
+					if(!done[p])
+					{
+						entry.clear();
+						break;
+					}
+					if(first)
+					{
+						entry = exits[p];
+						first = false;
+						continue;
+					}
+					for(auto it = entry.begin(); it != entry.end();)
+					{
+						auto found = exits[p].find(it->first);
+						bool same = (found != exits[p].end()) && (found->second.size == it->second.size) &&
+						            (Resolve(found->second.value) == Resolve(it->second.value));
+						it = same ? std::next(it) : entry.erase(it);
+					}
+				}
+				exits[b] = ForwardFields(m_f.blocks[b], stats, std::move(entry));
+				done[b] = 1;
+			}
+		}
+
+		KNOWN_MAP ForwardFields(CBlock& block, OPT_STATS& stats, KNOWN_MAP known)
+		{
 			auto forgetOverlapping = [&](uint32_t offset, uint32_t size) {
 				for(auto it = known.begin(); it != known.end();)
 				{
@@ -208,6 +331,12 @@ namespace
 						if(inst.op == Op::StoreRef) known[offset] = {inst.c, size};
 						break;
 					}
+					uint32_t lo = 0, hi = 0;
+					if(ContextRange(inst, lo, hi))
+					{
+						forgetOverlapping(lo, hi - lo);
+						break;
+					}
 					//Anywhere in the context
 					known.clear();
 					break;
@@ -219,6 +348,7 @@ namespace
 					break;
 				}
 			}
+			return known;
 		}
 
 		void Fold(CBlock& block, OPT_STATS& stats)
@@ -242,8 +372,129 @@ namespace
 					inst.op = Op::Nop;
 					stats.folded++;
 				};
+				uint32_t va[4] = {}, vb[4] = {}, vc[4] = {};
+				bool qa = inst.a && IsConstV(inst.a, va), qb = inst.b && IsConstV(inst.b, vb), qc = inst.c && IsConstV(inst.c, vc);
+				auto toConstV = [&](const uint32_t (&value)[4]) {
+					inst.op = Op::Const;
+					inst.type = Type::V128;
+					std::memcpy(inst.cst, value, 16);
+					inst.a = inst.b = inst.c = 0;
+					inst.mask = inst.imm = 0;
+					stats.folded++;
+				};
+				//Integer-exact lane operations on constants (the same on every back end)
+				auto laneFold = [&](auto fn) {
+					uint32_t r[4];
+					for(int l = 0; l < 4; l++) r[l] = fn(va[l], vb[l], vc[l], l);
+					toConstV(r);
+				};
 				switch(inst.op)
 				{
+				case Op::LoadRef:
+				case Op::StoreRef:
+				{
+					//A context field at a constant index: a plain field access
+					uint32_t index = 0;
+					const auto& base = m_f.insts[inst.a];
+					if((base.op != Op::FieldRef) || (inst.b && !IsConst(inst.b, index))) break;
+					uint32_t offset = base.offset + index * inst.scale;
+					if(inst.op == Op::LoadRef)
+					{
+						inst.op = Op::LoadField;
+						inst.a = inst.b = 0;
+					}
+					else
+					{
+						inst.op = Op::StoreField;
+						inst.a = inst.c;
+						inst.b = inst.c = 0;
+					}
+					inst.offset = offset;
+					stats.folded++;
+					break;
+				}
+				case Op::MdExpandW:
+					if(ka) laneFold([&](uint32_t, uint32_t, uint32_t, int) { return ca; });
+					break;
+				case Op::MdExpandLane:
+					if(qa) laneFold([&](uint32_t, uint32_t, uint32_t, int) { return va[inst.imm & 3]; });
+					else if(m_f.insts[inst.a].op == Op::MdExpandW) toValue(inst.a);
+					break;
+				case Op::MdExtract:
+					if(qa) toConst(va[inst.imm & 3]);
+					else if(m_f.insts[inst.a].op == Op::MdExpandW) toValue(m_f.insts[inst.a].a);
+					break;
+				case Op::MdAddW:
+					if(qa && qb) laneFold([](uint32_t a, uint32_t b, uint32_t, int) { return a + b; });
+					break;
+				case Op::MdSubW:
+					if(qa && qb) laneFold([](uint32_t a, uint32_t b, uint32_t, int) { return a - b; });
+					else if(inst.a == inst.b) laneFold([](uint32_t, uint32_t, uint32_t, int) { return 0u; });
+					break;
+				case Op::MdAnd:
+					if(qa && qb) laneFold([](uint32_t a, uint32_t b, uint32_t, int) { return a & b; });
+					else if(inst.a == inst.b) toValue(inst.a);
+					break;
+				case Op::MdOr:
+					if(qa && qb) laneFold([](uint32_t a, uint32_t b, uint32_t, int) { return a | b; });
+					else if(inst.a == inst.b) toValue(inst.a);
+					break;
+				case Op::MdXor:
+					if(qa && qb) laneFold([](uint32_t a, uint32_t b, uint32_t, int) { return a ^ b; });
+					else if(inst.a == inst.b) laneFold([](uint32_t, uint32_t, uint32_t, int) { return 0u; });
+					break;
+				case Op::MdNot:
+					if(qa) laneFold([](uint32_t a, uint32_t, uint32_t, int) { return ~a; });
+					break;
+				case Op::MdSllW:
+					if(qa) laneFold([&](uint32_t a, uint32_t, uint32_t, int) { return a << inst.imm; });
+					else if(inst.imm == 0) toValue(inst.a);
+					break;
+				case Op::MdSrlW:
+					if(qa) laneFold([&](uint32_t a, uint32_t, uint32_t, int) { return a >> inst.imm; });
+					else if(inst.imm == 0) toValue(inst.a);
+					break;
+				case Op::MdSraW:
+					if(qa) laneFold([&](uint32_t a, uint32_t, uint32_t, int) { return static_cast<uint32_t>(static_cast<int32_t>(a) >> inst.imm); });
+					else if(inst.imm == 0) toValue(inst.a);
+					break;
+				case Op::MdCmpEqW:
+					if(qa && qb) laneFold([](uint32_t a, uint32_t b, uint32_t, int) { return (a == b) ? 0xFFFFFFFFu : 0u; });
+					break;
+				case Op::MdCmpGtW:
+					if(qa && qb) laneFold([](uint32_t a, uint32_t b, uint32_t, int) { return (static_cast<int32_t>(a) > static_cast<int32_t>(b)) ? 0xFFFFFFFFu : 0u; });
+					else if(inst.a == inst.b) laneFold([](uint32_t, uint32_t, uint32_t, int) { return 0u; });
+					break;
+				case Op::MdMinW:
+					if(qa && qb) laneFold([](uint32_t a, uint32_t b, uint32_t, int) { return (static_cast<int32_t>(a) < static_cast<int32_t>(b)) ? a : b; });
+					break;
+				case Op::MdMaxW:
+					if(qa && qb) laneFold([](uint32_t a, uint32_t b, uint32_t, int) { return (static_cast<int32_t>(a) > static_cast<int32_t>(b)) ? a : b; });
+					break;
+				case Op::MdClampS:
+					if(qa)
+					{
+						laneFold([](uint32_t a, uint32_t, uint32_t, int) {
+							int32_t s = static_cast<int32_t>(a);
+							if(s > 0x7F7FFFFF) s = 0x7F7FFFFF;
+							uint32_t u = static_cast<uint32_t>(s);
+							return (u > 0xFF7FFFFFU) ? 0xFF7FFFFFU : u;
+						});
+					}
+					else if(m_f.insts[inst.a].op == Op::MdClampS) toValue(inst.a); //idempotent
+					break;
+				case Op::MdBitSelect:
+					if(qa && qb && qc) laneFold([](uint32_t a, uint32_t b, uint32_t c, int) { return (c & a) | (~c & b); });
+					else if(inst.a == inst.b) toValue(inst.a);
+					else if(qc && !(vc[0] | vc[1] | vc[2] | vc[3])) toValue(inst.b);
+					else if(qc && ((vc[0] & vc[1] & vc[2] & vc[3]) == 0xFFFFFFFF)) toValue(inst.a);
+					break;
+				case Op::MdMovMasked:
+					if((inst.mask & 0xF) == 0) toValue(inst.a);
+					else if((inst.mask & 0xF) == 0xF) toValue(inst.b);
+					else if(inst.a == inst.b) toValue(inst.a);
+					else if(qa && qb) laneFold([&](uint32_t a, uint32_t b, uint32_t, int l) { return (inst.mask & (1 << l)) ? b : a; });
+					break;
 				case Op::Add:
 					if(ka && kb) toConst(ca + cb);
 					else if(kb && (cb == 0)) toValue(inst.a);
@@ -389,10 +640,151 @@ namespace
 		}
 
 		//A field store overwritten later in the same block, with nothing that could read it in between
-		void DeadStores(CBlock& block, OPT_STATS& stats)
+		//Immediate dominators (Cooper, Harvey, Kennedy) over the reachable blocks; -1: unreachable
+		std::vector<int32_t> Dominators(const std::vector<uint32_t>& order) const
 		{
-			//Walking backwards: bytes overwritten later (and not read in between)
-			std::set<uint32_t> covered; //4-byte words of the context
+			std::vector<int32_t> idom(m_f.blocks.size(), -1);
+			std::vector<int32_t> rpoIndex(m_f.blocks.size(), -1);
+			for(size_t n = 0; n < order.size(); n++) rpoIndex[order[n]] = static_cast<int32_t>(n);
+			std::vector<std::vector<uint32_t>> preds(m_f.blocks.size());
+			for(uint32_t b : order)
+				for(uint32_t s : Successors(m_f.blocks[b])) preds[s].push_back(b);
+			if(order.empty()) return idom;
+			idom[order[0]] = static_cast<int32_t>(order[0]);
+			auto intersect = [&](int32_t x, int32_t y) {
+				while(x != y)
+				{
+					while(rpoIndex[x] > rpoIndex[y]) x = idom[x];
+					while(rpoIndex[y] > rpoIndex[x]) y = idom[y];
+				}
+				return x;
+			};
+			bool changed = true;
+			while(changed)
+			{
+				changed = false;
+				for(size_t n = 1; n < order.size(); n++)
+				{
+					uint32_t b = order[n];
+					int32_t newIdom = -1;
+					for(uint32_t p : preds[b])
+					{
+						if(idom[p] == -1) continue;
+						newIdom = (newIdom == -1) ? static_cast<int32_t>(p) : intersect(static_cast<int32_t>(p), newIdom);
+					}
+					if(newIdom != idom[b])
+					{
+						idom[b] = newIdom;
+						changed = true;
+					}
+				}
+			}
+			return idom;
+		}
+
+		static bool IsCseCandidate(Op op)
+		{
+			switch(op)
+			{
+			case Op::Nop:
+			case Op::LoadField:
+			case Op::LoadRef:
+			case Op::LoadRefMasked:
+			case Op::LoadPtrField:
+				return false;
+			default:
+				return IsPure(op);
+			}
+		}
+
+		//Global common subexpressions: a pure operation computed again where an identical one
+		//dominates it is replaced by that one
+		void Cse(OPT_STATS& stats)
+		{
+			auto order = ReversePostOrder();
+			auto idom = Dominators(order);
+			std::vector<uint32_t> blockOf(m_f.insts.size(), 0);
+			for(uint32_t b : order)
+				for(ValueId id : m_f.blocks[b].insts) blockOf[id] = b;
+			auto dominates = [&](uint32_t a, uint32_t b) {
+				while(true)
+				{
+					if(a == b) return true;
+					int32_t up = idom[b];
+					if((up == -1) || (static_cast<uint32_t>(up) == b)) return false;
+					b = static_cast<uint32_t>(up);
+				}
+			};
+			typedef std::vector<uint32_t> KEY;
+			std::map<KEY, std::vector<ValueId>> seen;
+			for(uint32_t b : order)
+			{
+				for(ValueId id : m_f.blocks[b].insts)
+				{
+					auto& inst = m_f.insts[id];
+					if(!IsCseCandidate(inst.op)) continue;
+					inst.a = Resolve(inst.a);
+					inst.b = Resolve(inst.b);
+					inst.c = Resolve(inst.c);
+					KEY key = {static_cast<uint32_t>(inst.op), static_cast<uint32_t>(inst.type), static_cast<uint32_t>(inst.cond),
+					           inst.mask, inst.scale, inst.imm, inst.a, inst.b, inst.c, inst.offset,
+					           inst.cst[0], inst.cst[1], inst.cst[2], inst.cst[3]};
+					auto& list = seen[key];
+					bool replaced = false;
+					for(ValueId other : list)
+					{
+						if(dominates(blockOf[other], b))
+						{
+							Replace(id, other);
+							inst.op = Op::Nop;
+							stats.cse++;
+							replaced = true;
+							break;
+						}
+					}
+					if(!replaced) list.push_back(id);
+				}
+			}
+		}
+
+		//Across blocks: a block's end is covered where all of its successors' entries are (a
+		//successor not done yet, a back edge, covers nothing; leaving the function covers nothing)
+		void DeadStoresGlobal(OPT_STATS& stats)
+		{
+			auto order = ReversePostOrder();
+			std::vector<std::set<uint32_t>> entries(m_f.blocks.size());
+			std::vector<uint8_t> done(m_f.blocks.size(), 0);
+			for(size_t n = order.size(); n-- > 0;)
+			{
+				uint32_t b = order[n];
+				std::set<uint32_t> exit;
+				bool first = true;
+				for(uint32_t s : Successors(m_f.blocks[b]))
+				{
+					if(!done[s])
+					{
+						exit.clear();
+						break;
+					}
+					if(first)
+					{
+						exit = entries[s];
+						first = false;
+						continue;
+					}
+					std::set<uint32_t> both;
+					for(uint32_t w : exit)
+						if(entries[s].count(w)) both.insert(w);
+					exit.swap(both);
+				}
+				entries[b] = DeadStores(m_f.blocks[b], stats, std::move(exit));
+				done[b] = 1;
+			}
+		}
+
+		//Walking backwards: 4-byte words of the context overwritten later (and not read in between)
+		std::set<uint32_t> DeadStores(CBlock& block, OPT_STATS& stats, std::set<uint32_t> covered)
+		{
 			auto read = [&](uint32_t offset, uint32_t size) {
 				for(uint32_t w = offset; w < offset + size; w += 4) covered.erase(w);
 			};
@@ -426,20 +818,25 @@ namespace
 				{
 					auto ref = RefOf(inst.a);
 					if(ref.kind == RefKind::Other) break;
+					uint32_t lo = 0, hi = 0;
+					if(ContextRange(inst, lo, hi))
+					{
+						read(lo, hi - lo); //a store there is not a full overwrite either: kept
+						break;
+					}
 					covered.clear(); //may read or write anything in the context
 					break;
 				}
 				case Op::Call:
-				case Op::Jmp:
-				case Op::CondJmp:
 				case Op::ExitDyn:
 				case Op::Return:
 					covered.clear();
 					break;
 				default:
-					break;
+					break; //Jmp and CondJmp: the successors' entries, given
 				}
 			}
+			return covered;
 		}
 
 		void DeadCode(OPT_STATS& stats)

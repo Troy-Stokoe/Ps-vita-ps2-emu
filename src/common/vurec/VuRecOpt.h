@@ -13,6 +13,7 @@ namespace VuRec
 		uint64_t folded = 0;
 		uint64_t branchesFolded = 0;
 		uint64_t removed = 0;
+		uint64_t cse = 0;
 	};
 
 	//Field forwarding, folding (constants, x + c chains, compares of the same base + offsets),
