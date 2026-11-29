@@ -1,0 +1,106 @@
+diff --git a/Source/MipsExecutor.h b/Source/MipsExecutor.h
+--- a/Source/MipsExecutor.h
++++ b/Source/MipsExecutor.h
+@@ -1,39 +1,41 @@
+-#pragma once
+-
+-#include "Types.h"
+-#include <map>
+-#include <utility>
+-#include <vector>
+-
+-class CMIPS;
+-class CBasicBlock;
+-
+-class CMipsExecutor
+-{
+-public:
+-	virtual ~CMipsExecutor() = default;
+-	virtual void Reset() = 0;
+-	virtual int Execute(int) = 0;
+-	virtual void ClearActiveBlocksInRange(uint32 start, uint32 end, bool executing) = 0;
+-
+-	//Diagnostics (PC runner --vu-block-counts): VU blocks are not linked and each execution is
+-	//counted, by block (VU blocks are cached for good: a block object stands for fixed code), with
+-	//the code the block was made from (micro memory changes as programs are uploaded)
+-	struct VU_BLOCK_COUNT
+-	{
+-		uint32 begin = 0;
+-		uint32 end = 0;
+-		uint64 executions = 0;
+-		std::vector<uint32> code;
+-	};
+-	static inline std::map<const void*, VU_BLOCK_COUNT>* g_vuBlockCounts = nullptr;
+-	//VuRec (src/common/vurec): VU blocks are not linked and each execution goes through this
+-	//hook, which runs the block itself (true) or leaves it to the executor (false)
+-	static inline bool (*g_vuBlockHook)(CMIPS&, CBasicBlock*) = nullptr;
+-
+-#ifdef DEBUGGER_INCLUDED
+-	virtual bool MustBreak() const = 0;
+-	virtual void DisableBreakpointsOnce() = 0;
+-	virtual bool FilterBreakpoint() = 0;
+-#endif
+-};
++#pragma once
++
++#include "Types.h"
++#include <map>
++#include <utility>
++#include <vector>
++
++class CMIPS;
++class CBasicBlock;
++
++class CMipsExecutor
++{
++public:
++	virtual ~CMipsExecutor() = default;
++	virtual void Reset() = 0;
++	virtual int Execute(int) = 0;
++	virtual void ClearActiveBlocksInRange(uint32 start, uint32 end, bool executing) = 0;
++
++	//Diagnostics (PC runner --vu-block-counts): VU blocks are not linked and each execution is
++	//counted, by block (VU blocks are cached for good: a block object stands for fixed code), with
++	//the code the block was made from (micro memory changes as programs are uploaded)
++	struct VU_BLOCK_COUNT
++	{
++		uint32 begin = 0;
++		uint32 end = 0;
++		uint64 executions = 0;
++		std::vector<uint32> code;
++	};
++	static inline std::map<const void*, VU_BLOCK_COUNT>* g_vuBlockCounts = nullptr;
++	//VuRec (src/common/vurec): VU blocks are not linked and each execution goes through this
++	//hook, which runs the block itself (true) or leaves it to the executor (false)
++	static inline bool (*g_vuBlockHook)(CMIPS&, CBasicBlock*) = nullptr;
++	//VuRec: VU blocks in [start, end) cleared (microcode changed); reset: executor reset, cached blocks freed
++	static inline void (*g_vuBlocksCleared)(CMIPS&, uint32 start, uint32 end, bool reset) = nullptr;
++
++#ifdef DEBUGGER_INCLUDED
++	virtual bool MustBreak() const = 0;
++	virtual void DisableBreakpointsOnce() = 0;
++	virtual bool FilterBreakpoint() = 0;
++#endif
++};
+diff --git a/Source/GenericMipsExecutor.h b/Source/GenericMipsExecutor.h
+--- a/Source/GenericMipsExecutor.h
++++ b/Source/GenericMipsExecutor.h
+@@ -340,6 +340,7 @@
+ 
+ 	void ClearActiveBlocksInRangeInternal(uint32 start, uint32 end, CBasicBlock* protectedBlock)
+ 	{
++		if(g_vuBlocksCleared && (m_blockCategory == BLOCK_CATEGORY_PS2_VU)) g_vuBlocksCleared(m_context, start, end, false);
+ 		//Widen scan range since blocks starting before the range can end in the range
+ 		uint32 scanStart = static_cast<uint32>(std::max<int64>(0, static_cast<uint64>(start) - MAX_BLOCK_SIZE));
+ 		uint32 scanEnd = end;
+diff --git a/Source/ee/VuExecutor.cpp b/Source/ee/VuExecutor.cpp
+--- a/Source/ee/VuExecutor.cpp
++++ b/Source/ee/VuExecutor.cpp
+@@ -23,6 +23,7 @@
+ 
+ void CVuExecutor::Reset()
+ {
++	if(g_vuBlocksCleared) g_vuBlocksCleared(m_context, 0, 0xFFFFFFFF, true);
+ 	m_cachedBlocks.clear();
+ 	m_blockNoClamping.clear();
+ 	CGenericMipsExecutor::Reset();

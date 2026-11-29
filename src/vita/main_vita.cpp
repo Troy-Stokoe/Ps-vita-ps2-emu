@@ -429,6 +429,8 @@ namespace
 		else if(key == "vu1_wait_on_stall") CVpu::g_waitOnVifStall = value != 0;
 		else if(key == "vu1_async") CVpu::g_asyncVif1 = value != 0;                //VIF1 work on the VU1 thread (needs threaded_vu1)
 		else if(key == "texture_page_hash_cache") CTextureCache::g_pageHashCache = value != 0; //texture hashes from per-page hashes kept until the page is written (on since 28 Nov: SH2 texHash 40 to 26 ms)
+		else if(key == "vurec_sched") VuRec::g_scheduleMaxLive = static_cast<uint32_t>(value); //VuRec scheduler: vector pressure limit (10; 0 off)
+		else if(key == "vurec_chain") VuRec::g_chaining = value != 0; //VuRec run mode: blocks chained (on)
 		else if(key == "vurec") g_vurecMode = static_cast<int>(value); //VU1 recompiler: 1 run, 2 verify against the JIT (off)
 		else if(key == "vu_short_minmax") VUShared::g_shortComparable = value != 0; //MINI/MAX compare keys with one constant (same results; on since 28 Nov: SH2 VU1 366 to 351 ms)
 		else if(key == "vu1_async_while_running") CVpu::g_asyncWhileRunning = value != 0; //the worker takes queued VIF1 data between a long program's slices (on)
@@ -1136,7 +1138,7 @@ namespace
 			}
 			if(g_vurecMode)
 				VuRec::StartVerify(session->GetVm()->m_ee->m_vpu1->GetContext(), PS2::VUMEM1SIZE, VITAPS2_DATA_DIR "/vurec_verify.txt", true,
-				                   (g_vurecMode == 2) ? VuRec::MODE::VERIFY_ARM : VuRec::MODE::RUN_ARM);
+				                   (g_vurecMode == 2) ? VuRec::MODE::VERIFY_ARM : (g_vurecMode == 3) ? VuRec::MODE::BENCH_ARM : VuRec::MODE::RUN_ARM);
 			session->Boot(path);
 			if(settings.eeSlice != 0) session->GetVm()->SetEeTickStep(static_cast<int>(settings.eeSlice));
 			if(settings.iopRate != 100) session->GetVm()->SetIopRatePercent(static_cast<int>(settings.iopRate));

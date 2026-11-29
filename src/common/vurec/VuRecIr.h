@@ -87,6 +87,7 @@ namespace VuRec
 		MdToInt32TruncS,
 		MdToSingleI32,
 		MdExtract, //I32: lane 'imm' of a (V128)
+		MdInsert,  //V128: a with lane 'imm' replaced by b (I32)
 		//Scalar float (bits in I32)
 		FpAdd,
 		FpSub,
@@ -110,6 +111,7 @@ namespace VuRec
 		CondJmp, //if (a cond b) to block 'target', else to block 'next'
 		ExitDyn, //leave the block through a link slot (an external dynamic jump; cst: the trampoline)
 		Return,  //leave the function (end of the last block)
+		Bail,    //leave the function without having run (nothing written yet): the caller runs the block another way
 	};
 
 	//Conditions as Jitter::CONDITION (unsigned BL BE AB AE, signed LT LE GT GE)

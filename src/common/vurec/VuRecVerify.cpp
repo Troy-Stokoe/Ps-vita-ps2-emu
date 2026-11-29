@@ -7,9 +7,11 @@
 // When comparing, the JIT's results are kept.
 #include "VuRecVerify.h"
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 #include <map>
@@ -23,6 +25,7 @@
 #include "VuRecInterp.h"
 #include "VuRecOpt.h"
 #include "VuRecArm.h"
+#include "VuRecSched.h"
 
 using namespace VuRec;
 
@@ -35,6 +38,8 @@ namespace
 		size_t original = 0, optimized = 0; //IR instructions
 		std::vector<uint32_t> opCounts;    //per Op, in the optimized function
 		uint64_t executions = 0;
+		int64_t armNs = 0, jitNs = 0; //verify (arm): time of each, executions without kicks
+		uint64_t timed = 0;
 		std::string captured; //Dump() before optimizing (PC only)
 		bool armOk = false;
 		std::vector<uint8_t> arm;
@@ -54,23 +59,36 @@ namespace
 		std::map<std::string, uint64_t> unsupported;
 		std::map<std::string, uint64_t> armRefused;
 		uint64_t armExecutions = 0, armWeighted = 0, armSpilledBlocks = 0, armBytes = 0;
-		uint64_t executions = 0, verified = 0, notConverted = 0, mismatches = 0, mismatchBlocks = 0, ran = 0;
+		uint64_t executions = 0, verified = 0, notConverted = 0, mismatches = 0, mismatchBlocks = 0, ran = 0, bailed = 0;
 		uint64_t pairs = 0; //VU pairs of the executions converted
 		bool optimize = false;
 		OPT_STATS optStats;
+		SCHED_STATS schedStats;
 		uint64_t weightedOriginal = 0, weightedOptimized = 0; //IR instructions times executions
 		std::map<uint32_t, uint64_t> mismatchByBlock;
-		std::vector<uint64_t> opWeighted = std::vector<uint64_t>(static_cast<size_t>(Op::Return) + 1, 0);
-		uint64_t nextSummary = 1 << 20;
+		std::vector<uint64_t> opWeighted = std::vector<uint64_t>(static_cast<size_t>(Op::Bail) + 1, 0);
+		uint64_t nextSummary = 1 << 14;
 		std::vector<uint8_t> memoryBefore, memoryOther;
 		std::vector<uint64_t> blockCounts;
+		std::set<const CBasicBlock*> benchQueue; //bench mode: blocks to bench at their next execution
 		uint64_t armDynamic = 0; //PC: ARM instructions the executions would have run
 		uint64_t pairsRun = 0;   //PC: VU pairs run (loop blocks: per iteration)
-		std::vector<uint64_t> opRun = std::vector<uint64_t>(static_cast<size_t>(Op::Return) + 1, 0); //IR run, by op
-		std::vector<uint64_t> armRunByOp = std::vector<uint64_t>(static_cast<size_t>(Op::Return) + 1, 0); //ARM run, by IR op
+		int64_t armNs = 0, jitNs = 0, clockNs = 0;
+		uint64_t timedAll = 0;
+		std::set<std::pair<uint32_t, uint32_t>> flagReaders; //(address, lower opcode) of FM*/FS*/FC* in VU1 micro memory, any time a block was compiled
+		std::vector<uint64_t> opRun = std::vector<uint64_t>(static_cast<size_t>(Op::Bail) + 1, 0); //IR run, by op
+		std::vector<uint64_t> armRunByOp = std::vector<uint64_t>(static_cast<size_t>(Op::Bail) + 1, 0); //ARM run, by IR op
 	};
 
 	VERIFY g_verify;
+}
+
+uint32_t VuRec::g_scheduleMaxLive = 10;
+bool VuRec::g_wrapTest = false;
+bool VuRec::g_chaining = true;
+
+namespace
+{
 
 	bool UsesArm()
 	{
@@ -136,6 +154,22 @@ namespace
 		return "state+" + std::to_string(offset);
 	}
 
+	//The flag readers in VU1 micro memory now (an immediate after an I bit read as an instruction
+	//too: more, never fewer)
+	//Chaining table (VuRecArm.h): the chain entry of the blocks dispatched, by address
+	alignas(64) uint32_t g_chainTable[CHAIN_SLOTS];
+
+	void ScanFlagReaders()
+	{
+		auto map = g_verify.context->m_pMemoryMap;
+		for(uint32_t address = 0; address < 0x4000; address += 8)
+		{
+			uint32_t lower = map->GetInstruction(address);
+			uint32_t op = lower >> 25;
+			if((op >= 0x10) && (op <= 0x1C)) g_verify.flagReaders.insert({address, op});
+		}
+	}
+
 	ENTRY& EntryFor(CBasicBlock* block)
 	{
 		auto& entry = g_verify.entries[block];
@@ -149,12 +183,14 @@ namespace
 			g_verify.unsupported[error]++;
 			return *entry;
 		}
+		ScanFlagReaders();
 		entry->pairs = (entry->function.end - entry->function.begin) / 8 + 1;
 		entry->original = CountInstructions(entry->function);
 		if(g_verify.mode == MODE::VERIFY_INTERP) entry->captured = Dump(entry->function);
 		if(g_verify.optimize || UsesArm()) Optimize(entry->function, g_verify.optStats);
+		if((g_verify.optimize || UsesArm()) && g_scheduleMaxLive) Schedule(entry->function, g_verify.schedStats, g_scheduleMaxLive);
 		entry->optimized = CountInstructions(entry->function);
-		entry->armOk = CompileArm(entry->function, entry->arm, error, &entry->armInfo);
+		entry->armOk = CompileArm(entry->function, entry->arm, error, &entry->armInfo, (g_verify.mode == MODE::RUN_ARM) && g_chaining ? g_chainTable : nullptr);
 		if(!entry->armOk) g_verify.armRefused[error]++;
 		else
 		{
@@ -162,7 +198,7 @@ namespace
 			g_verify.armBytes += entry->arm.size();
 			if(UsesArm()) entry->armFunction = std::make_unique<CMemoryFunction>(entry->arm.data(), entry->arm.size());
 		}
-		entry->opCounts.assign(static_cast<size_t>(Op::Return) + 1, 0);
+		entry->opCounts.assign(static_cast<size_t>(Op::Bail) + 1, 0);
 		for(const auto& b : entry->function.blocks)
 			for(ValueId id : b.insts) entry->opCounts[static_cast<size_t>(entry->function.insts[id].op)]++;
 		return *entry;
@@ -224,6 +260,164 @@ namespace
 		std::fflush(g_verify.log);
 	}
 
+	//Chaining: the code of the blocks the executor dispatched, by address (VuRecArm.h)
+	//(g_chainTable: declared before EntryFor)
+	struct CHAIN_RANGE
+	{
+		uint32_t begin = 0, end = 0;
+	};
+	CHAIN_RANGE g_chainRanges[CHAIN_SLOTS];
+
+	void Register(CBasicBlock* block, const ENTRY& entry)
+	{
+		if(!entry.armInfo.chainEntry) return;
+		uint32_t slot = (block->GetBeginAddress() >> 3) & (CHAIN_SLOTS - 1);
+		auto code = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(entry.armFunction->GetCode())) + entry.armInfo.chainEntry;
+		if(g_chainTable[slot] == code) return;
+		g_chainTable[slot] = code;
+		g_chainRanges[slot] = {block->GetBeginAddress(), block->GetEndAddress()};
+	}
+
+	//Play cleared VU blocks: no chain may reach them any more
+	void BlocksCleared(CMIPS& context, uint32_t start, uint32_t end, bool reset)
+	{
+		if(&context != g_verify.context) return;
+		for(uint32_t slot = 0; slot < CHAIN_SLOTS; slot++)
+		{
+			if(!g_chainTable[slot]) continue;
+			const auto& r = g_chainRanges[slot];
+			if(reset || ((r.begin < end) && (start <= r.end))) g_chainTable[slot] = 0;
+		}
+		//Reset: the blocks are freed (their addresses may come back as other blocks)
+		if(reset) g_verify.entries.clear();
+	}
+
+	//The ARM code: 1 when it ran, 0 when it bailed out (nothing written)
+	int CallCode(const CMemoryFunction& function, CMIPS& context)
+	{
+		return reinterpret_cast<int (*)(void*)>(function.GetCode())(&context);
+	}
+
+	//---- Bench (vurec=3): device cost of the parts of the code ----------------------------------
+
+	//The function with some work taken out (timing only: never run for real)
+	CFunction Variant(const CFunction& source, const char* what)
+	{
+		CFunction f = source;
+		std::vector<ValueId> replace(f.insts.size());
+		for(ValueId id = 0; id < replace.size(); id++) replace[id] = id;
+		std::string w = what;
+		for(auto& block : f.blocks)
+		{
+			for(ValueId id : block.insts)
+			{
+				auto& i = f.insts[id];
+				auto toZero = [&]() {
+					i.op = Op::Const;
+					i.type = Type::I32;
+					i.cst[0] = i.cst[1] = i.cst[2] = i.cst[3] = 0;
+					i.a = i.b = i.c = 0;
+				};
+				bool all = w == "all";
+				if((all || (w == "noflags")) && ((i.op == Op::MdMakeSz) || (i.op == Op::MdMakeSzAcc) || (i.op == Op::MdMakeClip))) toZero();
+				else if((all || (w == "noflags")) && (i.op == Op::MdAccumSz)) replace[id] = i.a;
+				else if((all || (w == "noclamp")) && (i.op == Op::MdClampS)) replace[id] = i.a;
+				else if((all || (w == "novstore")) && (i.op == Op::StoreField) && (f.insts[i.a].type == Type::V128)) i.op = Op::Nop;
+				else if((all || (w == "noring")) && ((i.op == Op::StoreRef) || (i.op == Op::LoadRef)) && (f.insts[i.a].op == Op::FieldRef))
+				{
+					if(i.op == Op::StoreRef) i.op = Op::Nop;
+					else toZero();
+				}
+				else if((all || (w == "nodiv")) && ((i.op == Op::MdDivS) || (i.op == Op::FpDiv) || (i.op == Op::FpRsqrt) || (i.op == Op::FpSqrt) || (i.op == Op::FpRcp)))
+					replace[id] = i.a;
+			}
+		}
+		auto resolve = [&](ValueId v) {
+			while(replace[v] != v) v = replace[v];
+			return v;
+		};
+		for(auto& i : f.insts)
+		{
+			i.a = resolve(i.a);
+			i.b = resolve(i.b);
+			i.c = resolve(i.c);
+			for(auto& arg : i.args) arg = resolve(arg);
+		}
+		for(auto& block : f.blocks)
+		{
+			std::vector<ValueId> kept;
+			for(ValueId id : block.insts)
+				if((f.insts[id].op != Op::Nop) && (resolve(id) == id)) kept.push_back(id);
+			block.insts.swap(kept);
+		}
+		OPT_STATS stats;
+		Optimize(f, stats);
+		return f;
+	}
+
+	void Bench(CMIPS& context, CBasicBlock* block, ENTRY& entry)
+	{
+		constexpr int runs = 300;
+		auto memory = reinterpret_cast<uint8_t*>(context.m_vuMem);
+		MIPSSTATE snapshot = context.m_State;
+		std::vector<uint8_t> memorySnapshot(memory, memory + g_verify.memSize);
+		size_t stateBytes = offsetof(MIPSSTATE, tlbEntries);
+		std::vector<uint32_t> kicks;
+		CVpu::g_kickLog = &kicks;
+		CVpu::g_kickLogOnly = true;
+		auto restore = [&]() { std::memcpy(&context.m_State, &snapshot, stateBytes); };
+		auto timeRuns = [&](auto&& run) {
+			auto start = std::chrono::steady_clock::now();
+			for(int n = 0; n < runs; n++)
+			{
+				restore();
+				run();
+				kicks.clear();
+			}
+			return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+		};
+		int64_t restoreNs = timeRuns([]() {});
+		auto perRun = [&](int64_t ns) { return (ns - restoreNs) / 1000.0 / runs; };
+		double jit = perRun(timeRuns([&]() { block->Execute(); }));
+		double arm = perRun(timeRuns([&]() { CallCode(*entry.armFunction, context); }));
+		std::ostringstream line;
+		char head[160];
+		std::snprintf(head, sizeof(head), "%04X-%04X (%u pairs, executed %llu times): jit %.2f us, arm %.2f us (%.2f)", entry.function.begin,
+		              entry.function.end, entry.pairs, static_cast<unsigned long long>(entry.executions), jit, arm, arm / jit);
+		line << head;
+		for(const char* what : {"noflags", "noclamp", "novstore", "noring", "nodiv", "all"})
+		{
+			CFunction f = Variant(entry.function, what);
+			if(g_scheduleMaxLive)
+			{
+				SCHED_STATS stats;
+				Schedule(f, stats, g_scheduleMaxLive);
+			}
+			std::vector<uint8_t> code;
+			std::string error;
+			if(!CompileArm(f, code, error))
+			{
+				line << "; " << what << " not compiled (" << error << ")";
+				continue;
+			}
+			CMemoryFunction function(code.data(), code.size());
+			double t = perRun(timeRuns([&]() { CallCode(function, context); }));
+			char part[96];
+			std::snprintf(part, sizeof(part), "; %s %.2f (-%.0f%%)", what, t, 100.0 * (arm - t) / arm);
+			line << part;
+		}
+		line << "\n";
+		CVpu::g_kickLog = nullptr;
+		CVpu::g_kickLogOnly = false;
+		context.m_State = snapshot;
+		std::memcpy(memory, memorySnapshot.data(), g_verify.memSize);
+		if(FILE* file = std::fopen((g_verify.directory + "vurec_bench.txt").c_str(), "a"))
+		{
+			std::fputs(line.str().c_str(), file);
+			std::fclose(file);
+		}
+	}
+
 	bool Hook(CMIPS& context, CBasicBlock* block)
 	{
 		if(&context != g_verify.context) return false;
@@ -244,18 +438,42 @@ namespace
 		}
 		entry.executions++;
 
-		if(g_verify.mode == MODE::RUN_ARM)
+		if(g_verify.mode == MODE::BENCH_ARM)
 		{
-			(*entry.armFunction)(&context);
+			//After a while, the hottest blocks benched once each (at their next execution)
+			if((g_verify.executions == 300000) && g_verify.benchQueue.empty())
+			{
+				std::vector<std::pair<uint64_t, const CBasicBlock*>> hot;
+				for(const auto& [b, e] : g_verify.entries)
+					if(e->armOk) hot.push_back({e->executions * e->pairs, b});
+				std::sort(hot.rbegin(), hot.rend());
+				for(size_t n = 0; n < hot.size() && n < 10; n++) g_verify.benchQueue.insert(hot[n].second);
+			}
+			if(g_verify.benchQueue.erase(block)) Bench(context, block, entry);
+		}
+		if((g_verify.mode == MODE::RUN_ARM) || (g_verify.mode == MODE::BENCH_ARM))
+		{
+			if(g_verify.mode == MODE::RUN_ARM) Register(block, entry);
+			if(!CallCode(*entry.armFunction, context))
+			{
+				g_verify.bailed++; //the entry guard: the JIT runs this one
+				return false;
+			}
 			g_verify.ran++;
 			if(g_verify.executions >= g_verify.nextSummary)
 			{
-				g_verify.nextSummary = g_verify.executions + (16 << 20);
+				g_verify.nextSummary = g_verify.executions + (1 << 20);
 				WriteSummaryFile();
 			}
 			return true;
 		}
 
+		if(g_wrapTest && ((g_verify.executions == 1000000) || (g_verify.executions == 2000000)))
+		{
+			//pipeTime moved just before a wrap (signed, then unsigned): the guard and the code
+			//after it are checked (both sides get the same state)
+			context.m_State.pipeTime = (g_verify.executions == 1000000) ? (0x7FFFFFFFU - 3000) : (0xFFFFFFFFU - 3000);
+		}
 		for(size_t n = 0; n < entry.opCounts.size(); n++) g_verify.opWeighted[n] += entry.opCounts[n];
 		auto memory = reinterpret_cast<uint8_t*>(context.m_vuMem);
 		MIPSSTATE before = context.m_State;
@@ -263,16 +481,22 @@ namespace
 
 		//VuRec first, its kicks only logged
 		std::vector<uint32_t> kicksOther, kicksJit;
+		int64_t otherNs = 0, jitNs = 0;
+		bool ran = true;
 		CVpu::g_kickLog = &kicksOther;
 		CVpu::g_kickLogOnly = true;
 		if(UsesArm())
-			(*entry.armFunction)(&context);
+		{
+			auto start = std::chrono::steady_clock::now();
+			ran = CallCode(*entry.armFunction, context) != 0;
+			otherNs = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+		}
 		else if(entry.armOk)
 		{
 			//The IR blocks run: the ARM instructions this execution would run
 			auto& counts = g_verify.blockCounts;
 			counts.assign(entry.function.blocks.size(), 0);
-			Interpret(entry.function, context, &counts);
+			ran = Interpret(entry.function, context, &counts);
 			uint64_t dynamic = entry.armInfo.prologue, iterations = 1;
 			for(size_t n = 0; n < counts.size(); n++)
 			{
@@ -294,9 +518,18 @@ namespace
 			g_verify.pairsRun += iterations * entry.pairs;
 		}
 		else
-			Interpret(entry.function, context);
+			ran = Interpret(entry.function, context);
 		CVpu::g_kickLog = nullptr;
 		CVpu::g_kickLogOnly = false;
+		if(!ran)
+		{
+			//Bailed out (entry guard): nothing written; the JIT runs it, nothing to compare
+			context.m_State = before;
+			std::memcpy(memory, g_verify.memoryBefore.data(), g_verify.memSize);
+			block->Execute();
+			g_verify.bailed++;
+			return true;
+		}
 		MIPSSTATE other = context.m_State;
 		g_verify.memoryOther.assign(memory, memory + g_verify.memSize);
 
@@ -304,7 +537,25 @@ namespace
 		context.m_State = before;
 		std::memcpy(memory, g_verify.memoryBefore.data(), g_verify.memSize);
 		CVpu::g_kickLog = &kicksJit;
-		block->Execute();
+		{
+			auto start = std::chrono::steady_clock::now();
+			block->Execute();
+			jitNs = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+		}
+		if(UsesArm() && kicksOther.empty())
+		{
+			//Timed only without kicks (the JIT's are performed, VuRec's only logged)
+			entry.armNs += otherNs;
+			entry.jitNs += jitNs;
+			entry.timed++;
+			g_verify.armNs += otherNs;
+			g_verify.jitNs += jitNs;
+			//The clock's own cost, measured the same way (subtracted in the summary)
+			auto a0 = std::chrono::steady_clock::now();
+			auto a1 = std::chrono::steady_clock::now();
+			g_verify.clockNs += std::chrono::duration_cast<std::chrono::nanoseconds>(a1 - a0).count();
+			g_verify.timedAll++;
+		}
 		CVpu::g_kickLog = nullptr;
 
 		g_verify.verified++;
@@ -336,7 +587,7 @@ namespace
 		}
 		if(UsesArm() && (g_verify.executions >= g_verify.nextSummary))
 		{
-			g_verify.nextSummary = g_verify.executions + (1 << 20);
+			g_verify.nextSummary = g_verify.executions + (1 << 14);
 			WriteSummaryFile();
 		}
 		return true;
@@ -353,25 +604,38 @@ void VuRec::StartVerify(CMIPS& vu1Context, uint32_t vuMemSize, const std::string
 	g_verify.directory = (slash == std::string::npos) ? std::string() : logPath.substr(0, slash + 1);
 	if(mode != MODE::RUN_ARM) g_verify.log = std::fopen(logPath.c_str(), "w");
 	CMipsExecutor::g_vuBlockHook = &Hook;
+	CMipsExecutor::g_vuBlocksCleared = &BlocksCleared;
 }
 
 std::string VuRec::VerifySummary()
 {
 	std::ostringstream out;
-	static const char* modes[] = {"verify (interpreter)", "verify (arm)", "run (arm)"};
+	static const char* modes[] = {"verify (interpreter)", "verify (arm)", "run (arm)", "bench (arm)"};
 	out << "vurec " << modes[static_cast<int>(g_verify.mode)] << ": " << g_verify.executions << " VU1 block executions, " << g_verify.verified
 	    << " verified, " << g_verify.ran << " ran, " << g_verify.notConverted << " not converted; " << g_verify.mismatches << " mismatches in "
 	    << g_verify.mismatchBlocks << " blocks\n";
 	for(const auto& [why, n] : g_verify.unsupported) out << "  not converted (" << n << " blocks): " << why << "\n";
 	for(const auto& [why, n] : g_verify.armRefused) out << "  arm refused (" << n << " blocks): " << why << "\n";
 	uint64_t converted = g_verify.executions - g_verify.notConverted;
+	{
+		static const char* names[] = {"FCEQ", "FCSET", "FCAND", "FCOR", "?", "FSSET", "FSAND", "FSOR", "FMEQ", "?", "FMAND", "FMOR", "FCGET"};
+		std::map<uint32_t, uint32_t> byOp;
+		for(const auto& [address, op] : g_verify.flagReaders) byOp[op]++;
+		out << "  flag readers seen in VU1 micro memory:";
+		for(const auto& [op, n] : byOp) out << " " << names[op - 0x10] << " " << n;
+		out << "\n";
+	}
 	if(!converted) return out.str();
 	out << "  IR instructions per block execution: " << static_cast<double>(g_verify.weightedOriginal) / converted << " captured, "
 	    << static_cast<double>(g_verify.weightedOptimized) / converted << " optimized; VU pairs per block execution "
 	    << static_cast<double>(g_verify.pairs) / converted << "\n";
 	const auto& s = g_verify.optStats;
-	out << "  optimizer (blocks compiled): loads forwarded " << s.loadsForwarded << ", lanes extracted " << s.lanesExtracted << ", stores removed "
-	    << s.storesRemoved << ", folded " << s.folded << ", branches folded " << s.branchesFolded << ", dead " << s.removed << ", cse " << s.cse << "\n";
+	out << "  optimizer (blocks compiled): loads forwarded " << s.loadsForwarded << ", lanes extracted " << s.lanesExtracted << ", lanes inserted " << s.lanesInserted << ", stores removed "
+	    << s.storesRemoved << ", folded " << s.folded << ", branches folded " << s.branchesFolded << ", dead " << s.removed << ", cse " << s.cse << ", guarded " << s.guards << "; bailed "
+	    << g_verify.bailed << " executions\n";
+	if(g_verify.schedStats.blocks)
+		out << "  scheduler: " << g_verify.schedStats.blocks << " blocks, " << g_verify.schedStats.moved << " instructions moved, modelled A9 cycles "
+		    << g_verify.schedStats.cyclesBefore << " to " << g_verify.schedStats.cyclesAfter << " (each block once)\n";
 	if(g_verify.armExecutions)
 	{
 		out << "  arm: " << static_cast<double>(g_verify.armWeighted) / g_verify.armExecutions << " instructions per block execution (static; "
@@ -381,6 +645,31 @@ std::string VuRec::VerifySummary()
 			out << "  arm run (PC, from the IR blocks run): " << static_cast<double>(g_verify.armDynamic) / g_verify.armExecutions
 			    << " instructions per block execution, " << static_cast<double>(g_verify.armDynamic) / g_verify.pairsRun << " per VU pair run ("
 			    << static_cast<double>(g_verify.pairsRun) / g_verify.armExecutions << " pairs per execution)\n";
+	}
+	if(g_verify.jitNs && g_verify.timedAll)
+	{
+		//Net of the clock's own cost (one now() to the next, measured alongside)
+		double clock = static_cast<double>(g_verify.clockNs) / g_verify.timedAll;
+		double armNet = g_verify.armNs - clock * g_verify.timedAll, jitNet = g_verify.jitNs - clock * g_verify.timedAll;
+		char head[256];
+		std::snprintf(head, sizeof(head), "  time (executions without kicks, clock cost %.2f us subtracted): arm %.0f ms, jit %.0f ms (arm/jit %.3f)\n",
+		              clock / 1000.0, armNet / 1e6, jitNet / 1e6, armNet / jitNet);
+		out << head;
+		std::vector<std::pair<int64_t, const ENTRY*>> byTime;
+		for(const auto& [block, entry] : g_verify.entries)
+			if(entry->timed) byTime.push_back({entry->jitNs, entry.get()});
+		std::sort(byTime.rbegin(), byTime.rend());
+		for(size_t n = 0; n < byTime.size() && n < 14; n++)
+		{
+			const auto& e = *byTime[n].second;
+			double jit = e.jitNs / 1000.0 / e.timed - clock / 1000.0, arm = e.armNs / 1000.0 / e.timed - clock / 1000.0;
+			char line[256];
+			std::snprintf(line, sizeof(line),
+			              "    %04X-%04X: %5.1f%% of jit time; per execution jit %7.2f us, arm %7.2f us (%.2f); %u pairs, %u arm instructions, %u spilled\n",
+			              e.function.begin, e.function.end, 100.0 * (e.jitNs - clock * e.timed) / jitNet, jit, arm, arm / jit, e.pairs,
+			              e.armInfo.instructions, e.armInfo.gprSpilled + e.armInfo.qSpilled);
+			out << line;
+		}
 	}
 	if(g_verify.verified)
 	{

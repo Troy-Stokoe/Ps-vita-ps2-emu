@@ -121,7 +121,7 @@ namespace
 	}
 }
 
-void VuRec::Interpret(const CFunction& f, CMIPS& context, std::vector<uint64_t>* blockCounts)
+bool VuRec::Interpret(const CFunction& f, CMIPS& context, std::vector<uint64_t>* blockCounts)
 {
 	std::vector<V128> values(f.insts.size());
 	auto ctx = reinterpret_cast<uint8_t*>(&context);
@@ -288,6 +288,10 @@ void VuRec::Interpret(const CFunction& f, CMIPS& context, std::vector<uint64_t>*
 			case Op::MdToInt32TruncS: for(int l = 0; l < 4; l++) r.w[l] = TruncToInt(F(a.w[l])); break;
 			case Op::MdToSingleI32: for(int l = 0; l < 4; l++) r.w[l] = B(static_cast<float>(static_cast<int32_t>(a.w[l]))); break;
 			case Op::MdExtract: r.w[0] = a.w[i.imm & 3]; break;
+			case Op::MdInsert:
+				r = a;
+				r.w[i.imm & 3] = b.w[0];
+				break;
 			case Op::FpAdd: r.w[0] = B(F(a.w[0]) + F(b.w[0])); break;
 			case Op::FpSub: r.w[0] = B(F(a.w[0]) - F(b.w[0])); break;
 			case Op::FpMul: r.w[0] = B(F(a.w[0]) * F(b.w[0])); break;
@@ -330,10 +334,12 @@ void VuRec::Interpret(const CFunction& f, CMIPS& context, std::vector<uint64_t>*
 				break;
 			case Op::ExitDyn:
 			case Op::Return:
-				return;
+				return true;
+			case Op::Bail:
+				return false;
 			}
 			if(jumped) break;
 		}
-		if(!jumped) return;
+		if(!jumped) return true;
 	}
 }

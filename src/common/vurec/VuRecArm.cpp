@@ -24,7 +24,9 @@
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <cstddef>
 #include "AArch32Assembler.h"
+#include "MIPS.h"
 #include "MemStream.h"
 
 using namespace VuRec;
@@ -107,8 +109,9 @@ namespace
 	class CArmCompiler
 	{
 	public:
-		CArmCompiler(const CFunction& f)
+		CArmCompiler(const CFunction& f, const uint32_t* chainTable)
 		    : m_f(f)
+		    , m_chainTable(chainTable)
 		    , m_values(f.insts.size())
 		    , m_valueInstructions(f.insts.size(), 0)
 		{
@@ -123,7 +126,7 @@ namespace
 			Intervals();
 			Allocate(false);
 			Allocate(true);
-			if(m_qSlots * 16 + m_gSlots * 4 > 4000)
+			if(m_qSlots * 16 + m_gSlots * 4 > (m_chainTable ? CHAIN_FLAG : 4000))
 			{
 				error = "frame too large";
 				return false;
@@ -158,6 +161,7 @@ namespace
 				info->prologue = prologue;
 				info->blockInstructions = std::move(blockInstructions);
 				info->valueInstructions = std::move(m_valueInstructions);
+				info->chainEntry = m_chainEntry;
 				info->frameBytes = m_frameBytes;
 				info->gprSpilled = m_gprSpilled;
 				info->qSpilled = m_qSpilled;
@@ -226,7 +230,7 @@ namespace
 					return false;
 				}
 				Op last = m_f.insts[insts.back()].op;
-				if((last != Op::Jmp) && (last != Op::CondJmp) && (last != Op::ExitDyn) && (last != Op::Return))
+				if((last != Op::Jmp) && (last != Op::CondJmp) && (last != Op::ExitDyn) && (last != Op::Return) && (last != Op::Bail))
 				{
 					error = "block without terminator";
 					return false;
@@ -322,6 +326,7 @@ namespace
 			case Op::CondJmp:
 			case Op::ExitDyn:
 			case Op::Return:
+			case Op::Bail:
 				return false;
 			case Op::Call:
 				return i.retType != Type::None;
@@ -503,6 +508,7 @@ namespace
 			switch(i.op)
 			{
 			case Op::MdMovMasked: return (i.a != i.b) ? i.a : 0;
+			case Op::MdInsert: return i.a;
 			case Op::LoadRefMasked: return i.c;
 			case Op::MdBitSelect: return ((i.c != i.a) && (i.c != i.b)) ? i.c : 0;
 			default: return 0;
@@ -916,6 +922,7 @@ namespace
 		void Prologue()
 		{
 			m_frameBytes = (m_qSlots * 16 + m_gSlots * 4 + 15) & ~15U;
+			if(m_chainTable) m_frameBytes = CHAIN_FRAME; //one frame for the whole chain (its last 16 bytes: the chained flag)
 			m_asm.Stmdb(ASM::rSP, 0x4FF0); //r4-r11, lr
 			m_asm.Vpush(ASM::d8, 8);
 			m_asm.Mov(ASM::r11, ASM::r0);
@@ -934,7 +941,33 @@ namespace
 					m_asm.Sub(ASM::rSP, ASM::rSP, ASM::r12);
 				}
 			}
+			if(m_chainTable)
+			{
+				//First entry: not chained (a bail then returns 0). Blocks jumping here come in below
+				m_asm.Mov(ASM::r0, ASM::MakeImmediateAluOperand(0, 0));
+				m_asm.Str(ASM::r0, ASM::rSP, ASM::MakeImmediateLdrAddress(CHAIN_FLAG));
+				m_chainEntry = static_cast<uint32_t>(m_stream.GetSize());
+			}
 			if(m_clamp) LoadClampMasks();
+		}
+
+		static constexpr uint32_t CHAIN_FLAG = CHAIN_FRAME - 16;
+
+		//Leaving through an exit that continues: to the next block's code when the table has it
+		void ChainExit()
+		{
+			auto exit = m_asm.CreateLabel();
+			m_asm.Ldr(ASM::r0, ASM::r11, ASM::MakeImmediateLdrAddress(offsetof(MIPSSTATE, nPC)));
+			m_asm.Ubfx(ASM::r0, ASM::r0, 3, 11);
+			LoadConst(ASM::r12, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(m_chainTable)));
+			m_asm.Ldr(ASM::r12, ASM::r12, ASM::MakeRegisterLdrAddress(ASM::r0, ASM::SHIFT_LSL, 2));
+			m_asm.Mov(ASM::r0, ASM::MakeImmediateAluOperand(1, 0));
+			m_asm.Cmp(ASM::r12, ASM::MakeImmediateAluOperand(0, 0));
+			m_asm.BCc(ASM::CONDITION_EQ, exit);
+			m_asm.Str(ASM::r0, ASM::rSP, ASM::MakeImmediateLdrAddress(CHAIN_FLAG));
+			m_asm.Bx(ASM::r12);
+			m_asm.MarkLabel(exit);
+			Epilogue(); //r0 = 1
 		}
 
 		void LoadClampMasks()
@@ -1481,6 +1514,17 @@ namespace
 				CommitR(id, d);
 				break;
 			}
+			case Op::MdInsert:
+			{
+				auto a = UseQ(i.a, ASM::q14);
+				auto b = UseR(i.b, ASM::r0);
+				auto d = DefQ(id);
+				uint8_t lane = i.imm & 3;
+				MoveQ(d, a);
+				m_asm.Vmov((lane < 2) ? Lo(d) : Hi(d), b, lane & 1);
+				CommitQ(id, d);
+				break;
+			}
 			case Op::MdMovMasked:
 			{
 				auto a = UseQ(i.a, ASM::q14);
@@ -1633,7 +1677,22 @@ namespace
 				if(static_cast<int32_t>(i.next) != m_nextBlock) m_asm.BCc(ASM::CONDITION_AL, m_labels[i.next]);
 				break;
 			case Op::ExitDyn:
+				if(m_chainTable)
+				{
+					ChainExit();
+					break;
+				}
+				[[fallthrough]];
 			case Op::Return:
+				m_asm.Mov(ASM::r0, ASM::MakeImmediateAluOperand(1, 0)); //ran
+				Epilogue();
+				break;
+			case Op::Bail:
+				//Not run: nothing was written (0; in a chain the blocks before ran: 1, nPC is this block)
+				if(m_chainTable)
+					m_asm.Ldr(ASM::r0, ASM::rSP, ASM::MakeImmediateLdrAddress(CHAIN_FLAG));
+				else
+					m_asm.Mov(ASM::r0, ASM::MakeImmediateAluOperand(0, 0));
 				Epilogue();
 				break;
 			default:
@@ -1644,6 +1703,8 @@ namespace
 		}
 
 		const CFunction& m_f;
+		const uint32_t* m_chainTable = nullptr;
+		uint32_t m_chainEntry = 0;
 		std::vector<VALUE> m_values;
 		std::vector<uint16_t> m_valueInstructions;
 		std::vector<uint32_t> m_order;
@@ -1664,8 +1725,8 @@ namespace
 	};
 }
 
-bool VuRec::CompileArm(const CFunction& f, std::vector<uint8_t>& code, std::string& error, ARM_INFO* info)
+bool VuRec::CompileArm(const CFunction& f, std::vector<uint8_t>& code, std::string& error, ARM_INFO* info, const uint32_t* chainTable)
 {
-	CArmCompiler compiler(f);
+	CArmCompiler compiler(f, chainTable);
 	return compiler.Compile(code, error, info);
 }

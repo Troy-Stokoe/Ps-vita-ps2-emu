@@ -66,6 +66,7 @@ const char* VuRec::OpName(Op op)
 	case Op::MdToInt32TruncS: return "md.toint32";
 	case Op::MdToSingleI32: return "md.tosingle";
 	case Op::MdExtract: return "md.extract";
+	case Op::MdInsert: return "md.insert";
 	case Op::FpAdd: return "fp.add";
 	case Op::FpSub: return "fp.sub";
 	case Op::FpMul: return "fp.mul";
@@ -86,6 +87,7 @@ const char* VuRec::OpName(Op op)
 	case Op::CondJmp: return "condjmp";
 	case Op::ExitDyn: return "exitdyn";
 	case Op::Return: return "return";
+	case Op::Bail: return "bail";
 	}
 	return "?";
 }

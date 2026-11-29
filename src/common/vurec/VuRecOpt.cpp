@@ -26,6 +26,7 @@ namespace
 		case Op::CondJmp:
 		case Op::ExitDyn:
 		case Op::Return:
+		case Op::Bail:
 		case Op::Nop:
 			return false;
 		default:
@@ -70,6 +71,8 @@ namespace
 			}
 			DeadStoresGlobal(stats);
 			DeadCode(stats);
+			if(m_guardOffset) stats.guards++;
+			InsertGuard();
 		}
 
 	private:
@@ -441,6 +444,40 @@ namespace
 				case Op::StoreField:
 				{
 					uint32_t size = (inst.type == Type::V128) ? 16 : 4;
+					if(size == 4)
+					{
+						//A lane of a known vector (MFIR, ILW into a VF): the vector with that lane
+						//replaced is known instead
+						ValueId vector = 0;
+						uint32_t base = 0;
+						for(const auto& [offset, k] : known)
+						{
+							if((k.size == 16) && (inst.offset >= offset) && (inst.offset < offset + 16) && (((inst.offset - offset) & 3) == 0))
+							{
+								vector = k.value;
+								base = offset;
+								break;
+							}
+						}
+						if(vector)
+						{
+							CInst insert;
+							insert.op = Op::MdInsert;
+							insert.type = Type::V128;
+							insert.a = vector;
+							insert.b = inst.a;
+							insert.imm = static_cast<uint8_t>((inst.offset - base) / 4);
+							uint32_t storeOffset = inst.offset;
+							ValueId insertId = m_f.Add(insert);
+							m_replace.push_back(insertId);
+							block.insts.insert(block.insts.begin() + n + 1, insertId);
+							n++;
+							forgetOverlapping(storeOffset, 4);
+							known[base] = {insertId, 16};
+							stats.lanesInserted++;
+							break;
+						}
+					}
 					forgetOverlapping(inst.offset, size);
 					known[inst.offset] = {inst.a, size};
 					break;
@@ -480,6 +517,186 @@ namespace
 				}
 			}
 			return known;
+		}
+
+		//How far pipeTime can move inside the function, when it only moves forward by small
+		//constants: every store to it is (a loaded pipeTime) + c, nothing else may write it and
+		//there is no loop. Then any loaded pipeTime is the entry's + [0, drift]. false otherwise
+		bool PipeTimeDrift(uint32_t& drift)
+		{
+			if(m_driftKnown)
+			{
+				drift = m_drift;
+				return m_driftOk;
+			}
+			m_driftKnown = true;
+			m_driftOk = false;
+			m_drift = 0;
+			constexpr uint32_t pipeTime = offsetof(MIPSSTATE, pipeTime);
+			auto order = ReversePostOrder();
+			std::vector<int32_t> rank(m_f.blocks.size(), -1);
+			for(size_t n = 0; n < order.size(); n++) rank[order[n]] = static_cast<int32_t>(n);
+			for(uint32_t b : order)
+			{
+				for(uint32_t s : Successors(m_f.blocks[b]))
+					if(rank[s] <= rank[b]) return false; //a loop
+				for(ValueId id : m_f.blocks[b].insts)
+				{
+					const auto& inst = m_f.insts[id];
+					switch(inst.op)
+					{
+					case Op::Call:
+						return false;
+					case Op::StoreRef:
+					case Op::StoreRefMasked:
+					{
+						if(RefOf(inst.a).kind == RefKind::Other) break;
+						uint32_t lo = 0, hi = 0;
+						if(!ContextRange(inst, lo, hi) || ((lo < pipeTime + 4) && (pipeTime < hi))) return false;
+						break;
+					}
+					case Op::StoreField:
+					{
+						uint32_t size = (inst.type == Type::V128) ? 16 : 4;
+						if(!((inst.offset < pipeTime + 4) && (pipeTime < inst.offset + size))) break;
+						if((inst.offset != pipeTime) || (size != 4)) return false;
+						ValueId v = Resolve(inst.a);
+						uint32_t c = 0;
+						const auto& def = m_f.insts[v];
+						if((def.op == Op::Add) && IsConst(def.b, c) && IsPipeTimeLoad(Resolve(def.a)) && (c < 0x1000)) m_drift += c;
+						else if(!IsPipeTimeLoad(v)) return false;
+						break;
+					}
+					default:
+						break;
+					}
+				}
+			}
+			if(m_drift >= 0x10000) return false;
+			m_driftOk = true;
+			drift = m_drift;
+			return true;
+		}
+
+		bool IsPipeTimeLoad(ValueId v) const
+		{
+			const auto& inst = m_f.insts[v];
+			return (inst.op == Op::LoadField) && (inst.type == Type::I32) && (inst.offset == offsetof(MIPSSTATE, pipeTime));
+		}
+
+		//a cond b decided at compile time: both constants, or x + oa against x + ob of one x.
+		//Equality holds whatever x is; the ordered forms only while x + offset does not wrap,
+		//which the function's entry guard checks for the entry pipeTime (m_guardOffset)
+		bool DecideCompare(Cond cond, ValueId a, ValueId b, bool& result)
+		{
+			uint32_t ca = 0, cb = 0;
+			bool ka = a && IsConst(a, ca), kb = b && IsConst(b, cb);
+			ValueId xa = a, xb = b;
+			uint32_t oa = 0, ob = 0;
+			if(ka && kb)
+			{
+				xa = xb = 0;
+				oa = ca;
+				ob = cb;
+			}
+			else
+			{
+				auto split = [&](ValueId& v, uint32_t& offset) {
+					const auto& def = m_f.insts[v];
+					uint32_t c = 0;
+					if((def.op == Op::Add) && IsConst(def.b, c))
+					{
+						v = def.a;
+						offset = c;
+					}
+				};
+				split(xa, oa);
+				split(xb, ob);
+			}
+			if(xa != xb) return false;
+			bool ordered = (cond != Cond::EQ) && (cond != Cond::NE);
+			if(ordered && !(ka && kb))
+			{
+				//Only a loaded pipeTime (the entry's + [0, drift]) with small offsets: guarded
+				uint32_t drift = 0;
+				if(!IsPipeTimeLoad(xa) || (oa >= 0x10000) || (ob >= 0x10000) || !PipeTimeDrift(drift)) return false;
+				m_guardOffset = std::max(m_guardOffset, std::max(oa, ob) + drift + 1);
+			}
+			int32_t sa = static_cast<int32_t>(oa), sb = static_cast<int32_t>(ob);
+			switch(cond)
+			{
+			case Cond::EQ: result = oa == ob; return true;
+			case Cond::NE: result = oa != ob; return true;
+			case Cond::BL: result = oa < ob; return true;
+			case Cond::BE: result = oa <= ob; return true;
+			case Cond::AB: result = oa > ob; return true;
+			case Cond::AE: result = oa >= ob; return true;
+			case Cond::LT: result = sa < sb; return true;
+			case Cond::LE: result = sa <= sb; return true;
+			case Cond::GT: result = sa > sb; return true;
+			case Cond::GE: result = sa >= sb; return true;
+			default: return false;
+			}
+		}
+
+		//The entry guard for the folded ordered compares: the function bails (the block runs
+		//another way) when pipeTime + [0, K) would wrap, as a signed or an unsigned value
+		void InsertGuard()
+		{
+			if(!m_guardOffset) return;
+			uint32_t k = m_guardOffset;
+			uint32_t moved = static_cast<uint32_t>(m_f.blocks.size());
+			uint32_t bail = moved + 1, second = moved + 2;
+			for(auto& block : m_f.blocks)
+			{
+				if(block.insts.empty()) continue;
+				auto& last = m_f.insts[block.insts.back()];
+				if(((last.op == Op::Jmp) || (last.op == Op::CondJmp)) && (last.target == 0)) last.target = moved;
+				if((last.op == Op::CondJmp) && (last.next == 0)) last.next = moved;
+			}
+			m_f.blocks.push_back(m_f.blocks[0]); //moved: the old entry
+			auto add = [&](CBlock& block, CInst inst) {
+				ValueId id = m_f.Add(inst);
+				block.insts.push_back(id);
+				return id;
+			};
+			auto constant = [&](CBlock& block, uint32_t value) {
+				CInst c;
+				c.op = Op::Const;
+				c.type = Type::I32;
+				c.cst[0] = value;
+				return add(block, c);
+			};
+			CBlock guard, bailBlock, guard2;
+			CInst load;
+			load.op = Op::LoadField;
+			load.type = Type::I32;
+			load.offset = offsetof(MIPSSTATE, pipeTime);
+			ValueId time = add(guard, load);
+			auto check = [&](CBlock& block, uint32_t zoneStart, uint32_t next) {
+				CInst sub;
+				sub.op = Op::Sub;
+				sub.type = Type::I32;
+				sub.a = time;
+				sub.b = constant(block, zoneStart);
+				ValueId into = add(block, sub);
+				CInst jump;
+				jump.op = Op::CondJmp;
+				jump.cond = Cond::BL;
+				jump.a = into;
+				jump.b = constant(block, k);
+				jump.target = bail;
+				jump.next = next;
+				add(block, jump);
+			};
+			check(guard, 0x80000000U - k, second); //signed: (INT_MAX - K, INT_MAX]
+			check(guard2, 0U - k, moved);         //unsigned: (UINT_MAX - K, UINT_MAX]
+			CInst out;
+			out.op = Op::Bail;
+			add(bailBlock, out);
+			m_f.blocks[0] = guard;
+			m_f.blocks.push_back(bailBlock);
+			m_f.blocks.push_back(guard2);
 		}
 
 		void Fold(CBlock& block, OPT_STATS& stats)
@@ -554,6 +771,16 @@ namespace
 				case Op::MdExtract:
 					if(qa) toConst(va[inst.imm & 3]);
 					else if(m_f.insts[inst.a].op == Op::MdExpandW) toValue(m_f.insts[inst.a].a);
+					else if(m_f.insts[inst.a].op == Op::MdInsert)
+					{
+						const auto& insert = m_f.insts[inst.a];
+						if((insert.imm & 3) == (inst.imm & 3)) toValue(insert.b);
+						else
+						{
+							inst.a = insert.a; //another lane: the vector before the insert
+							stats.folded++;
+						}
+					}
 					break;
 				case Op::MdAddW:
 					if(qa && qb) laneFold([](uint32_t a, uint32_t b, uint32_t, int) { return a + b; });
@@ -706,57 +933,8 @@ namespace
 					break;
 				case Op::Cmp:
 				{
-					//Both sides "x + constant" with the same x (pipeTime + offsets): decided now
-					ValueId xa = inst.a, xb = inst.b;
-					uint32_t oa = 0, ob = 0;
-					if(ka && kb)
-					{
-						xa = xb = 0;
-						oa = ca;
-						ob = cb;
-					}
-					else
-					{
-						auto split = [&](ValueId& v, uint32_t& offset) {
-							const auto& def = m_f.insts[v];
-							uint32_t c = 0;
-							if((def.op == Op::Add) && IsConst(def.b, c))
-							{
-								v = def.a;
-								offset = c;
-							}
-						};
-						split(xa, oa);
-						split(xb, ob);
-					}
-					if(xa != xb) break;
-					//Same base (x + oa against x + ob): only equality is exact whatever x is (the
-					//ordered forms wrap around with x; pipeTime does after ~2^31 cycles). Ordered
-					//compares are left to a guarded version of the function (to come)
-					if(!(ka && kb) && (inst.cond != Cond::EQ) && (inst.cond != Cond::NE)) break;
-					int32_t sa = static_cast<int32_t>(oa), sb = static_cast<int32_t>(ob);
 					bool result = false;
-					switch(inst.cond)
-					{
-					case Cond::EQ: result = oa == ob; break;
-					case Cond::NE: result = oa != ob; break;
-					case Cond::LT: result = sa < sb; break;
-					case Cond::LE: result = sa <= sb; break;
-					case Cond::GT: result = sa > sb; break;
-					case Cond::GE: result = sa >= sb; break;
-					default:
-						if(!(ka && kb)) goto noFold;
-						switch(inst.cond)
-						{
-						case Cond::BL: result = oa < ob; break;
-						case Cond::BE: result = oa <= ob; break;
-						case Cond::AB: result = oa > ob; break;
-						case Cond::AE: result = oa >= ob; break;
-						default: goto noFold;
-						}
-					}
-					toConst(result ? 1 : 0);
-				noFold:
+					if(DecideCompare(inst.cond, inst.a, inst.b, result)) toConst(result ? 1 : 0);
 					break;
 				}
 				case Op::Select:
@@ -765,24 +943,9 @@ namespace
 					break;
 				case Op::CondJmp:
 				{
-					if(ka && kb)
+					bool taken = false;
+					if(DecideCompare(inst.cond, inst.a, inst.b, taken))
 					{
-						bool taken = false;
-						int32_t sa = static_cast<int32_t>(ca), sb = static_cast<int32_t>(cb);
-						switch(inst.cond)
-						{
-						case Cond::EQ: taken = ca == cb; break;
-						case Cond::NE: taken = ca != cb; break;
-						case Cond::BL: taken = ca < cb; break;
-						case Cond::BE: taken = ca <= cb; break;
-						case Cond::AB: taken = ca > cb; break;
-						case Cond::AE: taken = ca >= cb; break;
-						case Cond::LT: taken = sa < sb; break;
-						case Cond::LE: taken = sa <= sb; break;
-						case Cond::GT: taken = sa > sb; break;
-						case Cond::GE: taken = sa >= sb; break;
-						default: break;
-						}
 						inst.op = Op::Jmp;
 						inst.target = taken ? inst.target : inst.next;
 						inst.a = inst.b = 0;
@@ -1053,6 +1216,7 @@ namespace
 				case Op::Call:
 				case Op::ExitDyn:
 				case Op::Return:
+				case Op::Bail:
 					covered.clear();
 					ringCovered.clear();
 					break;
@@ -1108,6 +1272,9 @@ namespace
 
 		CFunction& m_f;
 		std::vector<ValueId> m_replace;
+		uint32_t m_guardOffset = 0; //ordered pipeTime compares folded: the entry guard's K
+		bool m_driftKnown = false, m_driftOk = false;
+		uint32_t m_drift = 0;
 	};
 }
 

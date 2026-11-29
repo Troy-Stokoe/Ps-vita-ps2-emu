@@ -9,11 +9,13 @@ namespace VuRec
 	{
 		uint64_t loadsForwarded = 0;
 		uint64_t lanesExtracted = 0;
+		uint64_t lanesInserted = 0;
 		uint64_t storesRemoved = 0;
 		uint64_t folded = 0;
 		uint64_t branchesFolded = 0;
 		uint64_t removed = 0;
 		uint64_t cse = 0;
+		uint64_t guards = 0; //functions with an entry guard (ordered pipeTime compares folded)
 	};
 
 	//Field forwarding, folding (constants, x + c chains, compares of the same base + offsets),

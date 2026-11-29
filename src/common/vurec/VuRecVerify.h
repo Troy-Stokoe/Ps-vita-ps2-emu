@@ -11,6 +11,7 @@ namespace VuRec
 		VERIFY_INTERP, //PC: the IR interpreter against the existing JIT
 		VERIFY_ARM,    //Vita: VuRec's ARM code against the existing JIT
 		RUN_ARM,       //Vita: VuRec's ARM code runs the blocks it handles
+		BENCH_ARM,     //Vita: as RUN_ARM; the hottest blocks benched once (vurec_bench.txt)
 	};
 
 	//Every VU1 block execution of the given context goes through VuRec (docs/VU_RECOMPILER.md).
@@ -20,6 +21,12 @@ namespace VuRec
 	//optimize: VuRecOpt before interpreting (always for the ARM code)
 	void StartVerify(CMIPS& vu1Context, uint32_t vuMemSize, const std::string& logPath, bool optimize, MODE mode = MODE::VERIFY_INTERP);
 	std::string VerifySummary();
+	//The scheduler's vector pressure limit (VuRecSched); 0: blocks not scheduled
+	extern uint32_t g_scheduleMaxLive;
+	//Verify: pipeTime moved just before its wraps at the 1M and 2M-th executions (tests the entry guard)
+	extern bool g_wrapTest;
+	//Run mode: blocks jump straight to the next block's code (setting vurec_chain)
+	extern bool g_chaining;
 	//vurec_hot.txt (the hottest blocks' IR) and vurec_hot_XXXX.bin (their ARM code)
 	void WriteHotBlocks();
 }
