@@ -1,0 +1,91 @@
+diff --git a/Source/MipsExecutor.h b/Source/MipsExecutor.h
+--- a/Source/MipsExecutor.h
++++ b/Source/MipsExecutor.h
+@@ -1,6 +1,9 @@
+ #pragma once
+ 
+ #include "Types.h"
++#include <map>
++#include <utility>
++#include <vector>
+ 
+ class CMipsExecutor
+ {
+@@ -10,6 +13,18 @@
+ 	virtual int Execute(int) = 0;
+ 	virtual void ClearActiveBlocksInRange(uint32 start, uint32 end, bool executing) = 0;
+ 
++	//Diagnostics (PC runner --vu-block-counts): VU blocks are not linked and each execution is
++	//counted, by block (VU blocks are cached for good: a block object stands for fixed code), with
++	//the code the block was made from (micro memory changes as programs are uploaded)
++	struct VU_BLOCK_COUNT
++	{
++		uint32 begin = 0;
++		uint32 end = 0;
++		uint64 executions = 0;
++		std::vector<uint32> code;
++	};
++	static inline std::map<const void*, VU_BLOCK_COUNT>* g_vuBlockCounts = nullptr;
++
+ #ifdef DEBUGGER_INCLUDED
+ 	virtual bool MustBreak() const = 0;
+ 	virtual void DisableBreakpointsOnce() = 0;
+diff --git a/Source/GenericMipsExecutor.h b/Source/GenericMipsExecutor.h
+--- a/Source/GenericMipsExecutor.h
++++ b/Source/GenericMipsExecutor.h
+@@ -86,6 +86,17 @@
+ 				entry.pc = address;
+ 				entry.entry = block->GetLinkEntryAddress();
+ 			}
++			if(g_vuBlockCounts && (m_blockCategory == BLOCK_CATEGORY_PS2_VU) && !block->IsEmpty())
++			{
++				auto& count = (*g_vuBlockCounts)[block];
++				if(count.executions == 0)
++				{
++					count.begin = block->GetBeginAddress();
++					count.end = block->GetEndAddress();
++					for(uint32 a = count.begin; a <= count.end; a += 4) count.code.push_back(m_context.m_pMemoryMap->GetInstruction(a));
++				}
++				count.executions++;
++			}
+ 			block->Execute();
+ 			EmuProfile::g_dispatches[profileIndex]++;
+ 		}
+@@ -196,6 +207,13 @@
+ 	{
+ 		auto block = m_blockLookup.FindBlockAt(startAddress);
+ 
++		if(g_vuBlockCounts && (m_blockCategory == BLOCK_CATEGORY_PS2_VU))
++		{
++			//Diagnostics: every VU block goes back to the executor, where it is counted
++			block->SetOutLink(LINK_SLOT_NEXT, std::end(m_blockOutLinks));
++			block->SetOutLink(LINK_SLOT_BRANCH, std::end(m_blockOutLinks));
++			return;
++		}
+ 		if(!block->HasLinkSlot(LINK_SLOT_NEXT))
+ 		{
+ 			//Blocks ending in j/jal/jr/jalr have no fall-through exit
+diff --git a/Source/ee/VuBasicBlock.h b/Source/ee/VuBasicBlock.h
+--- a/Source/ee/VuBasicBlock.h
++++ b/Source/ee/VuBasicBlock.h
+@@ -24,6 +24,8 @@
+ 	//Loops keep their most used VF registers in host registers (vu_loop_vectors): unfinished,
+ 	//off (the code generator crashed on RE4's loop with it on)
+ 	static inline bool g_promoteLoopVectors = false;
++	//Measuring only (vu_arm_dump --flags-dead-outside): no MAC flag result is taken as read after the block
++	static inline bool g_flagsDeadOutside = false;
+ 	static inline uint64 g_loopVariants = 0;
+ 
+ protected:
+diff --git a/Source/ee/VuBasicBlock.cpp b/Source/ee/VuBasicBlock.cpp
+--- a/Source/ee/VuBasicBlock.cpp
++++ b/Source/ee/VuBasicBlock.cpp
+@@ -849,7 +849,7 @@
+ 	}
+ 
+ 	//Simulate usage from outside our block
+-	for(uint32 relativePipeTime = maxPipeTime; relativePipeTime < extendedMaxPipeTime; relativePipeTime++)
++	for(uint32 relativePipeTime = maxPipeTime; !g_flagsDeadOutside && (relativePipeTime < extendedMaxPipeTime); relativePipeTime++)
+ 	{
+ 		uint32 pipeTimeForResult = flagsResults[relativePipeTime];
+ 		if(pipeTimeForResult != g_undefinedMACflagsResult)

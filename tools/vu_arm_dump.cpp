@@ -57,6 +57,7 @@ int main(int argc, char** argv)
 	for(int i = 4; i < argc; i++)
 	{
 		if(!std::strcmp(argv[i], "--out") && (i + 1 < argc)) out = argv[++i];
+		else if(!std::strcmp(argv[i], "--flags-dead-outside")) CVuBasicBlock::g_flagsDeadOutside = true;
 		else if(!std::strcmp(argv[i], "--no-clamp")) CVuBasicBlock::g_extraCompileHints |= VUShared::COMPILEHINT_NO_CLAMPING;
 	}
 

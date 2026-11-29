@@ -351,6 +351,7 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--vif-ring-kb") && (i + 1 < argc)) CVpu::g_asyncRingSize = static_cast<uint32>(std::atoi(argv[++i])) * 1024; //VIF1 ring size (power of 2, >= 128)
 		else if(!std::strcmp(argv[i], "--spu-slow-reads")) Iop::CSubSystem::g_spuSlowCounts = new std::map<uint32, uint64>(); //SPU reads and DMAs that pause the mixer, by address
 		else if(!std::strcmp(argv[i], "--vif-publish-batch") && i + 1 < argc) CVpu::g_publishBatch = std::max(1, std::atoi(argv[++i]));
+		else if(!std::strcmp(argv[i], "--vu-block-counts")) CMipsExecutor::g_vuBlockCounts = new std::map<const void*, CMipsExecutor::VU_BLOCK_COUNT>(); //vublocks.txt: VU block executions and code (no VU block linking)
 		else if(!std::strcmp(argv[i], "--audio-hash")) g_audioHash = true;
 		else if(!std::strcmp(argv[i], "--iop-calls")) CIopBios::g_callCounting = true; //IOP HLE calls and syscalls counted, listed at the end
 		else if(!std::strcmp(argv[i], "--spu-irq-adaptive")) Iop::CSubSystem::g_spuIrqAdaptive = true;
@@ -824,6 +825,18 @@ int main(int argc, char** argv)
 				for(const auto& entry : CIopBios::g_callCounts) std::printf("iopcall %s %u\n", entry.first.c_str(), entry.second);
 			std::printf("stale relayout: relayouts carrying stale rows %llu, downloads skipping stale rows %llu\n", (unsigned long long)CGSH_Hardware::g_staleRelayouts,
 			            (unsigned long long)CGSH_Hardware::g_staleRelayoutSkips);
+			if(CMipsExecutor::g_vuBlockCounts)
+				if(FILE* file = std::fopen("vublocks.txt", "w"))
+				{
+					std::fprintf(file, "begin end executions code\n");
+					for(const auto& [block, count] : *CMipsExecutor::g_vuBlockCounts)
+					{
+						std::fprintf(file, "%04X %04X %llu ", count.begin, count.end, (unsigned long long)count.executions);
+						for(uint32 word : count.code) std::fprintf(file, "%08X", word);
+						std::fprintf(file, "\n");
+					}
+					std::fclose(file);
+				}
 			if(g_audioHash) std::printf("audio: %llu samples, hash %016llx\n", (unsigned long long)CAudioHashHandler::samples, (unsigned long long)CAudioHashHandler::hash);
 			std::printf("spu irq: reraises %u ignored %u at_longer_gap %u; hits %u, cleared by read %u, by control %u\n", ad[0], ad[1], ad[2],
 			            irq[0].load() + irq[1].load(), irq[3].load(), irq[4].load());
