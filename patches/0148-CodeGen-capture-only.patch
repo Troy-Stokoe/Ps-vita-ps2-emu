@@ -1,0 +1,68 @@
+diff --git a/include/Jitter.h b/include/Jitter.h
+--- a/include/Jitter.h
++++ b/include/Jitter.h
+@@ -61,6 +61,21 @@
+ 		virtual void Begin();
+ 		virtual void End();
+ 
++		//VuRec (src/common/vurec): End() keeps the statements of a capture-only jitter instead of
++		//compiling them; they are read through GetCapturedBlocks (id, statements; in order) and
++		//GetCapturedLabel (label -> block id)
++		void SetCaptureOnly(bool capture)
++		{
++			m_captureOnly = capture;
++		}
++		struct CAPTURED_BLOCK
++		{
++			uint32 id = 0;
++			const StatementList* statements = nullptr;
++		};
++		std::vector<CAPTURED_BLOCK> GetCapturedBlocks() const;
++		bool GetCapturedLabel(LABEL, uint32& blockId) const;
++
+ 		bool IsStackEmpty() const;
+ 
+ 		void BeginIf(CONDITION);
+@@ -470,6 +485,7 @@
+ 		LabelMapType m_labels;
+ 
+ 		bool m_codeGenSupportsCmpSelect = false;
++		bool m_captureOnly = false;
+ 	};
+ 
+ }
+diff --git a/src/Jitter.cpp b/src/Jitter.cpp
+--- a/src/Jitter.cpp
++++ b/src/Jitter.cpp
+@@ -45,9 +45,31 @@
+ 	assert(m_blockStarted == true);
+ 	m_blockStarted = false;
+ 
++	if(m_captureOnly) return;
+ 	Compile();
+ }
+ 
++std::vector<CJitter::CAPTURED_BLOCK> CJitter::GetCapturedBlocks() const
++{
++	std::vector<CAPTURED_BLOCK> blocks;
++	for(const auto& basicBlock : m_basicBlocks)
++	{
++		CAPTURED_BLOCK block;
++		block.id = basicBlock.id;
++		block.statements = &basicBlock.statements;
++		blocks.push_back(block);
++	}
++	return blocks;
++}
++
++bool CJitter::GetCapturedLabel(LABEL label, uint32& blockId) const
++{
++	auto found = m_labels.find(label);
++	if(found == m_labels.end()) return false;
++	blockId = found->second;
++	return true;
++}
++
+ bool CJitter::IsStackEmpty() const
+ {
+ 	return m_shadow.GetCount() == 0;
