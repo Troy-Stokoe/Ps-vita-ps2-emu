@@ -81,6 +81,8 @@ namespace
 		std::string directory; //for the summary and dumps ("" or ending with '/')
 		std::unordered_map<const CBasicBlock*, std::unique_ptr<ENTRY>> entries;
 		std::unordered_map<uint32_t, ENTRY*> byAddress; //the latest entry for a start address
+		int64_t runNs = 0;      //run mode: time in VuRec's code (chains included), clock included
+		uint64_t runCalls = 0;
 		ENTRY* previous = nullptr;      //run modes: the block dispatched last (successor profile)
 		bool previousContinued = false; //and it left with no exception
 		uint64_t regionsBuilt = 0, regionExecutions = 0, regionsDropped = 0, clears = 0;
@@ -115,6 +117,7 @@ uint32_t VuRec::g_scheduleMaxLive = 6; //measured best on the Vita (0, 6, 10)
 bool VuRec::g_wrapTest = false;
 bool VuRec::g_chaining = true;
 bool VuRec::g_regions = true;
+bool VuRec::g_timeRuns = false;
 uint32_t VuRec::g_trainExecutions = 100000;
 
 namespace
@@ -612,7 +615,18 @@ namespace
 		{
 			//(a region waiting for a stale member: the block stays with the hook until it can run)
 			if((g_verify.mode == MODE::RUN_ARM) && trained && !(entry.region && !useRegion)) Register(block, *activeCode, activeInfo);
-			if(!CallCode(*activeCode, context))
+			int ranCode = 0;
+			if(g_timeRuns)
+			{
+				//(a clock read is a system call on the Vita: only when asked)
+				auto runStart = std::chrono::steady_clock::now();
+				ranCode = CallCode(*activeCode, context);
+				g_verify.runNs += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - runStart).count();
+				g_verify.runCalls++;
+			}
+			else
+				ranCode = CallCode(*activeCode, context);
+			if(!ranCode)
 			{
 				g_verify.bailed++; //the entry guard: the JIT runs this one
 				return false;
@@ -621,7 +635,7 @@ namespace
 			g_verify.previousContinued = context.m_State.nHasException == 0;
 			if(g_verify.executions >= g_verify.nextSummary)
 			{
-				g_verify.nextSummary = g_verify.executions + (1 << 14);
+				g_verify.nextSummary = g_verify.executions + (1 << 20); //run mode: rarely (it is not free)
 				WriteSummaryFile();
 			}
 			return true;
@@ -817,6 +831,9 @@ std::string VuRec::VerifySummary()
 	    << " verified, " << g_verify.ran << " ran, " << g_verify.notConverted << " not converted; " << g_verify.mismatches << " mismatches in "
 	    << g_verify.mismatchBlocks << " blocks\n";
 	for(const auto& [why, n] : g_verify.unsupported) out << "  not converted (" << n << " blocks): " << why << "\n";
+	if(g_verify.runCalls)
+		out << "  run: " << g_verify.runNs / 1000000 << " ms in VuRec code over " << g_verify.runCalls << " calls (chains), "
+		    << static_cast<double>(g_verify.runNs) / g_verify.runCalls / 1000.0 << " us a call\n";
 	for(const auto& [why, n] : g_verify.armRefused) out << "  arm refused (" << n << " blocks): " << why << "\n";
 	uint64_t converted = g_verify.executions - g_verify.notConverted;
 	{
