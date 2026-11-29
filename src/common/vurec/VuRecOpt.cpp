@@ -2,8 +2,11 @@
 // same; the verification harness checks the optimized function against the existing JIT.
 #include "VuRecOpt.h"
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <map>
+#include <tuple>
+#include "MIPS.h"
 #include <set>
 #include <vector>
 
@@ -125,18 +128,100 @@ namespace
 			uint32_t maxIndex = 0;
 			if(access.b)
 			{
-				uint32_t value = 0;
-				const auto& index = m_f.insts[access.b];
-				if(IsConst(access.b, value)) maxIndex = value;
-				else if((index.op == Op::And) && IsConst(index.b, value)) maxIndex = value;
-				else if((index.op == Op::And) && IsConst(index.a, value)) maxIndex = value;
-				else return false;
+				if(!MaxValue(access.b, maxIndex)) return false;
 				if(maxIndex > 0x10000) return false;
 			}
 			lo = base.offset;
 			hi = base.offset + maxIndex * scale + size;
 			return true;
 		}
+
+		//The flag pipelines' ring indices: every writer stores (index + 1) & 7 (MIPS.h FLAG_PIPELINE),
+		//so a loaded index is 0..7
+		static bool IsRingIndexField(uint32_t offset)
+		{
+			return (offset == offsetof(MIPSSTATE, pipeMac.index)) || (offset == offsetof(MIPSSTATE, pipeSticky.index)) ||
+			       (offset == offsetof(MIPSSTATE, pipeClip.index));
+		}
+
+		static constexpr uint32_t RING_MASK = FLAG_PIPELINE_SLOTS - 1;
+
+		//An upper bound of an I32 value, when one is known
+		bool MaxValue(ValueId id, uint32_t& max, int depth = 0) const
+		{
+			if(IsConst(id, max)) return true;
+			if(depth > 8) return false;
+			const auto& inst = m_f.insts[id];
+			if(inst.op == Op::And)
+			{
+				uint32_t ma = 0, mb = 0;
+				bool ka = MaxValue(inst.a, ma, depth + 1), kb = MaxValue(inst.b, mb, depth + 1);
+				if(ka && kb) max = std::min(ma, mb);
+				else if(ka) max = ma;
+				else if(kb) max = mb;
+				else return false;
+				return true;
+			}
+			if((inst.op == Op::LoadField) && (inst.type == Type::I32) && IsRingIndexField(inst.offset))
+			{
+				max = RING_MASK;
+				return true;
+			}
+			return false;
+		}
+
+		//A flag ring slot index as (x + c) & 7 of some base value x
+		bool RingSlot(ValueId index, ValueId& x, uint32_t& c) const
+		{
+			index = Resolve(index);
+			const auto& inst = m_f.insts[index];
+			uint32_t mask = 0, max = 0;
+			ValueId p = 0;
+			if((inst.op == Op::And) && IsConst(inst.b, mask)) p = inst.a;
+			else if((inst.op == Op::And) && IsConst(inst.a, mask)) p = inst.b;
+			if(p && (mask == RING_MASK))
+			{
+				p = Resolve(p);
+				const auto& add = m_f.insts[p];
+				uint32_t k = 0;
+				if((add.op == Op::Add) && IsConst(add.b, k))
+				{
+					x = Resolve(add.a);
+					c = k & RING_MASK;
+				}
+				else
+				{
+					x = p;
+					c = 0;
+				}
+				return true;
+			}
+			if(MaxValue(index, max) && (max <= RING_MASK))
+			{
+				x = index;
+				c = 0;
+				return true;
+			}
+			return false;
+		}
+
+		//A 32-bit ring access (context field + slot * 4): (field offset, x, c)
+		typedef std::tuple<uint32_t, ValueId, uint32_t> RING_KEY;
+
+		bool RingKey(const CInst& access, RING_KEY& key) const
+		{
+			if((access.type != Type::I32) || !access.b || (access.scale != 4)) return false;
+			if((access.op != Op::LoadRef) && (access.op != Op::StoreRef)) return false;
+			const auto& base = m_f.insts[Resolve(access.a)];
+			if(base.op != Op::FieldRef) return false;
+			ValueId x = 0;
+			uint32_t c = 0;
+			if(!RingSlot(access.b, x, c)) return false;
+			key = RING_KEY(base.offset, x, c);
+			return true;
+		}
+
+		static constexpr uint32_t RING_BYTES = FLAG_PIPELINE_SLOTS * 4;
 
 		bool IsConstV(ValueId id, uint32_t (&value)[4]) const
 		{
@@ -263,17 +348,61 @@ namespace
 
 		KNOWN_MAP ForwardFields(CBlock& block, OPT_STATS& stats, KNOWN_MAP known)
 		{
+			//Flag ring slots known in this block: (field, x, c) -> value
+			std::map<RING_KEY, ValueId> ring;
+			auto forgetRings = [&](uint32_t offset, uint32_t size) {
+				for(auto it = ring.begin(); it != ring.end();)
+				{
+					uint32_t base = std::get<0>(it->first);
+					bool overlaps = (base < offset + size) && (offset < base + RING_BYTES);
+					it = overlaps ? ring.erase(it) : std::next(it);
+				}
+			};
 			auto forgetOverlapping = [&](uint32_t offset, uint32_t size) {
 				for(auto it = known.begin(); it != known.end();)
 				{
 					bool overlaps = (it->first < offset + size) && (offset < it->first + it->second.size);
 					it = overlaps ? known.erase(it) : std::next(it);
 				}
+				forgetRings(offset, size);
 			};
 			for(size_t n = 0; n < block.insts.size(); n++)
 			{
 				ValueId id = block.insts[n];
 				auto& inst = m_f.insts[id];
+				RING_KEY key;
+				if(((inst.op == Op::LoadRef) || (inst.op == Op::StoreRef)) && RingKey(inst, key))
+				{
+					uint32_t base = std::get<0>(key);
+					if(inst.op == Op::LoadRef)
+					{
+						auto found = ring.find(key);
+						if(found != ring.end())
+						{
+							Replace(id, found->second);
+							inst.op = Op::Nop;
+							stats.loadsForwarded++;
+						}
+						else
+							ring[key] = id;
+						continue;
+					}
+					//A slot written: the fields of the ring forgotten, its other slots kept only
+					//when they are the same x with another c (never the same slot)
+					for(auto it = known.begin(); it != known.end();)
+					{
+						bool overlaps = (it->first < base + RING_BYTES) && (base < it->first + it->second.size);
+						it = overlaps ? known.erase(it) : std::next(it);
+					}
+					for(auto it = ring.begin(); it != ring.end();)
+					{
+						bool sameRing = std::get<0>(it->first) == base;
+						bool kept = !sameRing || ((std::get<1>(it->first) == std::get<1>(key)) && (std::get<2>(it->first) != std::get<2>(key)));
+						it = kept ? std::next(it) : ring.erase(it);
+					}
+					ring[key] = inst.c;
+					continue;
+				}
 				switch(inst.op)
 				{
 				case Op::LoadField:
@@ -339,10 +468,12 @@ namespace
 					}
 					//Anywhere in the context
 					known.clear();
+					ring.clear();
 					break;
 				}
 				case Op::Call:
 					known.clear();
+					ring.clear();
 					break;
 				default:
 					break;
@@ -522,10 +653,36 @@ namespace
 					else if(inst.a == inst.b) toConst(0);
 					break;
 				case Op::And:
+				{
+					uint32_t max = 0;
+					bool lowMask = kb && (cb != 0) && (((cb + 1) & cb) == 0); //2^n - 1
 					if(ka && kb) toConst(ca & cb);
 					else if((kb && (cb == 0)) || (ka && (ca == 0))) toConst(0);
 					else if(kb && (cb == 0xFFFFFFFF)) toValue(inst.a);
+					else if(lowMask && MaxValue(inst.a, max) && (max <= cb)) toValue(inst.a); //already in range
+					else if(lowMask && (m_f.insts[inst.a].op == Op::Add))
+					{
+						//((z & m2) + k) & m -> (z + k) & m when m2 keeps m's bits (addition mod 2^n)
+						const auto& add = m_f.insts[inst.a];
+						uint32_t k = 0, m2 = 0;
+						if(!IsConst(add.b, k)) break;
+						const auto& inner = m_f.insts[add.a];
+						if((inner.op != Op::And) || !IsConst(inner.b, m2) || ((m2 & cb) != cb)) break;
+						ValueId z = inner.a;
+						CInst sum;
+						sum.op = Op::Add;
+						sum.type = Type::I32;
+						sum.a = z;
+						sum.b = add.b;
+						ValueId sumId = m_f.Add(sum);
+						m_replace.push_back(sumId);
+						block.insts.insert(block.insts.begin() + n, sumId);
+						n++;
+						m_f.insts[id].a = sumId;
+						stats.folded++;
+					}
 					break;
+				}
 				case Op::Or:
 					if(ka && kb) toConst(ca | cb);
 					else if(kb && (cb == 0)) toValue(inst.a);
@@ -715,6 +872,33 @@ namespace
 					b = static_cast<uint32_t>(up);
 				}
 			};
+			//Pointer fields (VU memory's address) that nothing in the function may write: their
+			//loads are common subexpressions too
+			bool anyContextWrite = false;
+			std::vector<std::pair<uint32_t, uint32_t>> written; //context byte ranges stored to
+			for(uint32_t b : order)
+			{
+				for(ValueId id : m_f.blocks[b].insts)
+				{
+					const auto& inst = m_f.insts[id];
+					if(inst.op == Op::Call) anyContextWrite = true;
+					else if(inst.op == Op::StoreField)
+						written.push_back({inst.offset, inst.offset + ((inst.type == Type::V128) ? 16 : 4)});
+					else if((inst.op == Op::StoreRef) || (inst.op == Op::StoreRefMasked))
+					{
+						if(RefOf(inst.a).kind == RefKind::Other) continue;
+						uint32_t lo = 0, hi = 0;
+						if(ContextRange(inst, lo, hi)) written.push_back({lo, hi});
+						else anyContextWrite = true;
+					}
+				}
+			}
+			auto pointerKept = [&](uint32_t offset) {
+				if(anyContextWrite) return false;
+				for(const auto& [lo, hi] : written)
+					if((offset < hi) && (lo < offset + sizeof(void*))) return false;
+				return true;
+			};
 			typedef std::vector<uint32_t> KEY;
 			std::map<KEY, std::vector<ValueId>> seen;
 			for(uint32_t b : order)
@@ -722,7 +906,8 @@ namespace
 				for(ValueId id : m_f.blocks[b].insts)
 				{
 					auto& inst = m_f.insts[id];
-					if(!IsCseCandidate(inst.op)) continue;
+					bool candidate = IsCseCandidate(inst.op) || ((inst.op == Op::LoadPtrField) && pointerKept(inst.offset));
+					if(!candidate) continue;
 					inst.a = Resolve(inst.a);
 					inst.b = Resolve(inst.b);
 					inst.c = Resolve(inst.c);
@@ -785,13 +970,50 @@ namespace
 		//Walking backwards: 4-byte words of the context overwritten later (and not read in between)
 		std::set<uint32_t> DeadStores(CBlock& block, OPT_STATS& stats, std::set<uint32_t> covered)
 		{
+			//Flag ring slots written later in this block, not read in between
+			std::set<RING_KEY> ringCovered;
+			auto readRings = [&](uint32_t offset, uint32_t size) {
+				for(auto it = ringCovered.begin(); it != ringCovered.end();)
+				{
+					uint32_t base = std::get<0>(*it);
+					bool overlaps = (base < offset + size) && (offset < base + RING_BYTES);
+					it = overlaps ? ringCovered.erase(it) : std::next(it);
+				}
+			};
 			auto read = [&](uint32_t offset, uint32_t size) {
 				for(uint32_t w = offset; w < offset + size; w += 4) covered.erase(w);
+				readRings(offset, size);
 			};
 			for(size_t n = block.insts.size(); n-- > 0;)
 			{
 				ValueId id = block.insts[n];
 				auto& inst = m_f.insts[id];
+				RING_KEY key;
+				if(((inst.op == Op::LoadRef) || (inst.op == Op::StoreRef)) && RingKey(inst, key))
+				{
+					uint32_t base = std::get<0>(key);
+					if(inst.op == Op::StoreRef)
+					{
+						if(ringCovered.count(key))
+						{
+							inst.op = Op::Nop;
+							stats.storesRemoved++;
+							continue;
+						}
+						for(uint32_t w = base; w < base + RING_BYTES; w += 4) covered.erase(w);
+						ringCovered.insert(key);
+						continue;
+					}
+					//A slot read: what may be that slot is needed
+					for(uint32_t w = base; w < base + RING_BYTES; w += 4) covered.erase(w);
+					for(auto it = ringCovered.begin(); it != ringCovered.end();)
+					{
+						bool sameRing = std::get<0>(*it) == base;
+						bool disjoint = (std::get<1>(*it) == std::get<1>(key)) && (std::get<2>(*it) != std::get<2>(key));
+						it = (sameRing && !disjoint) ? ringCovered.erase(it) : std::next(it);
+					}
+					continue;
+				}
 				switch(inst.op)
 				{
 				case Op::StoreField:
@@ -825,12 +1047,14 @@ namespace
 						break;
 					}
 					covered.clear(); //may read or write anything in the context
+					ringCovered.clear();
 					break;
 				}
 				case Op::Call:
 				case Op::ExitDyn:
 				case Op::Return:
 					covered.clear();
+					ringCovered.clear();
 					break;
 				default:
 					break; //Jmp and CondJmp: the successors' entries, given

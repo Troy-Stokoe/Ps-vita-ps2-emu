@@ -15,6 +15,7 @@ namespace VuRec
 		uint32_t instructions = 0; //ARM instructions emitted (literal pool excluded)
 		uint32_t prologue = 0;     //of which the prologue
 		std::vector<uint32_t> blockInstructions; //per IR block (its exit's epilogue included)
+		std::vector<uint16_t> valueInstructions; //per IR instruction (value id)
 	};
 
 	//Code for 'void code(CMIPS* context)' (AAPCS) doing what the function does. The floating

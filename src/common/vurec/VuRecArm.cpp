@@ -2,7 +2,7 @@
 //
 // The function's blocks are laid out in reverse post-order (VU blocks have no loops inside; a
 // function with a back edge is refused). Every SSA value gets one place for its whole life by
-// linear scan over that layout: a core register (r4-r10, lr), a NEON register (q4-q13) or a stack
+// linear scan over that layout: a core register (r4-r10, lr), a NEON register (q3-q13) or a stack
 // slot. Constants, &context[offset] and the context itself are not allocated: they are made
 // again where they are used (immediates where the instruction takes one).
 //
@@ -12,9 +12,10 @@
 //   r3         a result not in a register
 //   r12        addresses, constants
 //   q0-q2      temporaries of the multi-instruction operations
-//   q3, q14, q15  operands not in registers (a, b, c); q3 also a result not in a register
+//   q14, q15   operands not in registers (a, b; a third one in q0, which every operation reads
+//              before using q0); q14 also a result not in a register
 //   q12, q13   the clamp masks when the function clamps (else allocated)
-//   q4-q7, r4-r10 are kept across calls; lr and q8-q13 are not, so a value alive across a call
+//   q4-q7, r4-r10 are kept across calls; lr, q3 and q8-q13 are not, so a value alive across a call
 //   only gets those.
 //
 // Floating point: each operation is the instruction Play's AArch32 JIT uses for it (NEON for
@@ -109,6 +110,7 @@ namespace
 		CArmCompiler(const CFunction& f)
 		    : m_f(f)
 		    , m_values(f.insts.size())
+		    , m_valueInstructions(f.insts.size(), 0)
 		{
 		}
 
@@ -140,7 +142,9 @@ namespace
 				auto start = m_stream.GetSize();
 				for(ValueId id : m_f.blocks[b].insts)
 				{
+					auto before = m_stream.GetSize();
 					if(!Emit(id, error)) return false;
+					m_valueInstructions[id] = static_cast<uint16_t>((m_stream.GetSize() - before) / 4);
 				}
 				blockInstructions[b] = static_cast<uint32_t>((m_stream.GetSize() - start) / 4);
 			}
@@ -153,6 +157,7 @@ namespace
 				info->instructions = instructions;
 				info->prologue = prologue;
 				info->blockInstructions = std::move(blockInstructions);
+				info->valueInstructions = std::move(m_valueInstructions);
 				info->frameBytes = m_frameBytes;
 				info->gprSpilled = m_gprSpilled;
 				info->qSpilled = m_qSpilled;
@@ -491,6 +496,19 @@ namespace
 			}
 		}
 
+		//The operand an operation starts by copying into its result (MOVMASKED: a; LOADREFMASKED,
+		//BITSELECT: c), which may then share the result's register
+		static ValueId CopiedOperand(const CInst& i)
+		{
+			switch(i.op)
+			{
+			case Op::MdMovMasked: return (i.a != i.b) ? i.a : 0;
+			case Op::LoadRefMasked: return i.c;
+			case Op::MdBitSelect: return ((i.c != i.a) && (i.c != i.b)) ? i.c : 0;
+			default: return 0;
+			}
+		}
+
 		//Linear scan for one class (core or NEON registers)
 		void Allocate(bool vector)
 		{
@@ -498,7 +516,7 @@ namespace
 			if(vector)
 			{
 				callee = {ASM::q4, ASM::q5, ASM::q6, ASM::q7};
-				caller = {ASM::q8, ASM::q9, ASM::q10, ASM::q11};
+				caller = {ASM::q3, ASM::q8, ASM::q9, ASM::q10, ASM::q11};
 				if(!m_clamp)
 				{
 					caller.push_back(ASM::q12);
@@ -537,6 +555,24 @@ namespace
 					}
 					else
 						++it;
+				}
+				//A masked move or select may take the register of the source it copies when that
+				//source ends here (no copy then); its emitter allows that one sharing
+				if(vector)
+				{
+					ValueId hint = CopiedOperand(m_f.insts[id]);
+					if(hint && (m_values[hint].place == Place::Q) && (m_values[hint].end == v.start))
+					{
+						auto it = std::find(active.begin(), active.end(), hint);
+						uint8_t reg = m_values[hint].reg;
+						if((it != active.end()) && (!v.crossesCall || isCallee(reg)))
+						{
+							active.erase(it);
+							v.reg = reg;
+							active.push_back(id);
+							continue;
+						}
+					}
 				}
 				int found = -1;
 				if(!v.crossesCall)
@@ -771,7 +807,7 @@ namespace
 		ASM::QUAD_REGISTER DefQ(ValueId id)
 		{
 			const auto& v = m_values[id];
-			return (v.place == Place::Q) ? static_cast<ASM::QUAD_REGISTER>(v.reg) : ASM::q3;
+			return (v.place == Place::Q) ? static_cast<ASM::QUAD_REGISTER>(v.reg) : ASM::q14;
 		}
 
 		void CommitQ(ValueId id, ASM::QUAD_REGISTER reg)
@@ -825,15 +861,56 @@ namespace
 			m_asm.Add(rd, rd, ASM::r12);
 		}
 
-		//Sign (bits 7..4: x..w) and zero (3..0) flags from masks in q1 (sign) and q2 (zero)
+		static uint32_t EncodeD(ASM::DOUBLE_REGISTER d, int bitHigh, int shiftLow)
+		{
+			uint32_t r = static_cast<uint32_t>(d);
+			return (((r >> 4) & 1) << bitHigh) | ((r & 0xF) << shiftLow);
+		}
+
+		//VSHL.I64 Dd, Dm, #shift (1..63)
+		void Vshl64(ASM::DOUBLE_REGISTER dd, ASM::DOUBLE_REGISTER dm, uint32_t shift)
+		{
+			Word(0xF2800590 | (shift << 16) | EncodeD(dd, 22, 12) | EncodeD(dm, 5, 0));
+		}
+
+		//VSHR.U64 Dd, Dm, #shift (1..64)
+		void Vshr64(ASM::DOUBLE_REGISTER dd, ASM::DOUBLE_REGISTER dm, uint32_t shift)
+		{
+			Word(0xF3800090 | (((64 - shift) & 0x3F) << 16) | EncodeD(dd, 22, 12) | EncodeD(dm, 5, 0));
+		}
+
+		//VSRA.U64 Dd, Dm, #shift (1..64): Dd += Dm >> shift
+		void Vsra64(ASM::DOUBLE_REGISTER dd, ASM::DOUBLE_REGISTER dm, uint32_t shift)
+		{
+			Word(0xF3800190 | (((64 - shift) & 0x3F) << 16) | EncodeD(dd, 22, 12) | EncodeD(dm, 5, 0));
+		}
+
+		//VADD.I64 Dd, Dn, Dm
+		void Vadd64(ASM::DOUBLE_REGISTER dd, ASM::DOUBLE_REGISTER dn, ASM::DOUBLE_REGISTER dm)
+		{
+			Word(0xF2300800 | EncodeD(dd, 22, 12) | EncodeD(dn, 7, 16) | EncodeD(dm, 5, 0));
+		}
+
+		//VSLI.32 Qd, Qm, #shift (0..31): Qd = (Qm << shift) | (Qd & ((1 << shift) - 1))
+		void Vsli32(ASM::QUAD_REGISTER qd, ASM::QUAD_REGISTER qm, uint32_t shift)
+		{
+			Word(0xF3800550 | ((32 + shift) << 16) | EncodeD(Lo(qd), 22, 12) | EncodeD(Lo(qm), 5, 0));
+		}
+
+		//Sign (bits 7..4: x..w) and zero (3..0) flags from masks in q1 (sign) and q2 (zero):
+		//per lane t = s << 4 | z, then t0 << 3 | t1 << 2 | t2 << 1 | t3 with 64-bit shifts
+		//(each half holds two lanes; what crosses into the high words is not used)
 		void PackSignZero(ASM::REGISTER rd)
 		{
-			LoadLiteral(ASM::q0, 0x80, 0x40, 0x20, 0x10);
-			m_asm.Vand(ASM::q1, ASM::q1, ASM::q0);
-			LoadLiteral(ASM::q0, 0x08, 0x04, 0x02, 0x01);
-			m_asm.Vand(ASM::q2, ASM::q2, ASM::q0);
-			m_asm.Vorr(ASM::q0, ASM::q1, ASM::q2);
-			SumLanes(rd);
+			m_asm.Vshr_U32(ASM::q1, ASM::q1, 31);
+			m_asm.Vshr_U32(ASM::q2, ASM::q2, 31);
+			Vsli32(ASM::q2, ASM::q1, 4);
+			Vshl64(ASM::d0, ASM::d4, 3);  //t0 << 3
+			Vsra64(ASM::d0, ASM::d4, 30); //+ t1 << 2
+			Vshl64(ASM::d1, ASM::d5, 1);  //t2 << 1
+			Vsra64(ASM::d1, ASM::d5, 32); //+ t3
+			Vadd64(ASM::d0, ASM::d0, ASM::d1);
+			m_asm.Vmov(rd, ASM::d0, 0);
 		}
 
 		void Prologue()
@@ -911,8 +988,16 @@ namespace
 			}
 			else if(i.b)
 			{
-				auto indexReg = UseR(i.b, ASM::r1);
 				uint8_t shift = static_cast<uint8_t>(Log2(scale));
+				bool contextBase = m_values[i.a].place == Place::FieldRef;
+				if(!needRegister && (offset < 4096) && contextBase && m_r12.valid && (m_r12.index == i.b) && (m_r12.shift == shift))
+				{
+					//r12 = context + index << shift from the access just before (a ring's time and value)
+					result.offset = offset;
+					return result;
+				}
+				m_r12.valid = false;
+				auto indexReg = UseR(i.b, ASM::r1);
 				auto addIndex = [&](ASM::REGISTER from) {
 					if(shift)
 						m_asm.Add(ASM::r12, from, ASM::MakeRegisterAluOperand(indexReg, ASM::MakeConstantShift(ASM::SHIFT_LSL, shift)));
@@ -924,6 +1009,12 @@ namespace
 					//base + index, the offset in the load/store
 					addIndex(base);
 					result.offset = offset;
+					if(contextBase)
+					{
+						m_r12.valid = true;
+						m_r12.index = i.b;
+						m_r12.shift = shift;
+					}
 					return result;
 				}
 				ASM::REGISTER sum = base;
@@ -941,6 +1032,7 @@ namespace
 				result.offset = offset;
 				return result;
 			}
+			m_r12.valid = false;
 			AddImm(ASM::r12, base, offset);
 			return result;
 		}
@@ -1059,8 +1151,8 @@ namespace
 		template <void (ASM::*OP)(ASM::QUAD_REGISTER, ASM::QUAD_REGISTER, ASM::QUAD_REGISTER)>
 		void Md3(ValueId id, const CInst& i)
 		{
-			auto a = UseQ(i.a, ASM::q3);
-			auto b = UseQ(i.b, ASM::q14);
+			auto a = UseQ(i.a, ASM::q14);
+			auto b = UseQ(i.b, ASM::q15);
 			auto d = DefQ(id);
 			(m_asm.*OP)(d, a, b);
 			CommitQ(id, d);
@@ -1069,7 +1161,7 @@ namespace
 		template <void (ASM::*OP)(ASM::QUAD_REGISTER, ASM::QUAD_REGISTER)>
 		void Md2(ValueId id, const CInst& i)
 		{
-			auto a = UseQ(i.a, ASM::q3);
+			auto a = UseQ(i.a, ASM::q14);
 			auto d = DefQ(id);
 			(m_asm.*OP)(d, a);
 			CommitQ(id, d);
@@ -1078,7 +1170,7 @@ namespace
 		template <void (ASM::*OP)(ASM::QUAD_REGISTER, ASM::QUAD_REGISTER, uint8)>
 		void MdShift(ValueId id, const CInst& i)
 		{
-			auto a = UseQ(i.a, ASM::q3);
+			auto a = UseQ(i.a, ASM::q14);
 			auto d = DefQ(id);
 			if(i.imm == 0) MoveQ(d, a);
 			else (m_asm.*OP)(d, a, i.imm);
@@ -1122,6 +1214,8 @@ namespace
 		bool Emit(ValueId id, std::string& error)
 		{
 			const auto& i = m_f.insts[id];
+			//r12 is kept only from one 32-bit indexed access to the next (nothing else touches it there)
+			if(!(((i.op == Op::LoadRef) || (i.op == Op::StoreRef)) && (i.type == Type::I32))) m_r12.valid = false;
 			switch(i.op)
 			{
 			case Op::Nop:
@@ -1156,7 +1250,7 @@ namespace
 			case Op::StoreField:
 				if(m_f.insts[i.a].type == Type::V128)
 				{
-					auto a = UseQ(i.a, ASM::q3);
+					auto a = UseQ(i.a, ASM::q14);
 					AddImm(ASM::r12, ASM::r11, i.offset);
 					if(i.offset & 15) Vst1Unaligned(a, ASM::r12);
 					else m_asm.Vst1_32x4(a, ASM::r12);
@@ -1206,7 +1300,7 @@ namespace
 				if(m_f.insts[i.c].type == Type::V128)
 				{
 					bool aligned = Aligned16(i);
-					auto value = UseQ(i.c, ASM::q15);
+					auto value = UseQ(i.c, ASM::q14);
 					auto address = Address(i, true);
 					if(aligned) m_asm.Vst1_32x4(value, address.base);
 					else Vst1Unaligned(value, address.base);
@@ -1222,7 +1316,7 @@ namespace
 			{
 				auto address = Address(i, true);
 				m_asm.Vld1_32x4_u(ASM::q1, address.base);
-				auto c = UseQ(i.c, ASM::q15);
+				auto c = UseQ(i.c, ASM::q14);
 				auto d = DefQ(id);
 				MoveQ(d, c);
 				Blend(d, ASM::q1, i.mask);
@@ -1231,7 +1325,7 @@ namespace
 			}
 			case Op::StoreRefMasked:
 			{
-				auto value = UseQ(i.c, ASM::q15);
+				auto value = UseQ(i.c, ASM::q14);
 				auto address = Address(i, true);
 				if((i.mask & 0xF) == 0xF)
 				{
@@ -1323,8 +1417,8 @@ namespace
 			case Op::MdDivS:
 			{
 				//VFP per lane in s registers (q0-q2), as the JIT does
-				MoveQ(ASM::q1, UseQ(i.a, ASM::q3));
-				MoveQ(ASM::q2, UseQ(i.b, ASM::q14));
+				MoveQ(ASM::q1, UseQ(i.a, ASM::q14));
+				MoveQ(ASM::q2, UseQ(i.b, ASM::q15));
 				for(int lane = 0; lane < 4; lane++) m_asm.Vdiv_F32(S(lane), S(4 + lane), S(8 + lane));
 				auto d = DefQ(id);
 				MoveQ(d, ASM::q0);
@@ -1333,7 +1427,7 @@ namespace
 			}
 			case Op::MdClampS:
 			{
-				auto a = UseQ(i.a, ASM::q3);
+				auto a = UseQ(i.a, ASM::q14);
 				auto d = DefQ(id);
 				m_asm.Vmin_I32(d, a, ASM::q12);
 				m_asm.Vmin_U32(d, d, ASM::q13);
@@ -1343,9 +1437,9 @@ namespace
 			case Op::MdBitSelect:
 			{
 				//(c & a) | (~c & b): VBSL with the selector in the destination
-				auto a = UseQ(i.a, ASM::q3);
-				auto b = UseQ(i.b, ASM::q14);
-				auto c = UseQ(i.c, ASM::q15);
+				auto a = UseQ(i.a, ASM::q14);
+				auto b = UseQ(i.b, ASM::q15);
+				auto c = UseQ(i.c, ASM::q0);
 				auto d = DefQ(id);
 				if((d != a) && (d != b))
 				{
@@ -1371,7 +1465,7 @@ namespace
 			}
 			case Op::MdExpandLane:
 			{
-				auto a = UseQ(i.a, ASM::q3);
+				auto a = UseQ(i.a, ASM::q14);
 				auto d = DefQ(id);
 				uint8_t lane = i.imm & 3;
 				m_asm.Vdup_32(d, (lane < 2) ? Lo(a) : Hi(a), lane & 1);
@@ -1380,7 +1474,7 @@ namespace
 			}
 			case Op::MdExtract:
 			{
-				auto a = UseQ(i.a, ASM::q3);
+				auto a = UseQ(i.a, ASM::q14);
 				auto d = DefR(id);
 				uint8_t lane = i.imm & 3;
 				m_asm.Vmov(d, (lane < 2) ? Lo(a) : Hi(a), lane & 1);
@@ -1389,8 +1483,8 @@ namespace
 			}
 			case Op::MdMovMasked:
 			{
-				auto a = UseQ(i.a, ASM::q3);
-				auto b = UseQ(i.b, ASM::q14);
+				auto a = UseQ(i.a, ASM::q14);
+				auto b = UseQ(i.b, ASM::q15);
 				auto d = DefQ(id);
 				MoveQ(d, a);
 				Blend(d, b, i.mask);
@@ -1399,7 +1493,7 @@ namespace
 			}
 			case Op::MdMakeSz:
 			{
-				auto a = UseQ(i.a, ASM::q3);
+				auto a = UseQ(i.a, ASM::q14);
 				m_asm.Vcltz_I32(ASM::q1, a);
 				m_asm.Vceqz_F32(ASM::q2, a);
 				auto d = DefR(id);
@@ -1411,7 +1505,7 @@ namespace
 			{
 				//Sign: bit 31 of the accumulator; zero: its bit 0 (what the JIT's rebuilt value
 				//gives: +-0 when bit 0 is set, a NaN otherwise)
-				auto a = UseQ(i.a, ASM::q3);
+				auto a = UseQ(i.a, ASM::q14);
 				m_asm.Vcltz_I32(ASM::q1, a);
 				m_asm.Vshl_I32(ASM::q2, a, 31);
 				m_asm.Vcltz_I32(ASM::q2, ASM::q2);
@@ -1422,7 +1516,7 @@ namespace
 			}
 			case Op::MdAccumSz:
 			{
-				auto value = UseQ(i.b, ASM::q14);
+				auto value = UseQ(i.b, ASM::q15);
 				m_asm.Vceqz_F32(ASM::q0, value);
 				MoveQ(ASM::q1, value);
 				m_asm.Vsri_32(ASM::q1, ASM::q0, 31);
@@ -1435,7 +1529,7 @@ namespace
 					m_asm.Vmov_I64(ASM::d5, hi);
 					m_asm.Vand(ASM::q1, ASM::q1, ASM::q2);
 				}
-				auto acc = UseQ(i.a, ASM::q3);
+				auto acc = UseQ(i.a, ASM::q14);
 				auto d = DefQ(id);
 				m_asm.Vorr(d, acc, ASM::q1);
 				CommitQ(id, d);
@@ -1443,9 +1537,9 @@ namespace
 			}
 			case Op::MdMakeClip:
 			{
-				auto a = UseQ(i.a, ASM::q3);
-				auto upper = UseQ(i.b, ASM::q14);
-				auto lower = UseQ(i.c, ASM::q15);
+				auto a = UseQ(i.a, ASM::q14);
+				auto upper = UseQ(i.b, ASM::q15);
+				auto lower = UseQ(i.c, ASM::q0);
 				m_asm.Vcgt_F32(ASM::q1, a, upper); //a > upper
 				m_asm.Vcgt_F32(ASM::q2, lower, a); //a < lower
 				LoadLiteral(ASM::q0, 1, 4, 16, 0);
@@ -1551,10 +1645,17 @@ namespace
 
 		const CFunction& m_f;
 		std::vector<VALUE> m_values;
+		std::vector<uint16_t> m_valueInstructions;
 		std::vector<uint32_t> m_order;
 		std::vector<int32_t> m_calls;
 		std::map<uint32_t, ASM::LABEL> m_labels;
 		int32_t m_nextBlock = -1;
+		struct
+		{
+			bool valid = false;
+			ValueId index = 0;
+			uint8_t shift = 0;
+		} m_r12;
 		bool m_clamp = false;
 		uint32_t m_qSlots = 0, m_gSlots = 0, m_frameBytes = 0;
 		uint32_t m_gprSpilled = 0, m_qSpilled = 0;

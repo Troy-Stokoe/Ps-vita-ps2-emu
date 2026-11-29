@@ -67,6 +67,7 @@ namespace
 		uint64_t armDynamic = 0; //PC: ARM instructions the executions would have run
 		uint64_t pairsRun = 0;   //PC: VU pairs run (loop blocks: per iteration)
 		std::vector<uint64_t> opRun = std::vector<uint64_t>(static_cast<size_t>(Op::Return) + 1, 0); //IR run, by op
+		std::vector<uint64_t> armRunByOp = std::vector<uint64_t>(static_cast<size_t>(Op::Return) + 1, 0); //ARM run, by IR op
 	};
 
 	VERIFY g_verify;
@@ -282,7 +283,12 @@ namespace
 			for(size_t n = 0; n < counts.size(); n++)
 			{
 				if(!counts[n]) continue;
-				for(ValueId v : entry.function.blocks[n].insts) g_verify.opRun[static_cast<size_t>(entry.function.insts[v].op)] += counts[n];
+				for(ValueId v : entry.function.blocks[n].insts)
+				{
+					size_t op = static_cast<size_t>(entry.function.insts[v].op);
+					g_verify.opRun[op] += counts[n];
+					g_verify.armRunByOp[op] += counts[n] * entry.armInfo.valueInstructions[v];
+				}
 			}
 			//A loop block (Play compiles a VU loop as one block) runs its pairs once per iteration
 			g_verify.pairsRun += iterations * entry.pairs;
@@ -396,6 +402,13 @@ std::string VuRec::VerifySummary()
 			}
 			std::sort(ops.rbegin(), ops.rend());
 			out << "  IR run per VU pair run: " << static_cast<double>(total) / g_verify.pairsRun << ":";
+			for(const auto& [w, n] : ops) out << " " << OpName(static_cast<Op>(n)) << " " << static_cast<double>(w) / g_verify.pairsRun;
+			out << "\n";
+			ops.clear();
+			for(size_t n = 0; n < g_verify.armRunByOp.size(); n++)
+				if(g_verify.armRunByOp[n]) ops.push_back({g_verify.armRunByOp[n], n});
+			std::sort(ops.rbegin(), ops.rend());
+			out << "  ARM run per VU pair run, by IR op (spill code included):";
 			for(const auto& [w, n] : ops) out << " " << OpName(static_cast<Op>(n)) << " " << static_cast<double>(w) / g_verify.pairsRun;
 			out << "\n";
 		}
