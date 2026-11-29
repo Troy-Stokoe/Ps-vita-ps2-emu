@@ -1444,6 +1444,11 @@ headers and comments. The ideas worth testing are in the brief's "Not done yet" 
   frames 167/167/160 to 169/171/163 (SH2's wall is VU1). PC: SH2 shots identical. RE4's profile had
   it since 25 Nov. The cost: a transfer resending the same bytes (menus) refreshes the textures
   and targets on it instead of being skipped; `feed_compare=1` per game brings the compare back.
+- **All 28 Nov defaults together (eboot rev3, warm, runs VZ2 and SZ2):** RE4 5.20 steady game fps
+  (emulation thread 181 ms a game frame, VU1 worker 192 with 23 idle, GS 190 with 43 idle); SH2
+  **1.82** (was 1.55 on 27 Nov; 190 game frames in 120 s against 161-168): VU1 worker VIF commands
+  365 (its VU1 programs), emulation thread waiting for VU1 281, GS thread idle 369 of 548. No crash
+  in either; SH2 frame dumps right. SH2's wall is now plainly the generic VU1 JIT.
 
 ### Cross-block guest register liveness: measured, not built (28 Nov 2026)
 
