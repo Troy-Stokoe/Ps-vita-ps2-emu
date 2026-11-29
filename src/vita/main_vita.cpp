@@ -179,7 +179,7 @@ namespace
 	bool g_gsWaitSplit = false;
 	// vurec=1: VU1 blocks run as VuRec code (docs/VU_RECOMPILER.md); 2: VuRec code and the JIT both
 	// run each block and are compared (vurec_verify.txt, vurec_summary.txt); 0: the JIT alone
-	int g_vurecMode = 0;
+	int g_vurecMode = 1; //on since 29 Nov: SH2 1.83 to 2.05 fps (VU1 programs 353 to 301 ms a game frame), RE4 unchanged
 	SceUID g_gsThreadId = -1;
 	uint64_t g_gsStateCounts[8] = {}; //samples by the lowest set bit of the raw status (check of the mapping)
 	int ReadGsThreadState()
@@ -432,6 +432,8 @@ namespace
 		else if(key == "texture_page_hash_cache") CTextureCache::g_pageHashCache = value != 0; //texture hashes from per-page hashes kept until the page is written (on since 28 Nov: SH2 texHash 40 to 26 ms)
 		else if(key == "vurec_sched") VuRec::g_scheduleMaxLive = static_cast<uint32_t>(value); //VuRec scheduler: vector pressure limit (10; 0 off)
 		else if(key == "vurec_chain") VuRec::g_chaining = value != 0; //VuRec run mode: blocks chained (on)
+		else if(key == "vurec_regions") VuRec::g_regions = value != 0; //VuRec: loops of blocks as one function (on)
+		else if(key == "vurec_train") VuRec::g_trainExecutions = static_cast<uint32_t>(value); //VuRec run mode: executions profiled before chaining (100000)
 		else if(key == "vurec_split_sticky") VuRec::g_splitSticky = value != 0; //VuRec: sticky flags as two OR chains (off)
 		else if(key == "vurec_promote") VuRec::g_promoteFields = value != 0; //VuRec: fields as SSA values in loops (on)
 		else if(key == "vurec") g_vurecMode = static_cast<int>(value); //VU1 recompiler: 1 run, 2 verify against the JIT (off)

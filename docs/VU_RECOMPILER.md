@@ -65,3 +65,29 @@ Block-local temporaries (nCOP2VF_PreUp/UpRes, m_vuSticky*) are not part of it.
 3. Passes (liveness, dead writes, pipeline constants).
 4. ARM backend and register allocation; Vita verify; first A/B.
 5. Block linking, multi-block loop regions, scheduling for the Cortex-A9.
+
+## Status (29 Nov 2026)
+
+On by default on the Vita (`vurec=1`). SH2 gameplay (state_gp, 120 s A/B, same eboot):
+1.83 to 2.05 game fps, VU1 worker VIFcmd 353 to 301 ms a game frame. RE4 unchanged
+(its VU1 work is native or HLE). Bit-exact against Play's JIT: PC (interpreter, SH2 to
+vblank 2500, 7.1M block executions, plus the pipeTime wrap test) and Vita (`vurec=2`,
+ARM code against the JIT, 0.6M executions per run).
+
+What it does now:
+- Capture of Play's VU front end IR, SSA conversion, optimizer: forwarding and dead
+  stores across blocks, global CSE, vector folds, flag ring slots disambiguated
+  ((x + c) & 7 of one value), lane inserts, wrap-guarded pipeTime compare folding,
+  fields as SSA values with phis in loop functions (Braun et al.).
+- AArch32/NEON back end: linear scan over the RPO layout with block liveness, phi moves,
+  rematerialization (constants, fields nothing writes), fused compare/select, NEON
+  immediates, shift-only flag packing; float operations are the JIT's own instructions.
+- Cortex-A9 list scheduler (vurec_sched=6).
+- Chaining (one frame per chain, nPC table) like Play's linked blocks; regions of blocks
+  (vurec_regions, built from the run's successor profile; no gain measured yet: chaining
+  already removed the boundary cost).
+
+Measured on the device (vurec=3 bench, SH2's hottest block): flag computation 31%, clamps
+18%, flag ring bookkeeping 17% of the code's time; the VU math under a quarter. The next
+gains need flags and pipeline state proven dead across blocks (program-level analysis),
+not instruction count: the A9 runs this code latency-bound (2+ cycles per instruction).

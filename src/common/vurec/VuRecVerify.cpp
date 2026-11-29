@@ -26,15 +26,34 @@
 #include "VuRecOpt.h"
 #include "VuRecArm.h"
 #include "VuRecSched.h"
+#include "VuRecRegion.h"
 
 using namespace VuRec;
 
 namespace
 {
+	struct ENTRY;
+
+	//Several blocks as one function (VuRecRegion): entered at members[0]
+	struct REGION
+	{
+		std::vector<ENTRY*> members;
+		CFunction ir;
+		std::vector<uint8_t> arm;
+		ARM_INFO info;
+		bool armOk = false;
+		std::unique_ptr<CMemoryFunction> code;
+	};
+
 	struct ENTRY
 	{
 		bool ok = false; //captured (and optimized)
 		CFunction function;
+		CFunction raw;          //as captured (for regions)
+		CBasicBlock* block = nullptr;
+		std::unique_ptr<REGION> region;
+		bool regionTried = false;
+		bool stale = false; //its microcode range was cleared since the executor last dispatched it
 		std::unique_ptr<CFunction> reference; //debug (VUREC_DEBUG_PROMOTE): optimized without field promotion
 		int promoteLogged = 0;
 		int debugSame = -1; //debug: the last execution's promoted/reference comparison (-1: none)
@@ -61,6 +80,10 @@ namespace
 		FILE* log = nullptr;
 		std::string directory; //for the summary and dumps ("" or ending with '/')
 		std::unordered_map<const CBasicBlock*, std::unique_ptr<ENTRY>> entries;
+		std::unordered_map<uint32_t, ENTRY*> byAddress; //the latest entry for a start address
+		ENTRY* previous = nullptr;      //run modes: the block dispatched last (successor profile)
+		bool previousContinued = false; //and it left with no exception
+		uint64_t regionsBuilt = 0, regionExecutions = 0, regionsDropped = 0, clears = 0;
 		std::map<std::string, uint64_t> unsupported;
 		std::map<std::string, uint64_t> armRefused;
 		uint64_t armExecutions = 0, armWeighted = 0, armSpilledBlocks = 0, armBytes = 0;
@@ -88,9 +111,11 @@ namespace
 	VERIFY g_verify;
 }
 
-uint32_t VuRec::g_scheduleMaxLive = 10;
+uint32_t VuRec::g_scheduleMaxLive = 6; //measured best on the Vita (0, 6, 10)
 bool VuRec::g_wrapTest = false;
 bool VuRec::g_chaining = true;
+bool VuRec::g_regions = true;
+uint32_t VuRec::g_trainExecutions = 100000;
 
 namespace
 {
@@ -191,6 +216,9 @@ namespace
 		ScanFlagReaders();
 		entry->pairs = (entry->function.end - entry->function.begin) / 8 + 1;
 		entry->original = CountInstructions(entry->function);
+		entry->raw = entry->function;
+		entry->block = block;
+		g_verify.byAddress[entry->function.begin] = entry.get();
 		if(const char* dump = std::getenv("VUREC_DUMP_BLOCK"))
 			if((std::strtoul(dump, nullptr, 16) == entry->function.begin) && (!std::getenv("VUREC_DUMP_END") || (std::strtoul(std::getenv("VUREC_DUMP_END"), nullptr, 16) == entry->function.end)))
 				if(FILE* file = std::fopen("vurec_dump_block.txt", "w"))
@@ -296,11 +324,11 @@ namespace
 	};
 	CHAIN_RANGE g_chainRanges[CHAIN_SLOTS];
 
-	void Register(CBasicBlock* block, const ENTRY& entry)
+	void Register(CBasicBlock* block, const CMemoryFunction& function, const ARM_INFO& info)
 	{
-		if(!entry.armInfo.chainEntry) return;
+		if(!info.chainEntry) return;
 		uint32_t slot = (block->GetBeginAddress() >> 3) & (CHAIN_SLOTS - 1);
-		auto code = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(entry.armFunction->GetCode())) + entry.armInfo.chainEntry;
+		auto code = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(function.GetCode())) + info.chainEntry;
 		if(g_chainTable[slot] == code) return;
 		g_chainTable[slot] = code;
 		g_chainRanges[slot] = {block->GetBeginAddress(), block->GetEndAddress()};
@@ -310,14 +338,34 @@ namespace
 	void BlocksCleared(CMIPS& context, uint32_t start, uint32_t end, bool reset)
 	{
 		if(&context != g_verify.context) return;
+		g_verify.clears++;
 		for(uint32_t slot = 0; slot < CHAIN_SLOTS; slot++)
 		{
 			if(!g_chainTable[slot]) continue;
 			const auto& r = g_chainRanges[slot];
 			if(reset || ((r.begin < end) && (start <= r.end))) g_chainTable[slot] = 0;
 		}
+		//Blocks in the range: stale until the executor dispatches them again (that block, the
+		//same code, is then what runs there: Play keeps blocks by content). A region runs only
+		//while no member is stale; its entry's slot goes so that it is checked again
+		for(auto& [b, e] : g_verify.entries)
+			if((e->function.begin < end) && (start <= e->function.end)) e->stale = true;
+		for(auto& [b, e] : g_verify.entries)
+		{
+			if(!e->region) continue;
+			bool hit = false;
+			for(const ENTRY* m : e->region->members)
+				if(m->stale) hit = true;
+			if(!hit) continue;
+			g_verify.regionsDropped++;
+			g_chainTable[(e->function.begin >> 3) & (CHAIN_SLOTS - 1)] = 0;
+		}
 		//Reset: the blocks are freed (their addresses may come back as other blocks)
-		if(reset) g_verify.entries.clear();
+		if(reset)
+		{
+			g_verify.entries.clear();
+			g_verify.byAddress.clear();
+		}
 	}
 
 	//The ARM code: 1 when it ran, 0 when it bailed out (nothing written)
@@ -450,11 +498,71 @@ namespace
 		}
 	}
 
+	//A loop of blocks entered at this one (VuRecRegion), when its members are known
+	void BuildRegion(ENTRY& entry)
+	{
+		entry.regionTried = true;
+		if(!g_regions || !entry.ok) return;
+		std::vector<ENTRY*> members = {&entry};
+		bool loops = false;
+		for(size_t n = 0; (n < members.size()) && (members.size() < 4); n++)
+		{
+			bool complete = false;
+			std::vector<uint32_t> nexts = StaticSuccessors(members[n]->function, complete);
+			uint64_t total = members[n]->exits;
+			for(const auto& [pc, count] : members[n]->successors) total += count;
+			for(const auto& [pc, count] : members[n]->successors)
+				if((count * 100 >= total) && (std::find(nexts.begin(), nexts.end(), pc) == nexts.end())) nexts.push_back(pc);
+			for(uint32_t next : nexts)
+			{
+				if(next == (entry.function.begin & 0x3FFF)) loops = true;
+				auto found = g_verify.byAddress.find(next);
+				if(found == g_verify.byAddress.end() || !found->second->ok) continue;
+				if(std::find(members.begin(), members.end(), found->second) != members.end()) continue;
+				if(members.size() < 4) members.push_back(found->second);
+			}
+		}
+		if(!loops || (members.size() < 2)) return;
+		std::vector<const CFunction*> raws;
+		for(const ENTRY* m : members) raws.push_back(&m->raw);
+		auto region = std::make_unique<REGION>();
+		region->members = members;
+		region->ir = StitchRegion(raws);
+		Optimize(region->ir, g_verify.optStats);
+		if(g_scheduleMaxLive) Schedule(region->ir, g_verify.schedStats, g_scheduleMaxLive);
+		std::string error;
+		const uint32_t* table = ((g_verify.mode == MODE::RUN_ARM) && g_chaining) ? g_chainTable : nullptr;
+		region->armOk = CompileArm(region->ir, region->arm, error, &region->info, table);
+		if(!region->armOk && table) region->armOk = CompileArm(region->ir, region->arm, error, &region->info, nullptr);
+		if(region->armOk && UsesArm()) region->code = std::make_unique<CMemoryFunction>(region->arm.data(), region->arm.size());
+		if(!region->armOk) g_verify.armRefused["region: " + error]++;
+		g_verify.regionsBuilt++;
+		entry.region = std::move(region);
+	}
+
+	//The JIT running what a region runs: block after block while each continues to a member
+	void RunJitSequence(ENTRY& entry, CMIPS& context)
+	{
+		ENTRY* current = &entry;
+		while(true)
+		{
+			current->block->Execute();
+			if(context.m_State.nHasException) return;
+			uint32_t next = context.m_State.nPC & 0x3FFF;
+			ENTRY* found = nullptr;
+			for(ENTRY* m : entry.region->members)
+				if((m->function.begin & 0x3FFF) == next) found = m;
+			if(!found) return;
+			current = found;
+		}
+	}
+
 	bool Hook(CMIPS& context, CBasicBlock* block)
 	{
 		if(&context != g_verify.context) return false;
 		g_verify.executions++;
 		auto& entry = EntryFor(block);
+		entry.stale = false; //dispatched: current at its address
 		if(!entry.ok || (UsesArm() && !entry.armOk))
 		{
 			g_verify.notConverted++;
@@ -469,6 +577,23 @@ namespace
 			g_verify.armWeighted += entry.armInfo.instructions;
 		}
 		entry.executions++;
+		//Run modes: the block dispatched before continued to this one (no exception in between)
+		if((g_verify.mode != MODE::VERIFY_INTERP) && (g_verify.mode != MODE::VERIFY_ARM))
+		{
+			if(g_verify.previous && (g_verify.previous != &entry) || (g_verify.previous == &entry))
+				if(g_verify.previous && g_verify.previousContinued) g_verify.previous->successors[entry.function.begin & 0x3FFF]++;
+			g_verify.previous = &entry;
+		}
+		bool trained = g_verify.executions >= g_trainExecutions;
+		if(!entry.regionTried && trained && (entry.executions >= 32)) BuildRegion(entry);
+		bool useRegion = entry.region && (!UsesArm() || entry.region->armOk);
+		if(useRegion)
+			for(const ENTRY* m : entry.region->members)
+				if(m->stale) useRegion = false;
+		if(useRegion) g_verify.regionExecutions++;
+		const CFunction& activeFunction = useRegion ? entry.region->ir : entry.function;
+		const ARM_INFO& activeInfo = useRegion ? entry.region->info : entry.armInfo;
+		CMemoryFunction* activeCode = useRegion ? entry.region->code.get() : entry.armFunction.get();
 
 		if(g_verify.mode == MODE::BENCH_ARM)
 		{
@@ -485,16 +610,18 @@ namespace
 		}
 		if((g_verify.mode == MODE::RUN_ARM) || (g_verify.mode == MODE::BENCH_ARM))
 		{
-			if(g_verify.mode == MODE::RUN_ARM) Register(block, entry);
-			if(!CallCode(*entry.armFunction, context))
+			//(a region waiting for a stale member: the block stays with the hook until it can run)
+			if((g_verify.mode == MODE::RUN_ARM) && trained && !(entry.region && !useRegion)) Register(block, *activeCode, activeInfo);
+			if(!CallCode(*activeCode, context))
 			{
 				g_verify.bailed++; //the entry guard: the JIT runs this one
 				return false;
 			}
 			g_verify.ran++;
+			g_verify.previousContinued = context.m_State.nHasException == 0;
 			if(g_verify.executions >= g_verify.nextSummary)
 			{
-				g_verify.nextSummary = g_verify.executions + (1 << 20);
+				g_verify.nextSummary = g_verify.executions + (1 << 14);
 				WriteSummaryFile();
 			}
 			return true;
@@ -520,17 +647,17 @@ namespace
 		if(UsesArm())
 		{
 			auto start = std::chrono::steady_clock::now();
-			ran = CallCode(*entry.armFunction, context) != 0;
+			ran = CallCode(*activeCode, context) != 0;
 			otherNs = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
 		}
 		else
 		{
 			//The IR blocks run: the ARM instructions this execution would run
 			auto& counts = g_verify.blockCounts;
-			counts.assign(entry.function.blocks.size(), 0);
+			counts.assign(activeFunction.blocks.size(), 0);
 			std::vector<uint32_t> finalPromoted;
-			ran = Interpret(entry.function, context, &counts, entry.reference ? &finalPromoted : nullptr);
-			if(entry.reference && ran)
+			ran = Interpret(activeFunction, context, &counts, (entry.reference && !useRegion) ? &finalPromoted : nullptr);
+			if(entry.reference && ran && !useRegion)
 			{
 				//Debug: the same block without field promotion, from the same state
 				MIPSSTATE promotedState = context.m_State;
@@ -566,23 +693,23 @@ namespace
 				context.m_State = promotedState;
 				std::memcpy(memory, promotedMemory.data(), g_verify.memSize);
 			}
-			if(entry.armOk)
+			if(useRegion ? entry.region->armOk : entry.armOk)
 			{
-			uint64_t dynamic = entry.armInfo.prologue, iterations = 1;
+			uint64_t dynamic = activeInfo.prologue, iterations = 1;
 			for(size_t n = 0; n < counts.size(); n++)
 			{
-				dynamic += counts[n] * entry.armInfo.blockInstructions[n];
+				dynamic += counts[n] * activeInfo.blockInstructions[n];
 				iterations = std::max<uint64_t>(iterations, counts[n]);
 			}
 			g_verify.armDynamic += dynamic;
 			for(size_t n = 0; n < counts.size(); n++)
 			{
 				if(!counts[n]) continue;
-				for(ValueId v : entry.function.blocks[n].insts)
+				for(ValueId v : activeFunction.blocks[n].insts)
 				{
-					size_t op = static_cast<size_t>(entry.function.insts[v].op);
+					size_t op = static_cast<size_t>(activeFunction.insts[v].op);
 					g_verify.opRun[op] += counts[n];
-					g_verify.armRunByOp[op] += counts[n] * entry.armInfo.valueInstructions[v];
+					g_verify.armRunByOp[op] += counts[n] * activeInfo.valueInstructions[v];
 				}
 			}
 			//A loop block (Play compiles a VU loop as one block) runs its pairs once per iteration
@@ -596,7 +723,8 @@ namespace
 			//Bailed out (entry guard): nothing written; the JIT runs it, nothing to compare
 			context.m_State = before;
 			std::memcpy(memory, g_verify.memoryBefore.data(), g_verify.memSize);
-			block->Execute();
+			if(useRegion) RunJitSequence(entry, context);
+			else block->Execute();
 			g_verify.bailed++;
 			return true;
 		}
@@ -609,7 +737,8 @@ namespace
 		CVpu::g_kickLog = &kicksJit;
 		{
 			auto start = std::chrono::steady_clock::now();
-			block->Execute();
+			if(useRegion) RunJitSequence(entry, context);
+			else block->Execute();
 			jitNs = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
 		}
 		//Successors (for regions of blocks): where the block continues to
@@ -711,6 +840,7 @@ std::string VuRec::VerifySummary()
 		    << g_verify.schedStats.cyclesBefore << " to " << g_verify.schedStats.cyclesAfter << " (each block once)\n";
 	if(g_verify.armExecutions)
 	{
+		out << "  regions: " << g_verify.regionsBuilt << " built, " << g_verify.regionExecutions << " executions entered one\n";
 		out << "  arm: " << static_cast<double>(g_verify.armWeighted) / g_verify.armExecutions << " instructions per block execution (static; "
 		    << static_cast<double>(g_verify.armWeighted) / g_verify.pairs << " per VU pair), " << g_verify.entries.size() << " blocks, "
 		    << g_verify.armBytes / 1024 << " KB of code, " << g_verify.armSpilledBlocks << " blocks with spills\n";
@@ -752,6 +882,21 @@ std::string VuRec::VerifySummary()
 			}
 			std::snprintf(line, sizeof(line), " exit %.0f%%\n", 100.0 * e.exits / std::max<uint64_t>(1, e.executions));
 			out << line;
+			bool complete = false;
+			out << "      static:";
+			if(e.ok)
+			for(uint32_t s : StaticSuccessors(e.function, complete))
+			{
+				std::snprintf(line, sizeof(line), " %04X", s);
+				out << line;
+			}
+			if(e.region)
+				for(const ENTRY* m : e.region->members)
+				{
+					std::snprintf(line, sizeof(line), " [%04X-%04X]", m->function.begin, m->function.end);
+					out << line;
+				}
+			out << (complete ? " (complete)" : " (incomplete)") << (e.region ? " region" : "") << "\n";
 		}
 		if(all)
 			out << "  successors: " << 100.0 * continued / all << "% of executions continue to another block, " << 100.0 * exited / all

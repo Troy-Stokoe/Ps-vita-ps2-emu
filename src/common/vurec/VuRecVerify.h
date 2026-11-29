@@ -27,6 +27,10 @@ namespace VuRec
 	extern bool g_wrapTest;
 	//Run mode: blocks jump straight to the next block's code (setting vurec_chain)
 	extern bool g_chaining;
+	//Loops of blocks compiled as one function (VuRecRegion; setting vurec_regions)
+	extern bool g_regions;
+	//Run mode: block executions before chaining and regions (the successor profile is taken meanwhile)
+	extern uint32_t g_trainExecutions;
 	//vurec_hot.txt (the hottest blocks' IR) and vurec_hot_XXXX.bin (their ARM code)
 	void WriteHotBlocks();
 }
