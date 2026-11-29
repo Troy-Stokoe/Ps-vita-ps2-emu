@@ -32,12 +32,13 @@ diff --git a/Source/ee/VUShared.cpp b/Source/ee/VUShared.cpp
 diff --git a/Source/ee/VUShared.h b/Source/ee/VUShared.h
 --- a/Source/ee/VUShared.h
 +++ b/Source/ee/VUShared.h
-@@ -11,6 +11,8 @@
+@@ -11,6 +11,9 @@
  
  namespace VUShared
  {
 +	//vu_short_minmax: MINI/MAX compare keys made with one constant and no bit select (same results)
-+	inline bool g_shortComparable = false;
++	//On since 28 Nov 2026: Vita SH2 gameplay (SD*, three rounds) VU1 366 to 351 ms a game frame, game frames +3%
++	inline bool g_shortComparable = true;
  	//Function to emit code to handle accesses to VU1 area mapped in VU0 address space
  	typedef std::function<void(CMipsJitter*, uint8, uint8)> Vu1AreaAccessEmitter;
  

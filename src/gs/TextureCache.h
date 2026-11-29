@@ -57,7 +57,8 @@ public:
 	//texture_page_hash_cache: a texture's content hash is made from per-page hashes, each kept until
 	//its page is written (stamp). Silent Hill 2 makes an entry per CLUT over the same 256 KB of
 	//texels: each new entry hashed them again (GS texHash ~40 ms a game frame on the Vita)
-	static inline bool g_pageHashCache = false;
+	//On since 28 Nov 2026: Vita SH2 gameplay (SD*, three rounds) texHash 40 to 26 ms a game frame
+	static inline bool g_pageHashCache = true;
 	//texture_lazy_texels: an entry's decoded texel storage (tw x th x 4 bytes) is allocated when it
 	//is first decoded, not when the entry is made, and only allocated bytes count against the
 	//cache's byte budget. Games that draw one indexed texture with many CLUTs (Silent Hill 2:

@@ -1450,6 +1450,19 @@ headers and comments. The ideas worth testing are in the brief's "Not done yet" 
   365 (its VU1 programs), emulation thread waiting for VU1 281, GS thread idle 369 of 548. No crash
   in either; SH2 frame dumps right. SH2's wall is now plainly the generic VU1 JIT.
 
+### Two small general cuts measured on SH2 (28 Nov 2026, runs SD*, both on)
+
+- **`vu_short_minmax` (patch 0147):** MINI/MAX compare keys made as ((x & 0x7FFFFFFF) ^ s) - s
+  (s = x >> 31): the long form's key plus one for every input, so the same results, with one
+  constant instead of three and no bit select (the long form's temporaries spilled to the stack on
+  ARM). SH2's VU1 code 38.25 to 36.89 ARM instructions per pair (`tools/vu_block_report.py`).
+  Vita, three rounds: VU1 (VIF commands) 366/365/365 to 351/352/350 ms a game frame, game frames
+  187/190/190 to 193/196/196 (+3%). Own JIT cache file (`.vsc`). **On.**
+- **`texture_page_hash_cache`:** texture content hashes built from per-page hashes, each kept until
+  its page is written (page write stamps); SH2 makes an entry per CLUT over the same texels and
+  hashed them again each time. Vita: texHash 39/40/40 to 26/26/25 ms a game frame (GS thread; SH2's
+  frame rate is VU1-bound). PC: RE4 identical, SH2 only its timing differences. **On.**
+
 ### Cross-block guest register liveness: measured, not built (28 Nov 2026)
 
 - **Question (from the user, after RPCS3's first-boot compiling):** can work done once, at first
