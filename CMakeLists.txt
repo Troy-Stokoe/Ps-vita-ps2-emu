@@ -162,6 +162,8 @@ add_library(vitaps2_common STATIC
 	src/common/vurec/VuRecInterp.cpp
 	src/common/vurec/VuRecVerify.h
 	src/common/vurec/VuRecVerify.cpp
+	src/common/vurec/VuRecArm.h
+	src/common/vurec/VuRecArm.cpp
 	src/common/vurec/VuRecOpt.h
 	src/common/vurec/VuRecOpt.cpp
 )

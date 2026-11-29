@@ -121,7 +121,7 @@ namespace
 	}
 }
 
-void VuRec::Interpret(const CFunction& f, CMIPS& context)
+void VuRec::Interpret(const CFunction& f, CMIPS& context, std::vector<uint64_t>* blockCounts)
 {
 	std::vector<V128> values(f.insts.size());
 	auto ctx = reinterpret_cast<uint8_t*>(&context);
@@ -130,6 +130,7 @@ void VuRec::Interpret(const CFunction& f, CMIPS& context)
 	while(true)
 	{
 		const auto& block = f.blocks[blockIndex];
+		if(blockCounts) (*blockCounts)[blockIndex]++;
 		bool jumped = false;
 		for(ValueId id : block.insts)
 		{

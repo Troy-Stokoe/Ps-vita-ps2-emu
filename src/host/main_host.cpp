@@ -847,7 +847,11 @@ int main(int argc, char** argv)
 					}
 					std::fclose(file);
 				}
-			if(g_vurecVerify) std::printf("%s", VuRec::VerifySummary().c_str());
+			if(g_vurecVerify)
+			{
+				std::printf("%s", VuRec::VerifySummary().c_str());
+				VuRec::WriteHotBlocks();
+			}
 			if(g_audioHash) std::printf("audio: %llu samples, hash %016llx\n", (unsigned long long)CAudioHashHandler::samples, (unsigned long long)CAudioHashHandler::hash);
 			std::printf("spu irq: reraises %u ignored %u at_longer_gap %u; hits %u, cleared by read %u, by control %u\n", ad[0], ad[1], ad[2],
 			            irq[0].load() + irq[1].load(), irq[3].load(), irq[4].load());

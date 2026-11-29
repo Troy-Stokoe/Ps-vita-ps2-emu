@@ -8,5 +8,6 @@ namespace VuRec
 	//Runs a function on a VU context, with the semantics of the PC's Jitter back end (x86: SSE
 	//arithmetic in the thread's MXCSR mode, cvtt* giving 0x80000000 out of range, minps/maxps
 	//operand rules). The reference the compiled code is checked against on the PC.
-	void Interpret(const CFunction&, CMIPS&);
+	//blockCounts (optional, one per block): incremented for each block run
+	void Interpret(const CFunction&, CMIPS&, std::vector<uint64_t>* blockCounts = nullptr);
 }

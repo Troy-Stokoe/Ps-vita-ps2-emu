@@ -1,0 +1,1570 @@
+// VuRec AArch32/NEON back end (docs/VU_RECOMPILER.md).
+//
+// The function's blocks are laid out in reverse post-order (VU blocks have no loops inside; a
+// function with a back edge is refused). Every SSA value gets one place for its whole life by
+// linear scan over that layout: a core register (r4-r10, lr), a NEON register (q4-q13) or a stack
+// slot. Constants, &context[offset] and the context itself are not allocated: they are made
+// again where they are used (immediates where the instruction takes one).
+//
+// Registers:
+//   r11        the context (CMIPS*), for the whole function
+//   r0-r2      operands not in registers (a, b, c); call arguments
+//   r3         a result not in a register
+//   r12        addresses, constants
+//   q0-q2      temporaries of the multi-instruction operations
+//   q3, q14, q15  operands not in registers (a, b, c); q3 also a result not in a register
+//   q12, q13   the clamp masks when the function clamps (else allocated)
+//   q4-q7, r4-r10 are kept across calls; lr and q8-q13 are not, so a value alive across a call
+//   only gets those.
+//
+// Floating point: each operation is the instruction Play's AArch32 JIT uses for it (NEON for
+// vectors: flush to zero, default NaN; VFP for scalars), so results are the same bit for bit.
+#include "VuRecArm.h"
+#include <algorithm>
+#include <cstring>
+#include <map>
+#include "AArch32Assembler.h"
+#include "MemStream.h"
+
+using namespace VuRec;
+
+namespace
+{
+	typedef CAArch32Assembler ASM;
+
+	enum class Place : uint8_t
+	{
+		None,      //no value
+		Gpr,       //core register
+		Q,         //NEON register
+		Spill,     //stack slot
+		ConstI,    //32-bit constant (cst[0])
+		ConstQ,    //128-bit constant spilled: loaded from the literal pool where used
+		FieldRef,  //r11 + offset
+		Context,   //r11
+		FusedCmp,  //a compare done by the selects that use it
+	};
+
+	struct VALUE
+	{
+		Place place = Place::None;
+		bool vector = false;
+		uint8_t reg = 0;
+		uint32_t slot = 0; //byte offset in the frame
+		int32_t start = -1, end = -1;
+		bool crossesCall = false;
+	};
+
+	ASM::DOUBLE_REGISTER Lo(ASM::QUAD_REGISTER q)
+	{
+		return static_cast<ASM::DOUBLE_REGISTER>(q);
+	}
+
+	ASM::DOUBLE_REGISTER Hi(ASM::QUAD_REGISTER q)
+	{
+		return static_cast<ASM::DOUBLE_REGISTER>(q + 1);
+	}
+
+	ASM::SINGLE_REGISTER S(int index)
+	{
+		return static_cast<ASM::SINGLE_REGISTER>(index);
+	}
+
+	bool AluImmediate(uint32_t value, ASM::ImmediateAluOperand& operand)
+	{
+		uint32_t shadow = value;
+		for(unsigned int i = 0; i < 16; i++)
+		{
+			if((shadow & 0xFF) == shadow)
+			{
+				operand = ASM::MakeImmediateAluOperand(static_cast<uint8_t>(shadow), static_cast<uint8_t>(i));
+				return true;
+			}
+			shadow = (shadow << 2) | (shadow >> 30);
+		}
+		return false;
+	}
+
+	ASM::CONDITION ArmCondition(Cond cond)
+	{
+		switch(cond)
+		{
+		case Cond::EQ: return ASM::CONDITION_EQ;
+		case Cond::NE: return ASM::CONDITION_NE;
+		case Cond::BL: return ASM::CONDITION_CC;
+		case Cond::BE: return ASM::CONDITION_LS;
+		case Cond::AB: return ASM::CONDITION_HI;
+		case Cond::AE: return ASM::CONDITION_CS;
+		case Cond::LT: return ASM::CONDITION_LT;
+		case Cond::LE: return ASM::CONDITION_LE;
+		case Cond::GT: return ASM::CONDITION_GT;
+		case Cond::GE: return ASM::CONDITION_GE;
+		default: return ASM::CONDITION_NV;
+		}
+	}
+
+	class CArmCompiler
+	{
+	public:
+		CArmCompiler(const CFunction& f)
+		    : m_f(f)
+		    , m_values(f.insts.size())
+		{
+		}
+
+		bool Compile(std::vector<uint8_t>& code, std::string& error, ARM_INFO* info)
+		{
+			if(!Layout(error)) return false;
+			if(!Check(error)) return false;
+			Classify();
+			FindFusedCompares();
+			Intervals();
+			Allocate(false);
+			Allocate(true);
+			if(m_qSlots * 16 + m_gSlots * 4 > 4000)
+			{
+				error = "frame too large";
+				return false;
+			}
+
+			m_asm.SetStream(&m_stream);
+			for(uint32_t b : m_order) m_labels[b] = m_asm.CreateLabel();
+			Prologue();
+			uint32_t prologue = static_cast<uint32_t>(m_stream.GetSize() / 4);
+			std::vector<uint32_t> blockInstructions(m_f.blocks.size(), 0);
+			for(size_t n = 0; n < m_order.size(); n++)
+			{
+				uint32_t b = m_order[n];
+				m_asm.MarkLabel(m_labels[b]);
+				m_nextBlock = (n + 1 < m_order.size()) ? static_cast<int32_t>(m_order[n + 1]) : -1;
+				auto start = m_stream.GetSize();
+				for(ValueId id : m_f.blocks[b].insts)
+				{
+					if(!Emit(id, error)) return false;
+				}
+				blockInstructions[b] = static_cast<uint32_t>((m_stream.GetSize() - start) / 4);
+			}
+			m_asm.ResolveLabelReferences();
+			uint32_t instructions = static_cast<uint32_t>(m_stream.GetSize() / 4);
+			m_asm.ResolveLiteralReferences();
+			code.assign(m_stream.GetBuffer(), m_stream.GetBuffer() + m_stream.GetSize());
+			if(info)
+			{
+				info->instructions = instructions;
+				info->prologue = prologue;
+				info->blockInstructions = std::move(blockInstructions);
+				info->frameBytes = m_frameBytes;
+				info->gprSpilled = m_gprSpilled;
+				info->qSpilled = m_qSpilled;
+			}
+			return true;
+		}
+
+	private:
+		//---- Analysis ---------------------------------------------------------------------
+
+		std::vector<uint32_t> Successors(const CBlock& block) const
+		{
+			std::vector<uint32_t> result;
+			if(block.insts.empty()) return result;
+			const auto& last = m_f.insts[block.insts.back()];
+			if(last.op == Op::Jmp) result.push_back(last.target);
+			else if(last.op == Op::CondJmp)
+			{
+				result.push_back(last.target);
+				if(last.next != last.target) result.push_back(last.next);
+			}
+			return result;
+		}
+
+		bool Layout(std::string& error)
+		{
+			if(m_f.blocks.empty())
+			{
+				error = "no blocks";
+				return false;
+			}
+			std::vector<uint8_t> seen(m_f.blocks.size(), 0);
+			std::vector<std::pair<uint32_t, size_t>> stack;
+			stack.push_back({0, 0});
+			seen[0] = 1;
+			while(!stack.empty())
+			{
+				uint32_t blockIndex = stack.back().first;
+				auto successors = Successors(m_f.blocks[blockIndex]);
+				size_t& next = stack.back().second;
+				if(next < successors.size())
+				{
+					uint32_t s = successors[next++];
+					if(s >= m_f.blocks.size())
+					{
+						error = "jump outside the function";
+						return false;
+					}
+					if(!seen[s])
+					{
+						seen[s] = 1;
+						stack.push_back({s, 0});
+					}
+					continue;
+				}
+				m_order.push_back(blockIndex);
+				stack.pop_back();
+			}
+			std::reverse(m_order.begin(), m_order.end());
+			for(uint32_t b : m_order)
+			{
+				const auto& insts = m_f.blocks[b].insts;
+				if(insts.empty())
+				{
+					error = "empty block";
+					return false;
+				}
+				Op last = m_f.insts[insts.back()].op;
+				if((last != Op::Jmp) && (last != Op::CondJmp) && (last != Op::ExitDyn) && (last != Op::Return))
+				{
+					error = "block without terminator";
+					return false;
+				}
+			}
+			return true;
+		}
+
+		static uint32_t Log2(uint32_t value)
+		{
+			uint32_t result = 0;
+			while((1U << result) < value) result++;
+			return result;
+		}
+
+		bool Check(std::string& error)
+		{
+			for(uint32_t b : m_order)
+			{
+				for(ValueId id : m_f.blocks[b].insts)
+				{
+					const auto& i = m_f.insts[id];
+					switch(i.op)
+					{
+					case Op::Lzc:
+					case Op::Mul:
+					case Op::Muls:
+						error = std::string("op ") + OpName(i.op);
+						return false;
+					case Op::FpCmp:
+						if((i.cond != Cond::AB) && (i.cond != Cond::BE) && (i.cond != Cond::BL) && (i.cond != Cond::EQ))
+						{
+							error = "fp.cmp condition";
+							return false;
+						}
+						break;
+					case Op::Cmp:
+					case Op::CondJmp:
+						if(ArmCondition(i.cond) == ASM::CONDITION_NV)
+						{
+							error = "condition";
+							return false;
+						}
+						break;
+					case Op::LoadRef:
+					case Op::StoreRef:
+						if((i.scale == 0) || (i.scale & (i.scale - 1)) || (i.scale > 16))
+						{
+							error = "ref scale";
+							return false;
+						}
+						break;
+					case Op::Call:
+						if(i.args.size() > 4)
+						{
+							error = "call with more than 4 arguments";
+							return false;
+						}
+						for(ValueId arg : i.args)
+						{
+							if(m_f.insts[arg].type == Type::V128)
+							{
+								error = "call with a vector argument";
+								return false;
+							}
+						}
+						if(i.retType == Type::V128)
+						{
+							error = "call returning a vector";
+							return false;
+						}
+						break;
+					case Op::MdClampS:
+						m_clamp = true;
+						break;
+					default:
+						break;
+					}
+				}
+			}
+			return true;
+		}
+
+		bool Defines(const CInst& i) const
+		{
+			switch(i.op)
+			{
+			case Op::Nop:
+			case Op::StoreField:
+			case Op::StoreRef:
+			case Op::StoreRefMasked:
+			case Op::Jmp:
+			case Op::CondJmp:
+			case Op::ExitDyn:
+			case Op::Return:
+				return false;
+			case Op::Call:
+				return i.retType != Type::None;
+			default:
+				return true;
+			}
+		}
+
+		void Classify()
+		{
+			for(uint32_t b : m_order)
+			{
+				for(ValueId id : m_f.blocks[b].insts)
+				{
+					const auto& i = m_f.insts[id];
+					auto& v = m_values[id];
+					if(!Defines(i)) continue;
+					Type type = (i.op == Op::Call) ? i.retType : i.type;
+					if(i.op == Op::FieldRef) v.place = Place::FieldRef;
+					else if(i.op == Op::CtxRef) v.place = Place::Context;
+					else if((i.op == Op::Const) && (type != Type::V128)) v.place = Place::ConstI;
+					else
+					{
+						v.vector = (type == Type::V128);
+						v.place = v.vector ? Place::Q : Place::Gpr; //decided by the allocation
+					}
+				}
+			}
+		}
+
+		//A compare used only as a select's condition is not computed: the select compares
+		//(its operands then live until the select)
+		void FindFusedCompares()
+		{
+			std::vector<uint32_t> uses(m_f.insts.size(), 0);
+			std::vector<uint8_t> selectUses(m_f.insts.size(), 0);
+			for(uint32_t b : m_order)
+			{
+				for(ValueId id : m_f.blocks[b].insts)
+				{
+					const auto& i = m_f.insts[id];
+					auto count = [&](ValueId v) {
+						if(v) uses[v]++;
+					};
+					count(i.a);
+					count(i.b);
+					count(i.c);
+					for(ValueId arg : i.args) count(arg);
+					if((i.op == Op::Select) && (i.a != i.b) && (i.a != i.c)) selectUses[i.a]++;
+				}
+			}
+			for(uint32_t b : m_order)
+			{
+				for(ValueId id : m_f.blocks[b].insts)
+				{
+					const auto& i = m_f.insts[id];
+					if((i.op == Op::Cmp) && (uses[id] >= 1) && (uses[id] == selectUses[id])) m_values[id].place = Place::FusedCmp;
+				}
+			}
+		}
+
+		//Values an instruction reads (a fused compare: its operands)
+		template <typename F>
+		void ForEachUse(const CInst& i, F use) const
+		{
+			auto one = [&](ValueId v) {
+				if(!v) return;
+				if(m_values[v].place == Place::FusedCmp)
+				{
+					const auto& cmp = m_f.insts[v];
+					if(cmp.a) use(cmp.a);
+					if(cmp.b) use(cmp.b);
+					return;
+				}
+				use(v);
+			};
+			one(i.a);
+			one(i.b);
+			one(i.c);
+			for(ValueId arg : i.args) one(arg);
+		}
+
+		//Live ranges over the layout. Values live across a back edge (a loop inside the
+		//function) cover the whole loop: block liveness, then each value's range spans every
+		//block it is live in or out of
+		void Intervals()
+		{
+			size_t count = m_f.insts.size();
+			size_t words = (count + 63) / 64;
+			size_t nb = m_f.blocks.size();
+			std::vector<std::vector<uint64_t>> liveIn(nb, std::vector<uint64_t>(words, 0)), liveOut = liveIn, gen = liveIn, kill = liveIn;
+			auto set = [](std::vector<uint64_t>& s, ValueId v) { s[v / 64] |= 1ULL << (v % 64); };
+			auto has = [](const std::vector<uint64_t>& s, ValueId v) { return (s[v / 64] >> (v % 64)) & 1; };
+			auto tracked = [&](ValueId v) {
+				Place p = m_values[v].place;
+				return (p == Place::Gpr) || (p == Place::Q);
+			};
+			std::vector<int32_t> blockStart(nb, 0), blockEnd(nb, 0);
+			int32_t pos = 0;
+			for(uint32_t b : m_order)
+			{
+				blockStart[b] = pos;
+				for(ValueId id : m_f.blocks[b].insts)
+				{
+					const auto& i = m_f.insts[id];
+					ForEachUse(i, [&](ValueId v) {
+						if(!tracked(v)) return;
+						if(!has(kill[b], v)) set(gen[b], v);
+						auto& value = m_values[v];
+						if(pos > value.end) value.end = pos;
+					});
+					if(i.op == Op::Call) m_calls.push_back(pos);
+					auto& v = m_values[id];
+					if(Defines(i))
+					{
+						v.start = pos;
+						if(v.end < pos) v.end = pos;
+						if(tracked(id)) set(kill[b], id);
+					}
+					pos++;
+				}
+				blockEnd[b] = pos - 1;
+			}
+			bool changed = true;
+			while(changed)
+			{
+				changed = false;
+				for(size_t n = m_order.size(); n-- > 0;)
+				{
+					uint32_t b = m_order[n];
+					std::vector<uint64_t> out(words, 0);
+					for(uint32_t s : Successors(m_f.blocks[b]))
+						for(size_t w = 0; w < words; w++) out[w] |= liveIn[s][w];
+					std::vector<uint64_t> in(words);
+					for(size_t w = 0; w < words; w++) in[w] = gen[b][w] | (out[w] & ~kill[b][w]);
+					if((in != liveIn[b]) || (out != liveOut[b]))
+					{
+						liveIn[b] = in;
+						liveOut[b] = out;
+						changed = true;
+					}
+				}
+			}
+			for(uint32_t b : m_order)
+			{
+				for(ValueId v = 1; v < count; v++)
+				{
+					auto& value = m_values[v];
+					if(has(liveIn[b], v))
+					{
+						if((value.start < 0) || (blockStart[b] < value.start)) value.start = blockStart[b];
+						if(blockStart[b] > value.end) value.end = blockStart[b];
+					}
+					if(has(liveOut[b], v))
+					{
+						if(blockEnd[b] > value.end) value.end = blockEnd[b];
+						if((value.start < 0) || (blockEnd[b] < value.start)) value.start = blockEnd[b];
+					}
+				}
+			}
+			for(auto& v : m_values)
+			{
+				if((v.place != Place::Gpr) && (v.place != Place::Q)) continue;
+				for(int32_t call : m_calls)
+				{
+					if((v.start < call) && (call < v.end))
+					{
+						v.crossesCall = true;
+						break;
+					}
+				}
+			}
+		}
+
+		//Linear scan for one class (core or NEON registers)
+		void Allocate(bool vector)
+		{
+			std::vector<uint8_t> callee, caller;
+			if(vector)
+			{
+				callee = {ASM::q4, ASM::q5, ASM::q6, ASM::q7};
+				caller = {ASM::q8, ASM::q9, ASM::q10, ASM::q11};
+				if(!m_clamp)
+				{
+					caller.push_back(ASM::q12);
+					caller.push_back(ASM::q13);
+				}
+			}
+			else
+			{
+				callee = {ASM::r4, ASM::r5, ASM::r6, ASM::r7, ASM::r8, ASM::r9, ASM::r10};
+				caller = {ASM::rLR};
+			}
+			std::vector<ValueId> intervals;
+			for(ValueId id = 0; id < m_values.size(); id++)
+			{
+				const auto& v = m_values[id];
+				Place expected = vector ? Place::Q : Place::Gpr;
+				if((v.place == expected) && (v.start >= 0)) intervals.push_back(id);
+			}
+			std::sort(intervals.begin(), intervals.end(), [&](ValueId x, ValueId y) {
+				return m_values[x].start < m_values[y].start;
+			});
+			std::vector<ValueId> active;
+			std::map<uint8_t, bool> used;
+			for(uint8_t r : callee) used[r] = false;
+			for(uint8_t r : caller) used[r] = false;
+			auto isCallee = [&](uint8_t r) { return std::find(callee.begin(), callee.end(), r) != callee.end(); };
+			for(ValueId id : intervals)
+			{
+				auto& v = m_values[id];
+				for(auto it = active.begin(); it != active.end();)
+				{
+					if(m_values[*it].end < v.start)
+					{
+						used[m_values[*it].reg] = false;
+						it = active.erase(it);
+					}
+					else
+						++it;
+				}
+				int found = -1;
+				if(!v.crossesCall)
+				{
+					for(uint8_t r : caller)
+						if(!used[r])
+						{
+							found = r;
+							break;
+						}
+				}
+				if(found < 0)
+				{
+					for(uint8_t r : callee)
+						if(!used[r])
+						{
+							found = r;
+							break;
+						}
+				}
+				if(found >= 0)
+				{
+					v.reg = static_cast<uint8_t>(found);
+					used[v.reg] = true;
+					active.push_back(id);
+					continue;
+				}
+				//Full: the interval that ends last leaves its register (or this one goes to memory)
+				ValueId victim = 0;
+				for(ValueId other : active)
+				{
+					const auto& o = m_values[other];
+					if(v.crossesCall && !isCallee(o.reg)) continue;
+					if(!victim || (o.end > m_values[victim].end)) victim = other;
+				}
+				if(victim && (m_values[victim].end > v.end))
+				{
+					v.reg = m_values[victim].reg;
+					Spill(victim);
+					active.erase(std::find(active.begin(), active.end(), victim));
+					active.push_back(id);
+				}
+				else
+				{
+					Spill(id);
+				}
+			}
+		}
+
+		void Spill(ValueId id)
+		{
+			auto& v = m_values[id];
+			const auto& i = m_f.insts[id];
+			if(v.vector && (i.op == Op::Const))
+			{
+				v.place = Place::ConstQ;
+				m_qSpilled++;
+				return;
+			}
+			if(v.vector)
+			{
+				v.slot = m_qSlots * 16;
+				m_qSlots++;
+				m_qSpilled++;
+			}
+			else
+			{
+				v.slot = m_gSlots * 4;
+				m_gSlots++;
+				m_gprSpilled++;
+			}
+			v.place = Place::Spill;
+		}
+
+		//---- Emission helpers ---------------------------------------------------------------
+
+		uint32_t GprSlot(const VALUE& v) const
+		{
+			return m_qSlots * 16 + v.slot;
+		}
+
+		void LoadConst(ASM::REGISTER rd, uint32_t value)
+		{
+			ASM::ImmediateAluOperand imm;
+			if(AluImmediate(value, imm)) m_asm.Mov(rd, imm);
+			else if(AluImmediate(~value, imm)) m_asm.Mvn(rd, imm);
+			else
+			{
+				m_asm.Movw(rd, static_cast<uint16_t>(value));
+				if(value >> 16) m_asm.Movt(rd, static_cast<uint16_t>(value >> 16));
+			}
+		}
+
+		//rd = rn + value (rd != rn when value is not an immediate)
+		void AddImm(ASM::REGISTER rd, ASM::REGISTER rn, uint32_t value)
+		{
+			ASM::ImmediateAluOperand imm;
+			if(value == 0)
+			{
+				if(rd != rn) m_asm.Mov(rd, rn);
+			}
+			else if(AluImmediate(value, imm))
+				m_asm.Add(rd, rn, imm);
+			else if(AluImmediate(0U - value, imm))
+				m_asm.Sub(rd, rn, imm);
+			else
+			{
+				LoadConst(rd, value);
+				m_asm.Add(rd, rn, rd);
+			}
+		}
+
+		void Word(uint32_t word)
+		{
+			m_stream.Write32(word);
+		}
+
+		static uint32_t EncodeQd(ASM::QUAD_REGISTER q)
+		{
+			uint32_t d = static_cast<uint32_t>(q);
+			return (((d >> 4) & 1) << 22) | ((d & 0xF) << 12);
+		}
+
+		//VST1.32 {d, d+1}, [rn] with no alignment hint
+		void Vst1Unaligned(ASM::QUAD_REGISTER q, ASM::REGISTER rn)
+		{
+			Word(0xF4000A8F | EncodeQd(q) | (static_cast<uint32_t>(rn) << 16));
+		}
+
+		void MoveQ(ASM::QUAD_REGISTER dst, ASM::QUAD_REGISTER src)
+		{
+			if(dst != src) m_asm.Vorr(dst, src, src);
+		}
+
+		//VMOV.I32 / VMVN.I32 Qd, #imm8 << (8 * byte), when the four lanes are one such value
+		bool SplatImmediate(ASM::QUAD_REGISTER q, const uint32_t (&w)[4])
+		{
+			if((w[0] != w[1]) || (w[0] != w[2]) || (w[0] != w[3])) return false;
+			for(uint32_t invert = 0; invert < 2; invert++)
+			{
+				uint32_t value = invert ? ~w[0] : w[0];
+				for(uint32_t byte = 0; byte < 4; byte++)
+				{
+					if(value & ~(0xFFU << (byte * 8))) continue;
+					uint32_t imm8 = (value >> (byte * 8)) & 0xFF;
+					uint32_t cmode = byte * 2;
+					Word(0xF2800050 | (((imm8 >> 7) & 1) << 24) | (((imm8 >> 4) & 7) << 16) | (imm8 & 0xF) | (cmode << 8) | (invert << 5) |
+					     EncodeQd(q));
+					return true;
+				}
+			}
+			return false;
+		}
+
+		void LoadLiteral(ASM::QUAD_REGISTER q, const uint32_t (&w)[4])
+		{
+			if(SplatImmediate(q, w)) return;
+			m_asm.Adrl(ASM::r12, LITERAL128(w[0], w[1], w[2], w[3]));
+			m_asm.Vld1_32x4(q, ASM::r12);
+		}
+
+		void LoadLiteral(ASM::QUAD_REGISTER q, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3)
+		{
+			uint32_t w[4] = {w0, w1, w2, w3};
+			LoadLiteral(q, w);
+		}
+
+		//A core register holding the value (its own, or 'scratch' loaded with it)
+		ASM::REGISTER UseR(ValueId id, ASM::REGISTER scratch)
+		{
+			const auto& v = m_values[id];
+			const auto& i = m_f.insts[id];
+			switch(v.place)
+			{
+			case Place::Gpr:
+				return static_cast<ASM::REGISTER>(v.reg);
+			case Place::Spill:
+				m_asm.Ldr(scratch, ASM::rSP, ASM::MakeImmediateLdrAddress(GprSlot(v)));
+				return scratch;
+			case Place::ConstI:
+				LoadConst(scratch, i.cst[0]);
+				return scratch;
+			case Place::FieldRef:
+				AddImm(scratch, ASM::r11, i.offset);
+				return scratch;
+			case Place::Context:
+				return ASM::r11;
+			default:
+				return scratch;
+			}
+		}
+
+		//The value in a given register
+		void UseRInto(ValueId id, ASM::REGISTER rd)
+		{
+			auto r = UseR(id, rd);
+			if(r != rd) m_asm.Mov(rd, r);
+		}
+
+		ASM::REGISTER DefR(ValueId id)
+		{
+			const auto& v = m_values[id];
+			return (v.place == Place::Gpr) ? static_cast<ASM::REGISTER>(v.reg) : ASM::r3;
+		}
+
+		void CommitR(ValueId id, ASM::REGISTER reg)
+		{
+			const auto& v = m_values[id];
+			if(v.place == Place::Spill) m_asm.Str(reg, ASM::rSP, ASM::MakeImmediateLdrAddress(GprSlot(v)));
+		}
+
+		ASM::QUAD_REGISTER UseQ(ValueId id, ASM::QUAD_REGISTER scratch)
+		{
+			const auto& v = m_values[id];
+			const auto& i = m_f.insts[id];
+			switch(v.place)
+			{
+			case Place::Q:
+				return static_cast<ASM::QUAD_REGISTER>(v.reg);
+			case Place::Spill:
+				AddImm(ASM::r12, ASM::rSP, v.slot);
+				m_asm.Vld1_32x4(scratch, ASM::r12);
+				return scratch;
+			case Place::ConstQ:
+				LoadLiteral(scratch, i.cst);
+				return scratch;
+			default:
+				return scratch;
+			}
+		}
+
+		ASM::QUAD_REGISTER DefQ(ValueId id)
+		{
+			const auto& v = m_values[id];
+			return (v.place == Place::Q) ? static_cast<ASM::QUAD_REGISTER>(v.reg) : ASM::q3;
+		}
+
+		void CommitQ(ValueId id, ASM::QUAD_REGISTER reg)
+		{
+			const auto& v = m_values[id];
+			if(v.place == Place::Spill)
+			{
+				AddImm(ASM::r12, ASM::rSP, v.slot);
+				m_asm.Vst1_32x4(reg, ASM::r12);
+			}
+		}
+
+		//Base for a 32-bit context access at 'offset' (used with offset & 0xFFF)
+		ASM::REGISTER ContextBase(uint32_t offset)
+		{
+			if(offset < 0x1000) return ASM::r11;
+			AddImm(ASM::r12, ASM::r11, offset & ~0xFFFU);
+			return ASM::r12;
+		}
+
+		bool IsConstI(ValueId id, uint32_t& value) const
+		{
+			if(m_values[id].place != Place::ConstI) return false;
+			value = m_f.insts[id].cst[0];
+			return true;
+		}
+
+		//Lanes of src where mask bit is set (bit 0 = lane 0) into dst; d0 is used
+		void Blend(ASM::QUAD_REGISTER dst, ASM::QUAD_REGISTER src, uint8_t mask)
+		{
+			for(unsigned int half = 0; half < 2; half++)
+			{
+				auto dstHalf = half ? Hi(dst) : Lo(dst);
+				auto srcHalf = half ? Hi(src) : Lo(src);
+				uint8_t halfMask = (mask >> (half * 2)) & 3;
+				if(halfMask == 3) m_asm.Vorr(dstHalf, srcHalf, srcHalf);
+				else if(halfMask != 0)
+				{
+					m_asm.Vmov_I64(ASM::d0, (halfMask == 1) ? 0x0F : 0xF0);
+					m_asm.Vbit(dstHalf, srcHalf, ASM::d0);
+				}
+			}
+		}
+
+		//Sum of the four 32-bit lanes of q0 into rd (r12 used)
+		void SumLanes(ASM::REGISTER rd)
+		{
+			m_asm.Vpaddl_U32(ASM::q1, ASM::q0);
+			m_asm.Vmov(ASM::r12, ASM::d2, 0);
+			m_asm.Vmov(rd, ASM::d3, 0);
+			m_asm.Add(rd, rd, ASM::r12);
+		}
+
+		//Sign (bits 7..4: x..w) and zero (3..0) flags from masks in q1 (sign) and q2 (zero)
+		void PackSignZero(ASM::REGISTER rd)
+		{
+			LoadLiteral(ASM::q0, 0x80, 0x40, 0x20, 0x10);
+			m_asm.Vand(ASM::q1, ASM::q1, ASM::q0);
+			LoadLiteral(ASM::q0, 0x08, 0x04, 0x02, 0x01);
+			m_asm.Vand(ASM::q2, ASM::q2, ASM::q0);
+			m_asm.Vorr(ASM::q0, ASM::q1, ASM::q2);
+			SumLanes(rd);
+		}
+
+		void Prologue()
+		{
+			m_frameBytes = (m_qSlots * 16 + m_gSlots * 4 + 15) & ~15U;
+			m_asm.Stmdb(ASM::rSP, 0x4FF0); //r4-r11, lr
+			m_asm.Vpush(ASM::d8, 8);
+			m_asm.Mov(ASM::r11, ASM::r0);
+			//16-byte aligned frame (the slots are accessed with aligned VLD1/VST1)
+			m_asm.Mov(ASM::r0, ASM::rSP);
+			m_asm.Bic(ASM::rSP, ASM::rSP, ASM::MakeImmediateAluOperand(0xF, 0));
+			m_asm.Sub(ASM::rSP, ASM::rSP, ASM::MakeImmediateAluOperand(0xC, 0));
+			m_asm.Stmdb(ASM::rSP, 1 << ASM::r0);
+			if(m_frameBytes)
+			{
+				ASM::ImmediateAluOperand imm;
+				if(AluImmediate(m_frameBytes, imm)) m_asm.Sub(ASM::rSP, ASM::rSP, imm);
+				else
+				{
+					LoadConst(ASM::r12, m_frameBytes);
+					m_asm.Sub(ASM::rSP, ASM::rSP, ASM::r12);
+				}
+			}
+			if(m_clamp) LoadClampMasks();
+		}
+
+		void LoadClampMasks()
+		{
+			LoadLiteral(ASM::q12, 0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF);
+			LoadLiteral(ASM::q13, 0xFF7FFFFF, 0xFF7FFFFF, 0xFF7FFFFF, 0xFF7FFFFF);
+		}
+
+		void Epilogue()
+		{
+			if(m_frameBytes)
+			{
+				ASM::ImmediateAluOperand imm;
+				if(AluImmediate(m_frameBytes, imm)) m_asm.Add(ASM::rSP, ASM::rSP, imm);
+				else
+				{
+					LoadConst(ASM::r12, m_frameBytes);
+					m_asm.Add(ASM::rSP, ASM::rSP, ASM::r12);
+				}
+			}
+			m_asm.Ldmia(ASM::rSP, 1 << ASM::r3);
+			m_asm.Mov(ASM::rSP, ASM::r3);
+			m_asm.Vpop(ASM::d8, 8);
+			m_asm.Ldmia(ASM::rSP, 0x8FF0); //r4-r11, pc
+		}
+
+		//The address of a LoadRef/StoreRef(Masked) in r12, or a base register and immediate offset
+		struct ADDRESS
+		{
+			ASM::REGISTER base = ASM::r12;
+			uint32_t offset = 0;
+		};
+
+		ADDRESS Address(const CInst& i, bool needRegister)
+		{
+			ADDRESS result;
+			ASM::REGISTER base;
+			uint32_t offset = 0;
+			if(m_values[i.a].place == Place::FieldRef)
+			{
+				base = ASM::r11;
+				offset = m_f.insts[i.a].offset;
+			}
+			else
+				base = UseR(i.a, ASM::r0);
+			uint32_t scale = ((i.op == Op::LoadRef) || (i.op == Op::StoreRef)) ? i.scale : 1;
+			uint32_t index = 0;
+			if(i.b && IsConstI(i.b, index))
+			{
+				offset += index * scale;
+			}
+			else if(i.b)
+			{
+				auto indexReg = UseR(i.b, ASM::r1);
+				uint8_t shift = static_cast<uint8_t>(Log2(scale));
+				auto addIndex = [&](ASM::REGISTER from) {
+					if(shift)
+						m_asm.Add(ASM::r12, from, ASM::MakeRegisterAluOperand(indexReg, ASM::MakeConstantShift(ASM::SHIFT_LSL, shift)));
+					else
+						m_asm.Add(ASM::r12, from, indexReg);
+				};
+				if(!needRegister && (offset < 4096))
+				{
+					//base + index, the offset in the load/store
+					addIndex(base);
+					result.offset = offset;
+					return result;
+				}
+				ASM::REGISTER sum = base;
+				if(offset)
+				{
+					AddImm(ASM::r12, base, offset);
+					sum = ASM::r12;
+				}
+				addIndex(sum);
+				return result;
+			}
+			if(!needRegister && (offset < 4096))
+			{
+				result.base = base;
+				result.offset = offset;
+				return result;
+			}
+			AddImm(ASM::r12, base, offset);
+			return result;
+		}
+
+		bool Aligned16(const CInst& i) const
+		{
+			//Context fields: their offset; elsewhere (VU memory) not assumed
+			if(m_values[i.a].place != Place::FieldRef) return false;
+			uint32_t scale = ((i.op == Op::LoadRef) || (i.op == Op::StoreRef)) ? i.scale : 1;
+			uint32_t index = 0;
+			if(i.b && !IsConstI(i.b, index) && ((scale & 15) != 0)) return false;
+			return ((m_f.insts[i.a].offset + index * scale) & 15) == 0;
+		}
+
+		//---- Operations ----------------------------------------------------------------------
+
+		template <typename F>
+		void IntBinary(ValueId id, const CInst& i, F regOp)
+		{
+			auto d = DefR(id);
+			auto a = UseR(i.a, ASM::r0);
+			auto b = UseR(i.b, ASM::r1);
+			regOp(d, a, b);
+			CommitR(id, d);
+		}
+
+		void Alu(ValueId id, const CInst& i)
+		{
+			auto d = DefR(id);
+			uint32_t value = 0;
+			ASM::ImmediateAluOperand imm;
+			if(IsConstI(i.b, value))
+			{
+				auto a = UseR(i.a, ASM::r0);
+				bool done = true;
+				switch(i.op)
+				{
+				case Op::Add:
+					if(AluImmediate(value, imm)) m_asm.Add(d, a, imm);
+					else if(AluImmediate(0U - value, imm)) m_asm.Sub(d, a, imm);
+					else done = false;
+					break;
+				case Op::Sub:
+					if(AluImmediate(value, imm)) m_asm.Sub(d, a, imm);
+					else if(AluImmediate(0U - value, imm)) m_asm.Add(d, a, imm);
+					else done = false;
+					break;
+				case Op::And:
+					if(AluImmediate(value, imm)) m_asm.And(d, a, imm);
+					else if(AluImmediate(~value, imm)) m_asm.Bic(d, a, imm);
+					else done = false;
+					break;
+				case Op::Or:
+					if(AluImmediate(value, imm)) m_asm.Or(d, a, imm);
+					else done = false;
+					break;
+				case Op::Xor:
+					if(AluImmediate(value, imm)) m_asm.Eor(d, a, imm);
+					else done = false;
+					break;
+				default:
+					done = false;
+					break;
+				}
+				if(done)
+				{
+					CommitR(id, d);
+					return;
+				}
+			}
+			auto a = UseR(i.a, ASM::r0);
+			auto b = UseR(i.b, ASM::r1);
+			switch(i.op)
+			{
+			case Op::Add: m_asm.Add(d, a, b); break;
+			case Op::Sub: m_asm.Sub(d, a, b); break;
+			case Op::And: m_asm.And(d, a, b); break;
+			case Op::Or: m_asm.Or(d, a, b); break;
+			case Op::Xor: m_asm.Eor(d, a, b); break;
+			default: break;
+			}
+			CommitR(id, d);
+		}
+
+		void Shift(ValueId id, const CInst& i, ASM::SHIFT type)
+		{
+			auto d = DefR(id);
+			auto a = UseR(i.a, ASM::r0);
+			uint32_t amount = 0;
+			if(IsConstI(i.b, amount))
+			{
+				amount &= 31;
+				if(amount == 0) m_asm.Mov(d, a);
+				else m_asm.Mov(d, ASM::MakeRegisterAluOperand(a, ASM::MakeConstantShift(type, static_cast<uint8_t>(amount))));
+			}
+			else
+			{
+				auto b = UseR(i.b, ASM::r1);
+				m_asm.And(ASM::r2, b, ASM::MakeImmediateAluOperand(0x1F, 0));
+				m_asm.Mov(d, ASM::MakeRegisterAluOperand(a, ASM::MakeVariableShift(type, ASM::r2)));
+			}
+			CommitR(id, d);
+		}
+
+		//Flags from comparing a and b (b as an immediate when it can be)
+		void Compare(const CInst& i)
+		{
+			auto a = UseR(i.a, ASM::r0);
+			uint32_t value = 0;
+			ASM::ImmediateAluOperand imm;
+			if(IsConstI(i.b, value) && AluImmediate(value, imm)) m_asm.Cmp(a, imm);
+			else if(IsConstI(i.b, value) && AluImmediate(0U - value, imm)) m_asm.Cmn(a, imm);
+			else m_asm.Cmp(a, UseR(i.b, ASM::r1));
+		}
+
+		template <void (ASM::*OP)(ASM::QUAD_REGISTER, ASM::QUAD_REGISTER, ASM::QUAD_REGISTER)>
+		void Md3(ValueId id, const CInst& i)
+		{
+			auto a = UseQ(i.a, ASM::q3);
+			auto b = UseQ(i.b, ASM::q14);
+			auto d = DefQ(id);
+			(m_asm.*OP)(d, a, b);
+			CommitQ(id, d);
+		}
+
+		template <void (ASM::*OP)(ASM::QUAD_REGISTER, ASM::QUAD_REGISTER)>
+		void Md2(ValueId id, const CInst& i)
+		{
+			auto a = UseQ(i.a, ASM::q3);
+			auto d = DefQ(id);
+			(m_asm.*OP)(d, a);
+			CommitQ(id, d);
+		}
+
+		template <void (ASM::*OP)(ASM::QUAD_REGISTER, ASM::QUAD_REGISTER, uint8)>
+		void MdShift(ValueId id, const CInst& i)
+		{
+			auto a = UseQ(i.a, ASM::q3);
+			auto d = DefQ(id);
+			if(i.imm == 0) MoveQ(d, a);
+			else (m_asm.*OP)(d, a, i.imm);
+			CommitQ(id, d);
+		}
+
+		//Scalar VFP: a in s0, b in s2, result from s4
+		template <void (ASM::*OP)(ASM::SINGLE_REGISTER, ASM::SINGLE_REGISTER, ASM::SINGLE_REGISTER)>
+		void Fp3(ValueId id, const CInst& i)
+		{
+			m_asm.Vmov(ASM::d0, UseR(i.a, ASM::r0), 0);
+			m_asm.Vmov(ASM::d1, UseR(i.b, ASM::r1), 0);
+			(m_asm.*OP)(ASM::s4, ASM::s0, ASM::s2);
+			auto d = DefR(id);
+			m_asm.Vmov(d, ASM::d2, 0);
+			CommitR(id, d);
+		}
+
+		template <void (ASM::*OP)(ASM::SINGLE_REGISTER, ASM::SINGLE_REGISTER)>
+		void Fp2(ValueId id, const CInst& i)
+		{
+			m_asm.Vmov(ASM::d0, UseR(i.a, ASM::r0), 0);
+			(m_asm.*OP)(ASM::s4, ASM::s0);
+			auto d = DefR(id);
+			m_asm.Vmov(d, ASM::d2, 0);
+			CommitR(id, d);
+		}
+
+		//NEON on the first lanes (as the JIT does FP_MIN/FP_MAX): a in s0, b in s4, result s8
+		template <void (ASM::*OP)(ASM::QUAD_REGISTER, ASM::QUAD_REGISTER, ASM::QUAD_REGISTER)>
+		void FpNeon(ValueId id, const CInst& i)
+		{
+			m_asm.Vmov(ASM::d0, UseR(i.a, ASM::r0), 0);
+			m_asm.Vmov(ASM::d2, UseR(i.b, ASM::r1), 0);
+			(m_asm.*OP)(ASM::q2, ASM::q0, ASM::q1);
+			auto d = DefR(id);
+			m_asm.Vmov(d, ASM::d4, 0);
+			CommitR(id, d);
+		}
+
+		bool Emit(ValueId id, std::string& error)
+		{
+			const auto& i = m_f.insts[id];
+			switch(i.op)
+			{
+			case Op::Nop:
+			case Op::FieldRef:
+			case Op::CtxRef:
+				break;
+			case Op::Const:
+				if(i.type == Type::V128)
+				{
+					if(m_values[id].place == Place::ConstQ) break; //made where used
+					auto d = DefQ(id);
+					LoadLiteral(d, i.cst);
+					CommitQ(id, d);
+				}
+				break;
+			case Op::LoadField:
+				if(i.type == Type::V128)
+				{
+					auto d = DefQ(id);
+					AddImm(ASM::r12, ASM::r11, i.offset);
+					if(i.offset & 15) m_asm.Vld1_32x4_u(d, ASM::r12);
+					else m_asm.Vld1_32x4(d, ASM::r12);
+					CommitQ(id, d);
+				}
+				else
+				{
+					auto d = DefR(id);
+					m_asm.Ldr(d, ContextBase(i.offset), ASM::MakeImmediateLdrAddress(i.offset & 0xFFF));
+					CommitR(id, d);
+				}
+				break;
+			case Op::StoreField:
+				if(m_f.insts[i.a].type == Type::V128)
+				{
+					auto a = UseQ(i.a, ASM::q3);
+					AddImm(ASM::r12, ASM::r11, i.offset);
+					if(i.offset & 15) Vst1Unaligned(a, ASM::r12);
+					else m_asm.Vst1_32x4(a, ASM::r12);
+				}
+				else
+				{
+					auto a = UseR(i.a, ASM::r0);
+					m_asm.Str(a, ContextBase(i.offset), ASM::MakeImmediateLdrAddress(i.offset & 0xFFF));
+				}
+				break;
+			case Op::LoadPtrField:
+			{
+				auto d = DefR(id);
+				m_asm.Ldr(d, ContextBase(i.offset), ASM::MakeImmediateLdrAddress(i.offset & 0xFFF));
+				CommitR(id, d);
+				break;
+			}
+			case Op::AddRef:
+			{
+				uint32_t value = 0;
+				auto d = DefR(id);
+				auto a = UseR(i.a, ASM::r0);
+				if(IsConstI(i.b, value)) AddImm(d, a, value);
+				else m_asm.Add(d, a, UseR(i.b, ASM::r1));
+				CommitR(id, d);
+				break;
+			}
+			case Op::LoadRef:
+				if(i.type == Type::V128)
+				{
+					bool aligned = Aligned16(i);
+					auto address = Address(i, true);
+					auto d = DefQ(id);
+					if(aligned) m_asm.Vld1_32x4(d, address.base);
+					else m_asm.Vld1_32x4_u(d, address.base);
+					CommitQ(id, d);
+				}
+				else
+				{
+					auto address = Address(i, false);
+					auto d = DefR(id);
+					m_asm.Ldr(d, address.base, ASM::MakeImmediateLdrAddress(address.offset));
+					CommitR(id, d);
+				}
+				break;
+			case Op::StoreRef:
+				if(m_f.insts[i.c].type == Type::V128)
+				{
+					bool aligned = Aligned16(i);
+					auto value = UseQ(i.c, ASM::q15);
+					auto address = Address(i, true);
+					if(aligned) m_asm.Vst1_32x4(value, address.base);
+					else Vst1Unaligned(value, address.base);
+				}
+				else
+				{
+					auto value = UseR(i.c, ASM::r2);
+					auto address = Address(i, false);
+					m_asm.Str(value, address.base, ASM::MakeImmediateLdrAddress(address.offset));
+				}
+				break;
+			case Op::LoadRefMasked:
+			{
+				auto address = Address(i, true);
+				m_asm.Vld1_32x4_u(ASM::q1, address.base);
+				auto c = UseQ(i.c, ASM::q15);
+				auto d = DefQ(id);
+				MoveQ(d, c);
+				Blend(d, ASM::q1, i.mask);
+				CommitQ(id, d);
+				break;
+			}
+			case Op::StoreRefMasked:
+			{
+				auto value = UseQ(i.c, ASM::q15);
+				auto address = Address(i, true);
+				if((i.mask & 0xF) == 0xF)
+				{
+					Vst1Unaligned(value, address.base);
+					break;
+				}
+				for(unsigned int lane = 0; lane < 4; lane++)
+				{
+					if(!(i.mask & (1 << lane))) continue;
+					m_asm.Vmov(ASM::r0, (lane < 2) ? Lo(value) : Hi(value), lane & 1);
+					m_asm.Str(ASM::r0, address.base, ASM::MakeImmediateLdrAddress(lane * 4));
+				}
+				break;
+			}
+			case Op::Add:
+			case Op::Sub:
+			case Op::And:
+			case Op::Or:
+			case Op::Xor:
+				Alu(id, i);
+				break;
+			case Op::Not:
+			{
+				auto d = DefR(id);
+				m_asm.Mvn(d, UseR(i.a, ASM::r0));
+				CommitR(id, d);
+				break;
+			}
+			case Op::Shl: Shift(id, i, ASM::SHIFT_LSL); break;
+			case Op::Srl: Shift(id, i, ASM::SHIFT_LSR); break;
+			case Op::Sra: Shift(id, i, ASM::SHIFT_ASR); break;
+			case Op::Cmp:
+			{
+				if(m_values[id].place == Place::FusedCmp) break;
+				Compare(i);
+				auto d = DefR(id);
+				m_asm.Mov(d, ASM::MakeImmediateAluOperand(0, 0));
+				m_asm.MovCc(ArmCondition(i.cond), d, ASM::MakeImmediateAluOperand(1, 0));
+				CommitR(id, d);
+				break;
+			}
+			case Op::Select:
+			{
+				if(m_values[i.a].place == Place::FusedCmp)
+				{
+					//d = c, then b where the compare holds (the loads below leave the flags)
+					const auto& cmp = m_f.insts[i.a];
+					Compare(cmp);
+					auto b = UseR(i.b, ASM::r1);
+					auto c = UseR(i.c, ASM::r2);
+					auto d = DefR(id);
+					m_asm.Mov(d, c);
+					m_asm.MovCc(ArmCondition(cmp.cond), d, b);
+					CommitR(id, d);
+					break;
+				}
+				auto cond = UseR(i.a, ASM::r0);
+				auto b = UseR(i.b, ASM::r1);
+				auto c = UseR(i.c, ASM::r2);
+				auto d = DefR(id);
+				m_asm.Mov(d, c);
+				m_asm.Tst(cond, cond);
+				m_asm.MovCc(ASM::CONDITION_NE, d, b);
+				CommitR(id, d);
+				break;
+			}
+			case Op::MdAddW: Md3<&ASM::Vadd_I32>(id, i); break;
+			case Op::MdSubW: Md3<&ASM::Vsub_I32>(id, i); break;
+			case Op::MdAddS: Md3<&ASM::Vadd_F32>(id, i); break;
+			case Op::MdSubS: Md3<&ASM::Vsub_F32>(id, i); break;
+			case Op::MdMulS: Md3<&ASM::Vmul_F32>(id, i); break;
+			case Op::MdMinS: Md3<&ASM::Vmin_F32>(id, i); break;
+			case Op::MdMaxS: Md3<&ASM::Vmax_F32>(id, i); break;
+			case Op::MdCmpEqW: Md3<&ASM::Vceq_I32>(id, i); break;
+			case Op::MdCmpGtW: Md3<&ASM::Vcgt_I32>(id, i); break;
+			case Op::MdMinW: Md3<&ASM::Vmin_I32>(id, i); break;
+			case Op::MdMaxW: Md3<&ASM::Vmax_I32>(id, i); break;
+			case Op::MdAnd: Md3<&ASM::Vand>(id, i); break;
+			case Op::MdOr: Md3<&ASM::Vorr>(id, i); break;
+			case Op::MdXor: Md3<&ASM::Veor>(id, i); break;
+			case Op::MdAbsS: Md2<&ASM::Vabs_F32>(id, i); break;
+			case Op::MdNegS: Md2<&ASM::Vneg_F32>(id, i); break;
+			case Op::MdNot: Md2<&ASM::Vmvn>(id, i); break;
+			case Op::MdToInt32TruncS: Md2<&ASM::Vcvt_S32_F32>(id, i); break;
+			case Op::MdToSingleI32: Md2<&ASM::Vcvt_F32_S32>(id, i); break;
+			case Op::MdSllW: MdShift<&ASM::Vshl_I32>(id, i); break;
+			case Op::MdSrlW: MdShift<&ASM::Vshr_U32>(id, i); break;
+			case Op::MdSraW: MdShift<&ASM::Vshr_I32>(id, i); break;
+			case Op::MdDivS:
+			{
+				//VFP per lane in s registers (q0-q2), as the JIT does
+				MoveQ(ASM::q1, UseQ(i.a, ASM::q3));
+				MoveQ(ASM::q2, UseQ(i.b, ASM::q14));
+				for(int lane = 0; lane < 4; lane++) m_asm.Vdiv_F32(S(lane), S(4 + lane), S(8 + lane));
+				auto d = DefQ(id);
+				MoveQ(d, ASM::q0);
+				CommitQ(id, d);
+				break;
+			}
+			case Op::MdClampS:
+			{
+				auto a = UseQ(i.a, ASM::q3);
+				auto d = DefQ(id);
+				m_asm.Vmin_I32(d, a, ASM::q12);
+				m_asm.Vmin_U32(d, d, ASM::q13);
+				CommitQ(id, d);
+				break;
+			}
+			case Op::MdBitSelect:
+			{
+				//(c & a) | (~c & b): VBSL with the selector in the destination
+				auto a = UseQ(i.a, ASM::q3);
+				auto b = UseQ(i.b, ASM::q14);
+				auto c = UseQ(i.c, ASM::q15);
+				auto d = DefQ(id);
+				if((d != a) && (d != b))
+				{
+					MoveQ(d, c);
+					m_asm.Vbsl(d, a, b);
+				}
+				else
+				{
+					MoveQ(ASM::q0, c);
+					m_asm.Vbsl(ASM::q0, a, b);
+					MoveQ(d, ASM::q0);
+				}
+				CommitQ(id, d);
+				break;
+			}
+			case Op::MdExpandW:
+			{
+				auto a = UseR(i.a, ASM::r0);
+				auto d = DefQ(id);
+				m_asm.Vdup(d, a);
+				CommitQ(id, d);
+				break;
+			}
+			case Op::MdExpandLane:
+			{
+				auto a = UseQ(i.a, ASM::q3);
+				auto d = DefQ(id);
+				uint8_t lane = i.imm & 3;
+				m_asm.Vdup_32(d, (lane < 2) ? Lo(a) : Hi(a), lane & 1);
+				CommitQ(id, d);
+				break;
+			}
+			case Op::MdExtract:
+			{
+				auto a = UseQ(i.a, ASM::q3);
+				auto d = DefR(id);
+				uint8_t lane = i.imm & 3;
+				m_asm.Vmov(d, (lane < 2) ? Lo(a) : Hi(a), lane & 1);
+				CommitR(id, d);
+				break;
+			}
+			case Op::MdMovMasked:
+			{
+				auto a = UseQ(i.a, ASM::q3);
+				auto b = UseQ(i.b, ASM::q14);
+				auto d = DefQ(id);
+				MoveQ(d, a);
+				Blend(d, b, i.mask);
+				CommitQ(id, d);
+				break;
+			}
+			case Op::MdMakeSz:
+			{
+				auto a = UseQ(i.a, ASM::q3);
+				m_asm.Vcltz_I32(ASM::q1, a);
+				m_asm.Vceqz_F32(ASM::q2, a);
+				auto d = DefR(id);
+				PackSignZero(d);
+				CommitR(id, d);
+				break;
+			}
+			case Op::MdMakeSzAcc:
+			{
+				//Sign: bit 31 of the accumulator; zero: its bit 0 (what the JIT's rebuilt value
+				//gives: +-0 when bit 0 is set, a NaN otherwise)
+				auto a = UseQ(i.a, ASM::q3);
+				m_asm.Vcltz_I32(ASM::q1, a);
+				m_asm.Vshl_I32(ASM::q2, a, 31);
+				m_asm.Vcltz_I32(ASM::q2, ASM::q2);
+				auto d = DefR(id);
+				PackSignZero(d);
+				CommitR(id, d);
+				break;
+			}
+			case Op::MdAccumSz:
+			{
+				auto value = UseQ(i.b, ASM::q14);
+				m_asm.Vceqz_F32(ASM::q0, value);
+				MoveQ(ASM::q1, value);
+				m_asm.Vsri_32(ASM::q1, ASM::q0, 31);
+				uint8_t dest = i.mask & 0xF;
+				if(dest != 0xF)
+				{
+					uint8_t lo = ((dest & 8) ? 0x0F : 0) | ((dest & 4) ? 0xF0 : 0);
+					uint8_t hi = ((dest & 2) ? 0x0F : 0) | ((dest & 1) ? 0xF0 : 0);
+					m_asm.Vmov_I64(ASM::d4, lo);
+					m_asm.Vmov_I64(ASM::d5, hi);
+					m_asm.Vand(ASM::q1, ASM::q1, ASM::q2);
+				}
+				auto acc = UseQ(i.a, ASM::q3);
+				auto d = DefQ(id);
+				m_asm.Vorr(d, acc, ASM::q1);
+				CommitQ(id, d);
+				break;
+			}
+			case Op::MdMakeClip:
+			{
+				auto a = UseQ(i.a, ASM::q3);
+				auto upper = UseQ(i.b, ASM::q14);
+				auto lower = UseQ(i.c, ASM::q15);
+				m_asm.Vcgt_F32(ASM::q1, a, upper); //a > upper
+				m_asm.Vcgt_F32(ASM::q2, lower, a); //a < lower
+				LoadLiteral(ASM::q0, 1, 4, 16, 0);
+				m_asm.Vand(ASM::q1, ASM::q1, ASM::q0);
+				LoadLiteral(ASM::q0, 2, 8, 32, 0);
+				m_asm.Vand(ASM::q2, ASM::q2, ASM::q0);
+				m_asm.Vorr(ASM::q0, ASM::q1, ASM::q2);
+				auto d = DefR(id);
+				SumLanes(d);
+				CommitR(id, d);
+				break;
+			}
+			case Op::FpAdd: Fp3<&ASM::Vadd_F32>(id, i); break;
+			case Op::FpSub: Fp3<&ASM::Vsub_F32>(id, i); break;
+			case Op::FpMul: Fp3<&ASM::Vmul_F32>(id, i); break;
+			case Op::FpDiv: Fp3<&ASM::Vdiv_F32>(id, i); break;
+			case Op::FpSqrt: Fp2<&ASM::Vsqrt_F32>(id, i); break;
+			case Op::FpAbs: Fp2<&ASM::Vabs_F32>(id, i); break;
+			case Op::FpNeg: Fp2<&ASM::Vneg_F32>(id, i); break;
+			case Op::FpToInt32Trunc: Fp2<&ASM::Vcvt_S32_F32>(id, i); break;
+			case Op::FpFromInt32: Fp2<&ASM::Vcvt_F32_S32>(id, i); break;
+			case Op::FpMin: FpNeon<&ASM::Vmin_F32>(id, i); break;
+			case Op::FpMax: FpNeon<&ASM::Vmax_F32>(id, i); break;
+			case Op::FpRcp:
+			case Op::FpRsqrt:
+			{
+				m_asm.Vmov(ASM::d0, UseR(i.a, ASM::r0), 0);
+				LoadConst(ASM::r12, 0x3F800000);
+				m_asm.Vmov(ASM::d1, ASM::r12, 0); //s2 = 1.0
+				if(i.op == Op::FpRsqrt) m_asm.Vsqrt_F32(ASM::s0, ASM::s0);
+				m_asm.Vdiv_F32(ASM::s4, ASM::s2, ASM::s0);
+				auto d = DefR(id);
+				m_asm.Vmov(d, ASM::d2, 0);
+				CommitR(id, d);
+				break;
+			}
+			case Op::FpCmp:
+			{
+				m_asm.Vmov(ASM::d0, UseR(i.a, ASM::r0), 0);
+				m_asm.Vmov(ASM::d1, UseR(i.b, ASM::r1), 0);
+				auto d = DefR(id);
+				m_asm.Mov(d, ASM::MakeImmediateAluOperand(0, 0));
+				m_asm.Vcmp_F32(ASM::s0, ASM::s2);
+				m_asm.Vmrs(ASM::rPC);
+				ASM::CONDITION cond = ASM::CONDITION_EQ;
+				switch(i.cond)
+				{
+				case Cond::AB: cond = ASM::CONDITION_GT; break;
+				case Cond::BE: cond = ASM::CONDITION_LS; break;
+				case Cond::BL: cond = ASM::CONDITION_MI; break;
+				default: cond = ASM::CONDITION_EQ; break;
+				}
+				m_asm.MovCc(cond, d, ASM::MakeImmediateAluOperand(1, 0));
+				CommitR(id, d);
+				break;
+			}
+			case Op::FpClampS:
+			{
+				//Signed min with 0x7F7FFFFF, then unsigned min with 0xFF7FFFFF
+				auto d = DefR(id);
+				m_asm.Mov(d, UseR(i.a, ASM::r0));
+				LoadConst(ASM::r12, 0x7F7FFFFF);
+				m_asm.Cmp(d, ASM::r12);
+				m_asm.MovCc(ASM::CONDITION_GT, d, ASM::r12);
+				LoadConst(ASM::r12, 0xFF7FFFFF);
+				m_asm.Cmp(d, ASM::r12);
+				m_asm.MovCc(ASM::CONDITION_HI, d, ASM::r12);
+				CommitR(id, d);
+				break;
+			}
+			case Op::Call:
+			{
+				for(size_t n = 0; n < i.args.size(); n++) UseRInto(i.args[n], static_cast<ASM::REGISTER>(n));
+				LoadConst(ASM::r12, i.cst[0]);
+				m_asm.Blx(ASM::r12);
+				if(m_clamp) LoadClampMasks();
+				if(Defines(i))
+				{
+					auto d = DefR(id);
+					m_asm.Mov(d, ASM::r0);
+					CommitR(id, d);
+				}
+				break;
+			}
+			case Op::Jmp:
+				if(static_cast<int32_t>(i.target) != m_nextBlock) m_asm.BCc(ASM::CONDITION_AL, m_labels[i.target]);
+				break;
+			case Op::CondJmp:
+				Compare(i);
+				m_asm.BCc(ArmCondition(i.cond), m_labels[i.target]);
+				if(static_cast<int32_t>(i.next) != m_nextBlock) m_asm.BCc(ASM::CONDITION_AL, m_labels[i.next]);
+				break;
+			case Op::ExitDyn:
+			case Op::Return:
+				Epilogue();
+				break;
+			default:
+				error = std::string("op ") + OpName(i.op);
+				return false;
+			}
+			return true;
+		}
+
+		const CFunction& m_f;
+		std::vector<VALUE> m_values;
+		std::vector<uint32_t> m_order;
+		std::vector<int32_t> m_calls;
+		std::map<uint32_t, ASM::LABEL> m_labels;
+		int32_t m_nextBlock = -1;
+		bool m_clamp = false;
+		uint32_t m_qSlots = 0, m_gSlots = 0, m_frameBytes = 0;
+		uint32_t m_gprSpilled = 0, m_qSpilled = 0;
+		ASM m_asm;
+		Framework::CMemStream m_stream;
+	};
+}
+
+bool VuRec::CompileArm(const CFunction& f, std::vector<uint8_t>& code, std::string& error, ARM_INFO* info)
+{
+	CArmCompiler compiler(f);
+	return compiler.Compile(code, error, info);
+}
