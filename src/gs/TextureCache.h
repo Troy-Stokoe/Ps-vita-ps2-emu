@@ -54,6 +54,10 @@ public:
 	static inline bool g_indexedLookup = true;
 	//texture_page_hash (on): page hashes cover only the pages a texture narrower than its buffer reads
 	static inline bool g_exactPageHash = true;
+	//texture_page_hash_cache: a texture's content hash is made from per-page hashes, each kept until
+	//its page is written (stamp). Silent Hill 2 makes an entry per CLUT over the same 256 KB of
+	//texels: each new entry hashed them again (GS texHash ~40 ms a game frame on the Vita)
+	static inline bool g_pageHashCache = false;
 	//texture_lazy_texels: an entry's decoded texel storage (tw x th x 4 bytes) is allocated when it
 	//is first decoded, not when the entry is made, and only allocated bytes count against the
 	//cache's byte budget. Games that draw one indexed texture with many CLUTs (Silent Hill 2:
@@ -260,6 +264,14 @@ private:
 	uint8* m_ram = nullptr;
 	const uint16* m_clutRam = nullptr;
 	std::array<uint32, PAGE_COUNT> m_pageStamps = {};
+	//texture_page_hash_cache: each page's hash and the page stamp it was made at (~0: none)
+	mutable std::array<uint64, PAGE_COUNT> m_pageHashes = {};
+	mutable std::array<uint32, PAGE_COUNT> m_pageHashStamps = [] {
+		std::array<uint32, PAGE_COUNT> stamps;
+		stamps.fill(~0U);
+		return stamps;
+	}();
+	uint64 PageHash(uint32 page) const;
 	uint32 m_stamp = 1;
 	uint64 m_useCounter = 0;
 	size_t m_textureBytes = 0;

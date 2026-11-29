@@ -351,6 +351,8 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--vif-ring-kb") && (i + 1 < argc)) CVpu::g_asyncRingSize = static_cast<uint32>(std::atoi(argv[++i])) * 1024; //VIF1 ring size (power of 2, >= 128)
 		else if(!std::strcmp(argv[i], "--spu-slow-reads")) Iop::CSubSystem::g_spuSlowCounts = new std::map<uint32, uint64>(); //SPU reads and DMAs that pause the mixer, by address
 		else if(!std::strcmp(argv[i], "--vif-publish-batch") && i + 1 < argc) CVpu::g_publishBatch = std::max(1, std::atoi(argv[++i]));
+		else if(!std::strcmp(argv[i], "--tex-page-hash-cache")) CTextureCache::g_pageHashCache = true; //texture hashes from per-page hashes kept until written
+		else if(!std::strcmp(argv[i], "--vu-short-minmax")) VUShared::g_shortComparable = true; //MINI/MAX keys with one constant (same results)
 		else if(!std::strcmp(argv[i], "--vu-block-counts")) CMipsExecutor::g_vuBlockCounts = new std::map<const void*, CMipsExecutor::VU_BLOCK_COUNT>(); //vublocks.txt: VU block executions and code (no VU block linking)
 		else if(!std::strcmp(argv[i], "--audio-hash")) g_audioHash = true;
 		else if(!std::strcmp(argv[i], "--iop-calls")) CIopBios::g_callCounting = true; //IOP HLE calls and syscalls counted, listed at the end

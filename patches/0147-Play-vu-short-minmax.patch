@@ -1,0 +1,43 @@
+diff --git a/Source/ee/VUShared.cpp b/Source/ee/VUShared.cpp
+--- a/Source/ee/VUShared.cpp
++++ b/Source/ee/VUShared.cpp
+@@ -228,6 +228,27 @@
+ {
+ 	uint32 valueCursor = codeGen->GetTopCursor();
+ 
++	if(g_shortComparable)
++	{
++		//vu_short_minmax: ((x & 0x7FFFFFFF) ^ s) - s with s = x >> 31 (arithmetic): -magnitude for a
++		//negative value, the value itself otherwise. That is the long form's result plus one for every
++		//input (no overflow), so every comparison is the same (+0 and -0 equal), with one constant and
++		//no bit select (the long form's temporaries spilled to the stack on ARM)
++		codeGen->PushCursor(valueCursor);
++		codeGen->MD_SraW(31);
++		uint32 signCursor = codeGen->GetTopCursor();
++		codeGen->PushCursor(valueCursor);
++		codeGen->MD_PushCstExpandW(0x7FFFFFFFU);
++		codeGen->MD_And();
++		codeGen->PushCursor(signCursor);
++		codeGen->MD_Xor();
++		codeGen->Swap();
++		codeGen->MD_SubW();
++		codeGen->Swap();
++		codeGen->PullTop();
++		return;
++	}
++
+ 	//Make neg
+ 	codeGen->MD_PushCstExpandW(0xFFFFFFFFU);
+ 	codeGen->PushCursor(valueCursor);
+diff --git a/Source/ee/VUShared.h b/Source/ee/VUShared.h
+--- a/Source/ee/VUShared.h
++++ b/Source/ee/VUShared.h
+@@ -11,6 +11,8 @@
+ 
+ namespace VUShared
+ {
++	//vu_short_minmax: MINI/MAX compare keys made with one constant and no bit select (same results)
++	inline bool g_shortComparable = false;
+ 	//Function to emit code to handle accesses to VU1 area mapped in VU0 address space
+ 	typedef std::function<void(CMipsJitter*, uint8, uint8)> Vu1AreaAccessEmitter;
+ 

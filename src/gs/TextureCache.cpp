@@ -100,11 +100,32 @@ void CTextureCache::Reset(CTexture& texture)
 	texture.m_generation++;
 }
 
+uint64 CTextureCache::PageHash(uint32 page) const
+{
+	constexpr uint32 PAGE_SIZE = 1 << GS_SURFACE::PAGE_SHIFT;
+	page &= PAGE_COUNT - 1;
+	if(m_pageHashStamps[page] != m_pageStamps[page])
+	{
+		m_pageHashes[page] = XXH3_64bits(m_ram + page * PAGE_SIZE, PAGE_SIZE);
+		m_pageHashStamps[page] = m_pageStamps[page];
+	}
+	return m_pageHashes[page];
+}
+
 uint64 CTextureCache::HashPages(const CTexture& texture) const
 {
 	//Bounded: hashing costs about as much as decoding past this size.
 	if(texture.m_pageCount > 64) return 0;
 	constexpr uint32 PAGE_SIZE = 1 << GS_SURFACE::PAGE_SHIFT;
+	//texture_page_hash_cache: the same pages in the same order, from per-page hashes
+	auto addPages = [this](uint64 hash, uint32 first, uint32 count) {
+		for(uint32 i = 0; i < count; i++)
+		{
+			uint64 pageHash = PageHash(first + i);
+			hash = XXH3_64bits_withSeed(&pageHash, sizeof(pageHash), hash);
+		}
+		return hash;
+	};
 	if(g_exactPageHash && texture.m_hasSurface)
 	{
 		// texture_page_hash: a page-aligned texture no wider than its buffer reads, in each page row,
@@ -123,6 +144,12 @@ uint64 CTextureCache::HashPages(const CTexture& texture) const
 			{
 				uint32 page = (first + row * pagesPerRow) & (PAGE_COUNT - 1);
 				uint32 contiguous = std::min<uint32>(widthPages, PAGE_COUNT - page);
+				if(g_pageHashCache)
+				{
+					hash = addPages(hash, page, contiguous);
+					if(contiguous < widthPages) hash = addPages(hash, 0, widthPages - contiguous);
+					continue;
+				}
 				hash = XXH3_64bits_withSeed(m_ram + page * PAGE_SIZE, contiguous * PAGE_SIZE, hash);
 				if(contiguous < widthPages) hash = XXH3_64bits_withSeed(m_ram, (widthPages - contiguous) * PAGE_SIZE, hash);
 			}
@@ -131,6 +158,12 @@ uint64 CTextureCache::HashPages(const CTexture& texture) const
 	}
 	uint32 first = texture.m_firstPage & (PAGE_COUNT - 1);
 	uint32 contiguous = std::min<uint32>(texture.m_pageCount, PAGE_COUNT - first);
+	if(g_pageHashCache)
+	{
+		uint64 hash = addPages(0, first, contiguous);
+		if(contiguous < texture.m_pageCount) hash = addPages(hash, 0, texture.m_pageCount - contiguous);
+		return (hash != 0) ? hash : 1;
+	}
 	uint64 hash = XXH3_64bits(m_ram + first * PAGE_SIZE, contiguous * PAGE_SIZE);
 	if(contiguous < texture.m_pageCount)
 	{
