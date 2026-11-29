@@ -1417,6 +1417,27 @@ headers and comments. The ideas worth testing are in the brief's "Not done yet" 
 - The PC runner's end-of-run dump no longer reads VIF1 registers while the worker is busy (that
   read waits for the worker and hung the dump itself).
 
+### Silent Hill 2 gameplay state on the Vita; lazy texels on for every game (28 Nov 2026)
+
+- **State:** `runs/sh2v/state_gp.state`, made by a scripted boot (`pad_script` crosses at 30-70 s,
+  start and cross at 100/105 and 130/135 s, `save_state_at=175`; frame dumps every 10 s showed the
+  title at ~32 s, the difficulty menus at 42-52 s, the opening movie to ~140 s, James in the first
+  restroom from ~150 s). Vita Lab screenshots showed only the shell during these runs, so the
+  emulator's own input and frame dumps drove it. `runs/sh2v/sgp.sh NAME SECONDS [settings]` loads it
+  and walks with the left stick (like RE4's `gp.sh`).
+- **SH2 per game frame (SG0, 1.55 game fps, all 28 Nov defaults incl. async VIF1):** VU1 worker:
+  VIF commands 376 ms (its VU1 programs run through the generic JIT inside them), idle 208;
+  emulation thread: waiting for VU1 274, EE 58, GS wait 51, VU1 JIT 49; GS thread: feedWrite 110,
+  texCreate 65, texHash 50, display 39, idle 274.
+- **A/B (SA*, three rounds, game frames in 120 s):** off 161/167/168, `pump_keep_batch=1`
+  161/167/167 (no change: stays off), **`texture_lazy_texels=1` 181/182/175** (GS texCreate 64 to
+  0, texHash 50 to 39, GS busy -45 ms a game frame).
+- **PC:** a lazy run matches a baseline (with diagnostics on) in 19 of 20 shots, the 20th within 2
+  levels; against the plain baseline both show the same 5 small timing differences (a logo fade,
+  SH2's film grain), as two runs without it do. One lazy run started alongside an RE4 run diverged
+  (2,483 game frames): load on the PC changes SH2's timing.
+- **On by default for every game** (`CTextureCache::g_lazyTexels`; PC `--no-lazy-texels`).
+
 ### Cross-block guest register liveness: measured, not built (28 Nov 2026)
 
 - **Question (from the user, after RPCS3's first-boot compiling):** can work done once, at first

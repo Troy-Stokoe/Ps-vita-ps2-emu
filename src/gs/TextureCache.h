@@ -61,7 +61,9 @@ public:
 	//found by content in the GL texture cache and never decoded, yet each allocated and zeroed 1-2
 	//MB, and the budget (48 MB) evicted them all every frame. Only caches that decode on one
 	//thread allow it (SetLazyTexels: the hardware renderer's; not the software rasterizer's)
-	static inline bool g_lazyTexels = false;
+	//On for every game since 28 Nov 2026: Vita SH2 gameplay (SA*, three rounds) GS texCreate 64 to 0 ms, texHash
+	//50 to 39 ms a game frame, game frames 161/167/168 to 181/182/175; RE4 unchanged (27 Nov)
+	static inline bool g_lazyTexels = true;
 	void SetLazyTexels(bool allowed)
 	{
 		m_lazyAllowed = allowed;

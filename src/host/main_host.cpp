@@ -291,7 +291,8 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--stats") && (i + 1 < argc)) statsPath = argv[++i];
 		else if(!std::strcmp(argv[i], "--gs-diag") && (i + 1 < argc)) gsDiagLines = std::atoi(argv[++i]);
 		else if(!std::strcmp(argv[i], "--hot-from") && (i + 1 < argc)) hotFrom = std::strtoull(argv[++i], nullptr, 10);
-		else if(!std::strcmp(argv[i], "--lazy-texels")) CTextureCache::g_lazyTexels = true; //texture cache entries allocate their texels on first decode
+		else if(!std::strcmp(argv[i], "--lazy-texels")) CTextureCache::g_lazyTexels = true; //texture cache entries allocate their texels on first decode (the default)
+		else if(!std::strcmp(argv[i], "--no-lazy-texels")) CTextureCache::g_lazyTexels = false;
 		else if(!std::strcmp(argv[i], "--tex-shapes")) CTextureCache::g_createShapes = new std::unordered_map<uint64, uint64>(); //texture cache entries created, by format and size
 		else if(!std::strcmp(argv[i], "--gs-from") && (i + 1 < argc)) gsFrom = std::strtoull(argv[++i], nullptr, 10);
 		else if(!std::strcmp(argv[i], "--dump-ram") && (i + 1 < argc)) ramDumpPath = argv[++i];
