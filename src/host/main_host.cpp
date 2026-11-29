@@ -51,6 +51,7 @@
 #include "MpegHle.h"
 #include "ee/Vif.h"
 #include "iop/IopBios.h"
+#include "vurec/VuRecVerify.h"
 #include "Vu1Stats.h"
 #include "Vu1Verify.h"
 #include "Re4Skin.h"
@@ -68,6 +69,8 @@
 namespace
 {
 	bool g_audioHash = false;
+	bool g_vurecOpt = false;
+	bool g_vurecVerify = false;
 	// --audio-hash: takes the mixed samples (never short of buffers) and hashes them
 	class CAudioHashHandler : public CSoundHandler
 	{
@@ -357,6 +360,8 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--no-vu-short-minmax")) VUShared::g_shortComparable = false;
 		else if(!std::strcmp(argv[i], "--vu-block-counts")) CMipsExecutor::g_vuBlockCounts = new std::map<const void*, CMipsExecutor::VU_BLOCK_COUNT>(); //vublocks.txt: VU block executions and code (no VU block linking)
 		else if(!std::strcmp(argv[i], "--audio-hash")) g_audioHash = true;
+		else if(!std::strcmp(argv[i], "--vurec-opt")) g_vurecOpt = true; //with --vurec-verify: the optimized IR is checked
+		else if(!std::strcmp(argv[i], "--vurec-verify")) g_vurecVerify = true; //VuRec's IR interpreter against the VU JIT, block by block (vurec_verify.txt; run without --mtvu)
 		else if(!std::strcmp(argv[i], "--iop-calls")) CIopBios::g_callCounting = true; //IOP HLE calls and syscalls counted, listed at the end
 		else if(!std::strcmp(argv[i], "--spu-irq-adaptive")) Iop::CSubSystem::g_spuIrqAdaptive = true;
 		else if(!std::strcmp(argv[i], "--no-spu-irq-adaptive")) Iop::CSubSystem::g_spuIrqAdaptive = false;
@@ -505,6 +510,7 @@ int main(int argc, char** argv)
 		session.Boot(bootPath);
 		CMpegHle mpegHle;
 		if(mpegHleEnabled) mpegHle.Enable(session.GetVm()->m_ee->m_ram, "mpeghle.txt", nullptr);
+		if(g_vurecVerify) VuRec::StartVerify(session.GetVm()->m_ee->m_vpu1->GetContext(), PS2::VUMEM1SIZE, "vurec_verify.txt", g_vurecOpt);
 #ifdef VITAPS2_HAS_GL
 		if(hardware && gsDiagLines)
 		{
@@ -841,6 +847,7 @@ int main(int argc, char** argv)
 					}
 					std::fclose(file);
 				}
+			if(g_vurecVerify) std::printf("%s", VuRec::VerifySummary().c_str());
 			if(g_audioHash) std::printf("audio: %llu samples, hash %016llx\n", (unsigned long long)CAudioHashHandler::samples, (unsigned long long)CAudioHashHandler::hash);
 			std::printf("spu irq: reraises %u ignored %u at_longer_gap %u; hits %u, cleared by read %u, by control %u\n", ad[0], ad[1], ad[2],
 			            irq[0].load() + irq[1].load(), irq[3].load(), irq[4].load());

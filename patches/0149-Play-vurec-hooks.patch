@@ -1,0 +1,92 @@
+diff --git a/Source/ee/VuBasicBlock.h b/Source/ee/VuBasicBlock.h
+--- a/Source/ee/VuBasicBlock.h
++++ b/Source/ee/VuBasicBlock.h
+@@ -10,6 +10,12 @@
+ 	virtual ~CVuBasicBlock() = default;
+ 
+ 	bool IsLinkable() const;
++	//VuRec (src/common/vurec): the block's front end into a capture-only jitter (its Jitter IR,
++	//with this block's compile hints), nothing compiled
++	void CaptureIr(CMipsJitter* jitter)
++	{
++		CompileRange(jitter);
++	}
+ 
+ 	//Compile hints added to every VU block (VUShared::COMPILEHINT_*): vu_no_clamp sets
+ 	//COMPILEHINT_NO_CLAMPING (no float clamping of operands, faster, less exact)
+diff --git a/Source/ee/Vpu.h b/Source/ee/Vpu.h
+--- a/Source/ee/Vpu.h
++++ b/Source/ee/Vpu.h
+@@ -120,6 +120,10 @@
+ 	void InvalidateMicroProgram(uint32, uint32);
+ 
+ 	void ProcessXgKick(uint32);
++	//VuRec verification (src/common/vurec): kicks are logged (address as written); with
++	//g_kickLogOnly they are not performed
++	static inline std::vector<uint32>* g_kickLog = nullptr;
++	static inline bool g_kickLogOnly = false;
+ 
+ 	//Threaded execution (used for VU1): microprograms run on a worker thread
+ 	//while the EE keeps going. GIF packets kicked by the program (XGKICK)
+diff --git a/Source/ee/Vpu.cpp b/Source/ee/Vpu.cpp
+--- a/Source/ee/Vpu.cpp
++++ b/Source/ee/Vpu.cpp
+@@ -1080,6 +1080,11 @@
+ 
+ void CVpu::ProcessXgKick(uint32 address)
+ {
++	if(g_kickLog)
++	{
++		g_kickLog->push_back(address);
++		if(g_kickLogOnly) return;
++	}
+ 	address &= 0x3FF;
+ 	address *= 0x10;
+ 
+diff --git a/Source/MipsExecutor.h b/Source/MipsExecutor.h
+--- a/Source/MipsExecutor.h
++++ b/Source/MipsExecutor.h
+@@ -5,6 +5,9 @@
+ #include <utility>
+ #include <vector>
+ 
++class CMIPS;
++class CBasicBlock;
++
+ class CMipsExecutor
+ {
+ public:
+@@ -24,6 +27,9 @@
+ 		std::vector<uint32> code;
+ 	};
+ 	static inline std::map<const void*, VU_BLOCK_COUNT>* g_vuBlockCounts = nullptr;
++	//VuRec (src/common/vurec): VU blocks are not linked and each execution goes through this
++	//hook, which runs the block itself (true) or leaves it to the executor (false)
++	static inline bool (*g_vuBlockHook)(CMIPS&, CBasicBlock*) = nullptr;
+ 
+ #ifdef DEBUGGER_INCLUDED
+ 	virtual bool MustBreak() const = 0;
+diff --git a/Source/GenericMipsExecutor.h b/Source/GenericMipsExecutor.h
+--- a/Source/GenericMipsExecutor.h
++++ b/Source/GenericMipsExecutor.h
+@@ -86,6 +86,11 @@
+ 				entry.pc = address;
+ 				entry.entry = block->GetLinkEntryAddress();
+ 			}
++			if(g_vuBlockHook && (m_blockCategory == BLOCK_CATEGORY_PS2_VU) && !block->IsEmpty() && g_vuBlockHook(m_context, block))
++			{
++				EmuProfile::g_dispatches[profileIndex]++;
++				continue;
++			}
+ 			if(g_vuBlockCounts && (m_blockCategory == BLOCK_CATEGORY_PS2_VU) && !block->IsEmpty())
+ 			{
+ 				auto& count = (*g_vuBlockCounts)[block];
+@@ -207,7 +212,7 @@
+ 	{
+ 		auto block = m_blockLookup.FindBlockAt(startAddress);
+ 
+-		if(g_vuBlockCounts && (m_blockCategory == BLOCK_CATEGORY_PS2_VU))
++		if((g_vuBlockCounts || g_vuBlockHook) && (m_blockCategory == BLOCK_CATEGORY_PS2_VU))
+ 		{
+ 			//Diagnostics: every VU block goes back to the executor, where it is counted
+ 			block->SetOutLink(LINK_SLOT_NEXT, std::end(m_blockOutLinks));

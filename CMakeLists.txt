@@ -153,6 +153,17 @@ add_library(vitaps2_common STATIC
 	src/common/MpegHle.h
 	src/common/MpegShadow.cpp
 	src/common/MpegShadow.h
+	# VuRec: the new VU1 recompiler (docs/VU_RECOMPILER.md)
+	src/common/vurec/VuRecIr.h
+	src/common/vurec/VuRecIr.cpp
+	src/common/vurec/VuRecCapture.h
+	src/common/vurec/VuRecCapture.cpp
+	src/common/vurec/VuRecInterp.h
+	src/common/vurec/VuRecInterp.cpp
+	src/common/vurec/VuRecVerify.h
+	src/common/vurec/VuRecVerify.cpp
+	src/common/vurec/VuRecOpt.h
+	src/common/vurec/VuRecOpt.cpp
 )
 target_include_directories(vitaps2_common PUBLIC src/common)
 target_link_libraries(vitaps2_common PUBLIC gsh_software PlayCore)
