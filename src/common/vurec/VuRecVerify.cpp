@@ -321,6 +321,10 @@ namespace
 				bool all = w == "all";
 				if((all || (w == "noflags")) && ((i.op == Op::MdMakeSz) || (i.op == Op::MdMakeSzAcc) || (i.op == Op::MdMakeClip))) toZero();
 				else if((all || (w == "noflags")) && (i.op == Op::MdAccumSz)) replace[id] = i.a;
+				else if((w == "noaccum") && (i.op == Op::MdAccumSz)) replace[id] = i.a;
+				else if((w == "noaccum") && (i.op == Op::MdMakeSzAcc)) toZero();
+				else if((w == "nomakesz") && (i.op == Op::MdMakeSz)) toZero();
+				else if((w == "noclip") && (i.op == Op::MdMakeClip)) toZero();
 				else if((all || (w == "noclamp")) && (i.op == Op::MdClampS)) replace[id] = i.a;
 				else if((all || (w == "novstore")) && (i.op == Op::StoreField) && (f.insts[i.a].type == Type::V128)) i.op = Op::Nop;
 				else if((all || (w == "noring")) && ((i.op == Op::StoreRef) || (i.op == Op::LoadRef)) && (f.insts[i.a].op == Op::FieldRef))
@@ -385,7 +389,7 @@ namespace
 		std::snprintf(head, sizeof(head), "%04X-%04X (%u pairs, executed %llu times): jit %.2f us, arm %.2f us (%.2f)", entry.function.begin,
 		              entry.function.end, entry.pairs, static_cast<unsigned long long>(entry.executions), jit, arm, arm / jit);
 		line << head;
-		for(const char* what : {"noflags", "noclamp", "novstore", "noring", "nodiv", "all"})
+		for(const char* what : {"noflags", "noaccum", "nomakesz", "noclip", "noclamp", "novstore", "noring", "nodiv", "all"})
 		{
 			CFunction f = Variant(entry.function, what);
 			if(g_scheduleMaxLive)
@@ -631,7 +635,7 @@ std::string VuRec::VerifySummary()
 	    << static_cast<double>(g_verify.pairs) / converted << "\n";
 	const auto& s = g_verify.optStats;
 	out << "  optimizer (blocks compiled): loads forwarded " << s.loadsForwarded << ", lanes extracted " << s.lanesExtracted << ", lanes inserted " << s.lanesInserted << ", stores removed "
-	    << s.storesRemoved << ", folded " << s.folded << ", branches folded " << s.branchesFolded << ", dead " << s.removed << ", cse " << s.cse << ", guarded " << s.guards << "; bailed "
+	    << s.storesRemoved << ", folded " << s.folded << ", branches folded " << s.branchesFolded << ", dead " << s.removed << ", cse " << s.cse << ", guarded " << s.guards << ", sticky split " << s.stickySplit << "; bailed "
 	    << g_verify.bailed << " executions\n";
 	if(g_verify.schedStats.blocks)
 		out << "  scheduler: " << g_verify.schedStats.blocks << " blocks, " << g_verify.schedStats.moved << " instructions moved, modelled A9 cycles "

@@ -266,6 +266,16 @@ bool VuRec::Interpret(const CFunction& f, CMIPS& context, std::vector<uint64_t>*
 					r.w[l] = a.w[l] | (active ? flags : 0);
 				}
 				break;
+			case Op::MdCmpEqZS:
+				for(int l = 0; l < 4; l++) r.w[l] = (F(a.w[l]) == 0.0f) ? 0xFFFFFFFF : 0;
+				break;
+			case Op::MdMakeSzSplit:
+			{
+				V128 v;
+				for(int l = 0; l < 4; l++) v.w[l] = (a.w[l] & 0x80000000) | ((b.w[l] & 0x80000000) ? 0 : 0x7FFFFFFF);
+				r.w[0] = MakeSz(v);
+				break;
+			}
 			case Op::MdMakeSzAcc:
 			{
 				V128 v;

@@ -68,6 +68,11 @@ namespace
 				Rewrite();
 				Cse(stats);
 				Rewrite();
+				if(pass == 0)
+				{
+					SplitSticky(stats);
+					Rewrite();
+				}
 			}
 			DeadStoresGlobal(stats);
 			DeadCode(stats);
@@ -795,6 +800,8 @@ namespace
 					break;
 				case Op::MdOr:
 					if(qa && qb) laneFold([](uint32_t a, uint32_t b, uint32_t, int) { return a | b; });
+					else if(qa && !(va[0] | va[1] | va[2] | va[3])) toValue(inst.b);
+					else if(qb && !(vb[0] | vb[1] | vb[2] | vb[3])) toValue(inst.a);
 					else if(inst.a == inst.b) toValue(inst.a);
 					break;
 				case Op::MdXor:
@@ -960,6 +967,109 @@ namespace
 		}
 
 		//A field store overwritten later in the same block, with nothing that could read it in between
+		//Deferred sticky flags (MdAccumSz chains read by MdMakeSzAcc) as two OR chains: S, the
+		//masked values (only bit 31, the sign, is read) and Z, their masked zero tests (bit 31).
+		//The same flags, fewer NEON operations. The accumulator's context fields are the block's
+		//own (each block clearing them first, outside the state): their stores go
+		void SplitSticky(OPT_STATS& stats)
+		{
+			constexpr uint32_t acc32 = offsetof(CMIPS, m_vuStickyAccumulator), acc128 = offsetof(CMIPS, m_vuStickyAccumulator128);
+			auto isAccField = [&](uint32_t offset, uint32_t size) {
+				return ((offset < acc32 + 4) && (acc32 < offset + size)) || ((offset < acc128 + 16) && (acc128 < offset + size));
+			};
+			auto order = ReversePostOrder();
+			bool any = false;
+			std::vector<uint8_t> bad(m_f.insts.size(), 0);
+			for(uint32_t b : order)
+			{
+				for(ValueId id : m_f.blocks[b].insts)
+				{
+					const auto& i = m_f.insts[id];
+					if(i.op == Op::MdAccumSz) any = true;
+					if((i.op == Op::LoadField) && isAccField(i.offset, (i.type == Type::V128) ? 16 : 4)) return; //not all forwarded
+					auto use = [&](ValueId v, bool allowed) {
+						if(v && !allowed) bad[v] = 1;
+					};
+					bool accStore = (i.op == Op::StoreField) && isAccField(i.offset, (i.type == Type::V128) ? 16 : 4);
+					use(i.a, (i.op == Op::MdAccumSz) || (i.op == Op::MdMakeSzAcc) || accStore);
+					use(i.b, false);
+					use(i.c, false);
+					for(ValueId arg : i.args) use(arg, false);
+				}
+			}
+			if(!any) return;
+			for(uint32_t b : order)
+				for(ValueId id : m_f.blocks[b].insts)
+					if((m_f.insts[id].op == Op::MdAccumSz) && bad[id]) return;
+
+			std::map<ValueId, std::pair<ValueId, ValueId>> split; //accumulator value -> (S, Z)
+			for(uint32_t b : order)
+			{
+				std::vector<ValueId> rebuilt;
+				auto emit = [&](CInst inst) {
+					ValueId id = m_f.Add(inst);
+					m_replace.push_back(id);
+					rebuilt.push_back(id);
+					return id;
+				};
+				auto vector = [&](Op op, ValueId a, ValueId c2, uint8_t imm) {
+					CInst inst;
+					inst.op = op;
+					inst.type = Type::V128;
+					inst.a = a;
+					inst.b = c2;
+					inst.imm = imm;
+					return emit(inst);
+				};
+				auto rootOf = [&](ValueId a) -> std::pair<ValueId, ValueId> {
+					auto found = split.find(a);
+					if(found != split.end()) return found->second;
+					//An accumulator from elsewhere: S = it, Z = its bit 0 moved to bit 31
+					auto result = std::make_pair(a, vector(Op::MdSllW, a, 0, 31));
+					split[a] = result;
+					return result;
+				};
+				auto masked = [&](ValueId v, uint8_t dest) {
+					if((dest & 0xF) == 0xF) return v;
+					CInst mask;
+					mask.op = Op::Const;
+					mask.type = Type::V128;
+					for(int l = 0; l < 4; l++) mask.cst[l] = (dest & (8 >> l)) ? 0xFFFFFFFF : 0; //VU dest: x = bit 3
+					return vector(Op::MdAnd, v, emit(mask), 0);
+				};
+				for(ValueId id : m_f.blocks[b].insts)
+				{
+					CInst i = m_f.insts[id];
+					if(i.op == Op::MdAccumSz)
+					{
+						auto [s, z] = rootOf(i.a);
+						ValueId s2 = vector(Op::MdOr, s, masked(i.b, i.mask), 0);
+						ValueId zero = vector(Op::MdCmpEqZS, i.b, 0, 0);
+						ValueId z2 = vector(Op::MdOr, z, masked(zero, i.mask), 0);
+						split[id] = {s2, z2};
+						m_f.insts[id].op = Op::Nop;
+						stats.stickySplit++;
+						continue;
+					}
+					if(i.op == Op::MdMakeSzAcc)
+					{
+						auto [s, z] = rootOf(i.a);
+						auto& self = m_f.insts[id];
+						self.op = Op::MdMakeSzSplit;
+						self.a = s;
+						self.b = z;
+					}
+					else if((i.op == Op::StoreField) && isAccField(i.offset, (i.type == Type::V128) ? 16 : 4))
+					{
+						m_f.insts[id].op = Op::Nop;
+						continue;
+					}
+					rebuilt.push_back(id);
+				}
+				m_f.blocks[b].insts.swap(rebuilt);
+			}
+		}
+
 		//Immediate dominators (Cooper, Harvey, Kennedy) over the reachable blocks; -1: unreachable
 		std::vector<int32_t> Dominators(const std::vector<uint32_t>& order) const
 		{

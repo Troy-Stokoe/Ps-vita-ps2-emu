@@ -1545,6 +1545,18 @@ namespace
 				CommitR(id, d);
 				break;
 			}
+			case Op::MdCmpEqZS: Md2<&ASM::Vceqz_F32>(id, i); break;
+			case Op::MdMakeSzSplit:
+			{
+				auto s = UseQ(i.a, ASM::q14);
+				auto z = UseQ(i.b, ASM::q15);
+				m_asm.Vcltz_I32(ASM::q1, s);
+				m_asm.Vcltz_I32(ASM::q2, z);
+				auto d = DefR(id);
+				PackSignZero(d);
+				CommitR(id, d);
+				break;
+			}
 			case Op::MdMakeSzAcc:
 			{
 				//Sign: bit 31 of the accumulator; zero: its bit 0 (what the JIT's rebuilt value

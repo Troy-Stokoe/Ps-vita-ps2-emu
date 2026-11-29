@@ -84,6 +84,8 @@ namespace VuRec
 		MdAccumSz,     //V128 accumulator a, value b, dest mask: see VuRecInterp.cpp
 		MdMakeSzAcc,   //I32 from an accumulator
 		MdMakeClip,    //I32: 6 clip bits of a against bounds b (upper) and c (lower)
+		MdCmpEqZS,     //V128: lanes of a equal to zero as floats (the zero test of MdAccumSz): all ones, else 0
+		MdMakeSzSplit, //I32: MdMakeSzAcc of an accumulator kept as S = a (sign: bit 31) and Z = b (zero: bit 31)
 		MdToInt32TruncS,
 		MdToSingleI32,
 		MdExtract, //I32: lane 'imm' of a (V128)

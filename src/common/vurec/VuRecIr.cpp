@@ -66,6 +66,8 @@ const char* VuRec::OpName(Op op)
 	case Op::MdToInt32TruncS: return "md.toint32";
 	case Op::MdToSingleI32: return "md.tosingle";
 	case Op::MdExtract: return "md.extract";
+	case Op::MdCmpEqZS: return "md.cmpeqzs";
+	case Op::MdMakeSzSplit: return "md.makeszsplit";
 	case Op::MdInsert: return "md.insert";
 	case Op::FpAdd: return "fp.add";
 	case Op::FpSub: return "fp.sub";

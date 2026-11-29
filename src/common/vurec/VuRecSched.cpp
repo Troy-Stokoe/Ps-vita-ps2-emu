@@ -89,6 +89,7 @@ namespace
 		case Op::MdMakeSz:
 		case Op::MdMakeSzAcc:
 		case Op::MdMakeClip:
+		case Op::MdMakeSzSplit:
 			return {Unit::Neon, 10, 22}; //packed in NEON, then moved to a core register
 		case Op::MdExtract:
 			return {Unit::Neon, 1, 16};
