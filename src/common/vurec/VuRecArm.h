@@ -11,6 +11,7 @@ namespace VuRec
 	{
 		uint32_t gprSpilled = 0; //values kept on the stack
 		uint32_t qSpilled = 0;
+		uint32_t rematerialized = 0; //spilled values loaded again from their field instead
 		uint32_t frameBytes = 0;
 		uint32_t instructions = 0; //ARM instructions emitted (literal pool excluded)
 		uint32_t prologue = 0;     //of which the prologue

@@ -46,6 +46,7 @@ namespace
 		FieldRef,  //r11 + offset
 		Context,   //r11
 		FusedCmp,  //a compare done by the selects that use it
+		FieldRemat, //spilled, loaded again from its field (nothing writes it) where used
 	};
 
 	struct VALUE
@@ -124,6 +125,7 @@ namespace
 			Classify();
 			FindFusedCompares();
 			Intervals();
+			FindWrites();
 			Allocate(false);
 			Allocate(true);
 			if((((m_gSlots * 4 + 15) & ~15U) + m_qSlots * 16 > (m_chainTable ? CHAIN_FLAG : 60000)) || (m_gSlots * 4 > 4000))
@@ -171,6 +173,7 @@ namespace
 				info->frameBytes = m_frameBytes;
 				info->gprSpilled = m_gprSpilled;
 				info->qSpilled = m_qSpilled;
+				info->rematerialized = m_rematerialized;
 			}
 			return true;
 		}
@@ -621,13 +624,16 @@ namespace
 					continue;
 				}
 				//Full: the interval that ends last leaves its register (or this one goes to memory)
-				ValueId victim = 0;
+				//(one made again from its field first: it costs no store)
+				ValueId victim = 0, rematVictim = 0;
 				for(ValueId other : active)
 				{
 					const auto& o = m_values[other];
 					if(v.crossesCall && !isCallee(o.reg)) continue;
 					if(!victim || (o.end > m_values[victim].end)) victim = other;
+					if(Rematerializable(other) && (o.end > v.end) && (!rematVictim || (o.end > m_values[rematVictim].end))) rematVictim = other;
 				}
+				if(rematVictim && !Rematerializable(id)) victim = rematVictim;
 				if(victim && (m_values[victim].end > v.end))
 				{
 					v.reg = m_values[victim].reg;
@@ -642,10 +648,53 @@ namespace
 			}
 		}
 
+		//A value loaded from a field nothing in the function writes: made again from the field
+		//where used (no spill store, no slot)
+		bool Rematerializable(ValueId id) const
+		{
+			const auto& i = m_f.insts[id];
+			if((i.op != Op::LoadField) || m_anyContextWrite) return false;
+			uint32_t size = (i.type == Type::V128) ? 16 : 4;
+			for(const auto& [lo, hi] : m_written)
+				if((i.offset < hi) && (lo < i.offset + size)) return false;
+			return true;
+		}
+
+		void FindWrites()
+		{
+			for(uint32_t b : m_order)
+				for(ValueId id : m_f.blocks[b].insts)
+				{
+					const auto& i = m_f.insts[id];
+					if(i.op == Op::Call) m_anyContextWrite = true;
+					else if(i.op == Op::StoreField) m_written.push_back({i.offset, i.offset + ((i.type == Type::V128) ? 16U : 4U)});
+					else if((i.op == Op::StoreRef) || (i.op == Op::StoreRefMasked))
+					{
+						const auto& base = m_f.insts[i.a];
+						if(base.op == Op::FieldRef) m_written.push_back({base.offset, base.offset + 256}); //a ring (or a field) near it
+						else if(!PointsToVuMemory(i.a)) m_anyContextWrite = true;
+					}
+				}
+		}
+
+		bool PointsToVuMemory(ValueId ref) const
+		{
+			const auto& i = m_f.insts[ref];
+			if(i.op == Op::LoadPtrField) return true;
+			if(i.op == Op::AddRef) return PointsToVuMemory(i.a);
+			return false;
+		}
+
 		void Spill(ValueId id)
 		{
 			auto& v = m_values[id];
 			const auto& i = m_f.insts[id];
+			if(Rematerializable(id))
+			{
+				v.place = Place::FieldRemat;
+				m_rematerialized++;
+				return;
+			}
 			if(v.vector && (i.op == Op::Const))
 			{
 				v.place = Place::ConstQ;
@@ -786,6 +835,9 @@ namespace
 				return scratch;
 			case Place::Context:
 				return ASM::r11;
+			case Place::FieldRemat:
+				m_asm.Ldr(scratch, ContextBase(i.offset), ASM::MakeImmediateLdrAddress(i.offset & 0xFFF));
+				return scratch;
 			default:
 				return scratch;
 			}
@@ -824,6 +876,11 @@ namespace
 				return scratch;
 			case Place::ConstQ:
 				LoadLiteral(scratch, i.cst);
+				return scratch;
+			case Place::FieldRemat:
+				AddImm(ASM::r12, ASM::r11, i.offset);
+				if(i.offset & 15) m_asm.Vld1_32x4_u(scratch, ASM::r12);
+				else m_asm.Vld1_32x4(scratch, ASM::r12);
 				return scratch;
 			default:
 				return scratch;
@@ -1418,6 +1475,7 @@ namespace
 				}
 				break;
 			case Op::LoadField:
+				if(m_values[id].place == Place::FieldRemat) break; //loaded where used
 				if(i.type == Type::V128)
 				{
 					auto d = DefQ(id);
@@ -1894,7 +1952,9 @@ namespace
 		} m_r12;
 		bool m_clamp = false;
 		uint32_t m_qSlots = 0, m_gSlots = 0, m_frameBytes = 0;
-		uint32_t m_gprSpilled = 0, m_qSpilled = 0;
+		uint32_t m_gprSpilled = 0, m_qSpilled = 0, m_rematerialized = 0;
+		std::vector<std::pair<uint32_t, uint32_t>> m_written;
+		bool m_anyContextWrite = false;
 		ASM m_asm;
 		Framework::CMemStream m_stream;
 	};
