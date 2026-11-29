@@ -121,16 +121,28 @@ namespace
 	}
 }
 
-bool VuRec::Interpret(const CFunction& f, CMIPS& context, std::vector<uint64_t>* blockCounts)
+bool VuRec::Interpret(const CFunction& f, CMIPS& context, std::vector<uint64_t>* blockCounts, std::vector<uint32_t>* finalValues)
 {
 	std::vector<V128> values(f.insts.size());
 	auto ctx = reinterpret_cast<uint8_t*>(&context);
 	auto field32 = [&](uint32_t offset) -> uint32_t& { return *reinterpret_cast<uint32_t*>(ctx + offset); };
-	uint32_t blockIndex = 0;
+	uint32_t blockIndex = 0, previousBlock = ~0U;
+	std::vector<std::pair<ValueId, V128>> phiValues;
 	while(true)
 	{
 		const auto& block = f.blocks[blockIndex];
 		if(blockCounts) (*blockCounts)[blockIndex]++;
+		//Phis (at the start): all read from the edge taken, then all set
+		phiValues.clear();
+		for(ValueId id : block.insts)
+		{
+			const auto& i = f.insts[id];
+			if(i.op != Op::Phi) break;
+			for(size_t n = 0; n < i.phiPreds.size(); n++)
+				if(i.phiPreds[n] == previousBlock) phiValues.push_back({id, values[i.args[n]]});
+		}
+		for(const auto& [id, value] : phiValues) values[id] = value;
+		previousBlock = blockIndex;
 		bool jumped = false;
 		for(ValueId id : block.insts)
 		{
@@ -142,6 +154,7 @@ bool VuRec::Interpret(const CFunction& f, CMIPS& context, std::vector<uint64_t>*
 			switch(i.op)
 			{
 			case Op::Nop:
+			case Op::Phi:
 				break;
 			case Op::Const:
 				std::memcpy(r.w, i.cst, 16);
@@ -344,6 +357,11 @@ bool VuRec::Interpret(const CFunction& f, CMIPS& context, std::vector<uint64_t>*
 				break;
 			case Op::ExitDyn:
 			case Op::Return:
+				if(finalValues)
+				{
+					finalValues->resize(values.size() * 4);
+					for(size_t n = 0; n < values.size(); n++) std::memcpy(finalValues->data() + n * 4, values[n].w, 16);
+				}
 				return true;
 			case Op::Bail:
 				return false;

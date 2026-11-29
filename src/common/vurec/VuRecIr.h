@@ -28,6 +28,7 @@ namespace VuRec
 		Nop,
 		//Values
 		Const,    //cst (I32: cst[0]; V128: cst[0..3]; Ref: cst[0] | cst[1] << 32)
+		Phi,      //at the start of a block: args[n] when entered from phiPreds[n]
 		CtxRef,   //the CMIPS context's address (Ref)
 		LoadField, //context field at 'offset' (I32 or V128)
 		StoreField, //context field at 'offset' := a (I32 or V128)
@@ -145,7 +146,8 @@ namespace VuRec
 		uint32_t cst[4] = {};
 		uint32_t target = 0, next = 0; //block indices of terminators
 		Type retType = Type::None;     //Call
-		std::vector<ValueId> args;     //Call
+		std::vector<ValueId> args;     //Call; Phi: the value from each of phiPreds
+		std::vector<uint32_t> phiPreds; //Phi: predecessor blocks (args[n] comes from phiPreds[n])
 	};
 
 	struct CBlock

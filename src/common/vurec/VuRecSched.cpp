@@ -454,5 +454,20 @@ namespace
 
 void VuRec::Schedule(CFunction& f, SCHED_STATS& stats, uint32_t maxLiveVectors)
 {
-	for(auto& block : f.blocks) ScheduleBlock(f, block, stats, maxLiveVectors);
+	for(auto& block : f.blocks)
+	{
+		//Phis stay first: the rest is scheduled
+		size_t phis = 0;
+		while((phis < block.insts.size()) && (f.insts[block.insts[phis]].op == Op::Phi)) phis++;
+		if(!phis)
+		{
+			ScheduleBlock(f, block, stats, maxLiveVectors);
+			continue;
+		}
+		CBlock rest;
+		rest.insts.assign(block.insts.begin() + phis, block.insts.end());
+		ScheduleBlock(f, rest, stats, maxLiveVectors);
+		block.insts.resize(phis);
+		block.insts.insert(block.insts.end(), rest.insts.begin(), rest.insts.end());
+	}
 }

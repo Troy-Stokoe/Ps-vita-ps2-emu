@@ -3,8 +3,11 @@
 #include "VuRecOpt.h"
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <map>
+#include <functional>
+#include <sstream>
 #include <tuple>
 #include "MIPS.h"
 #include <set>
@@ -60,6 +63,8 @@ namespace
 
 		void Run(OPT_STATS& stats)
 		{
+			if(g_promoteFields && !std::getenv("VUREC_NOPROMOTE")) PromoteFields(stats);
+			Rewrite();
 			for(int pass = 0; pass < 3; pass++)
 			{
 				ForwardFieldsGlobal(stats);
@@ -70,7 +75,7 @@ namespace
 				Rewrite();
 				if(pass == 0)
 				{
-					SplitSticky(stats);
+					if(g_splitSticky) SplitSticky(stats);
 					Rewrite();
 				}
 			}
@@ -174,6 +179,17 @@ namespace
 			{
 				max = RING_MASK;
 				return true;
+			}
+			if(inst.op == Op::Phi)
+			{
+				max = 0;
+				for(ValueId arg : inst.args)
+				{
+					uint32_t m = 0;
+					if((Resolve(arg) == id) || !MaxValue(Resolve(arg), m, depth + 1)) return false;
+					max = std::max(max, m);
+				}
+				return !inst.args.empty();
 			}
 			return false;
 		}
@@ -660,6 +676,10 @@ namespace
 				if((last.op == Op::CondJmp) && (last.next == 0)) last.next = moved;
 			}
 			m_f.blocks.push_back(m_f.blocks[0]); //moved: the old entry
+			for(auto& inst : m_f.insts)
+				if(inst.op == Op::Phi)
+					for(auto& pred : inst.phiPreds)
+						if(pred == 0) pred = moved;
 			auto add = [&](CBlock& block, CInst inst) {
 				ValueId id = m_f.Add(inst);
 				block.insts.push_back(id);
@@ -743,6 +763,21 @@ namespace
 				};
 				switch(inst.op)
 				{
+				case Op::Phi:
+				{
+					//All the same (or itself): that value
+					ValueId same = 0;
+					bool trivial = true;
+					for(ValueId arg : inst.args)
+					{
+						ValueId v = Resolve(arg);
+						if(v == id) continue;
+						if(same && (v != same)) trivial = false;
+						same = v;
+					}
+					if(trivial && same) toValue(same);
+					break;
+				}
 				case Op::LoadRef:
 				case Op::StoreRef:
 				{
@@ -967,6 +1002,298 @@ namespace
 		}
 
 		//A field store overwritten later in the same block, with nothing that could read it in between
+		//---- Field promotion (functions with a loop inside) ------------------------------------
+		//Context fields as SSA values (Braun et al., "Simple and Efficient Construction of SSA
+		//Form"): loads become the current value, phis where paths meet (loop headers), stores
+		//go; at each exit the fields written are stored with their current values. Only fields
+		//nothing else reaches (no indirect access overlapping them, no calls in the function).
+
+		bool HasBackEdge()
+		{
+			auto order = ReversePostOrder();
+			std::vector<int32_t> rank(m_f.blocks.size(), -1);
+			for(size_t n = 0; n < order.size(); n++) rank[order[n]] = static_cast<int32_t>(n);
+			for(uint32_t b : order)
+				for(uint32_t s : Successors(m_f.blocks[b]))
+					if(rank[s] <= rank[b]) return true;
+			return false;
+		}
+
+		void PromoteFields(OPT_STATS& stats)
+		{
+			if(!HasBackEdge()) return;
+			//The entry block must have no predecessor: a fresh one before it if needed
+			{
+				bool entered = false;
+				for(const auto& block : m_f.blocks)
+					for(uint32_t s : Successors(block))
+						if(s == 0) entered = true;
+				if(entered)
+				{
+					uint32_t moved = static_cast<uint32_t>(m_f.blocks.size());
+					for(auto& block : m_f.blocks)
+					{
+						if(block.insts.empty()) continue;
+						auto& last = m_f.insts[block.insts.back()];
+						if(((last.op == Op::Jmp) || (last.op == Op::CondJmp)) && (last.target == 0)) last.target = moved;
+						if((last.op == Op::CondJmp) && (last.next == 0)) last.next = moved;
+					}
+					m_f.blocks.push_back(m_f.blocks[0]);
+					CInst jump;
+					jump.op = Op::Jmp;
+					jump.target = moved;
+					ValueId id = m_f.Add(jump);
+					m_replace.push_back(id);
+					m_f.blocks[0].insts = {id};
+				}
+			}
+			auto order = ReversePostOrder();
+			//Candidates: fixed fields of one size, nothing indirect overlapping
+			std::map<uint32_t, uint32_t> fields; //offset -> size
+			std::set<uint32_t> excluded;
+			std::vector<std::pair<uint32_t, uint32_t>> indirect;
+			for(uint32_t b : order)
+			{
+				for(ValueId id : m_f.blocks[b].insts)
+				{
+					const auto& i = m_f.insts[id];
+					switch(i.op)
+					{
+					case Op::Call:
+						return;
+					case Op::LoadField:
+					case Op::StoreField:
+					{
+						uint32_t size = (i.type == Type::V128) ? 16 : 4;
+						auto found = fields.find(i.offset);
+						if((found != fields.end()) && (found->second != size)) excluded.insert(i.offset);
+						fields[i.offset] = std::max(fields[i.offset], size);
+						break;
+					}
+					case Op::LoadPtrField:
+						indirect.push_back({i.offset, i.offset + 8});
+						break;
+					case Op::LoadRef:
+					case Op::StoreRef:
+					case Op::LoadRefMasked:
+					case Op::StoreRefMasked:
+					{
+						if(RefOf(i.a).kind == RefKind::Other) break;
+						uint32_t lo = 0, hi = 0;
+						if(!ContextRange(i, lo, hi)) return; //anywhere in the context
+						indirect.push_back({lo, hi});
+						break;
+					}
+					default:
+						break;
+					}
+				}
+			}
+			for(auto it = fields.begin(); it != fields.end(); ++it)
+			{
+				//Every field starting inside this one overlaps it (not only the next: a vector's
+				//lanes 0, 1 and 2 accessed alone are three of them)
+				for(auto next = std::next(it); (next != fields.end()) && (next->first < it->first + it->second); ++next)
+				{
+					excluded.insert(it->first);
+					excluded.insert(next->first);
+				}
+				for(const auto& [lo, hi] : indirect)
+					if((it->first < hi) && (lo < it->first + it->second)) excluded.insert(it->first);
+			}
+			for(uint32_t offset : excluded) fields.erase(offset);
+			if(std::getenv("VUREC_PROMOTE_NOSTOREONLY"))
+			{
+				std::set<uint32_t> loaded;
+				for(uint32_t b : order)
+					for(ValueId id : m_f.blocks[b].insts)
+						if(m_f.insts[id].op == Op::LoadField) loaded.insert(m_f.insts[id].offset);
+				for(auto it = fields.begin(); it != fields.end();) it = loaded.count(it->first) ? std::next(it) : fields.erase(it);
+			}
+			if(const char* lo = std::getenv("VUREC_PROMOTE_LO"))
+				for(auto it = fields.begin(); it != fields.end();) it = (it->first < static_cast<uint32_t>(std::atoi(lo))) ? fields.erase(it) : std::next(it);
+			if(const char* hi = std::getenv("VUREC_PROMOTE_HI"))
+				for(auto it = fields.begin(); it != fields.end();) it = (it->first >= static_cast<uint32_t>(std::atoi(hi))) ? fields.erase(it) : std::next(it);
+			if(fields.empty()) return;
+			if(std::getenv("VUREC_PRINT_PROMOTED"))
+			{
+				std::fprintf(stderr, "promote %04X:", m_f.begin);
+				for(const auto& [o, s] : fields) std::fprintf(stderr, " %u/%u", o, s);
+				std::fprintf(stderr, "\n");
+			}
+			std::set<uint32_t> dirty;
+			for(uint32_t b : order)
+				for(ValueId id : m_f.blocks[b].insts)
+				{
+					const auto& i = m_f.insts[id];
+					if((i.op == Op::StoreField) && fields.count(i.offset)) dirty.insert(i.offset);
+				}
+
+			size_t nb = m_f.blocks.size();
+			std::vector<std::vector<uint32_t>> preds(nb);
+			for(uint32_t b : order)
+			{
+				auto succs = Successors(m_f.blocks[b]);
+				for(uint32_t s : succs) preds[s].push_back(b);
+			}
+			std::vector<std::map<uint32_t, ValueId>> current(nb);
+			std::vector<std::map<uint32_t, ValueId>> incomplete(nb);
+			std::vector<std::vector<ValueId>> phis(nb);
+			std::vector<uint8_t> sealed(nb, 0), filled(nb, 0);
+			std::map<uint32_t, ValueId> entryLoads;
+			std::vector<ValueId> entryInsts;
+			auto typeOf = [&](uint32_t offset) { return (fields[offset] == 16) ? Type::V128 : Type::I32; };
+			auto newPhi = [&](uint32_t b, uint32_t offset) {
+				CInst phi;
+				phi.op = Op::Phi;
+				phi.type = typeOf(offset);
+				phi.offset = offset;
+				ValueId id = m_f.Add(phi);
+				m_replace.push_back(id);
+				phis[b].push_back(id);
+				return id;
+			};
+			std::function<ValueId(uint32_t, uint32_t)> read;
+			auto addOperands = [&](uint32_t offset, ValueId phi, uint32_t b) {
+				for(uint32_t p : preds[b])
+				{
+					ValueId v = read(offset, p);
+					m_f.insts[phi].args.push_back(v);
+					m_f.insts[phi].phiPreds.push_back(p);
+				}
+			};
+			read = [&](uint32_t offset, uint32_t b) -> ValueId {
+				auto found = current[b].find(offset);
+				if(found != current[b].end()) return found->second;
+				ValueId value = 0;
+				if(!sealed[b])
+				{
+					value = newPhi(b, offset);
+					incomplete[b][offset] = value;
+				}
+				else if(preds[b].empty())
+				{
+					//The function's entry: the field as it is
+					auto entry = entryLoads.find(offset);
+					if(entry == entryLoads.end())
+					{
+						CInst load;
+						load.op = Op::LoadField;
+						load.type = typeOf(offset);
+						load.offset = offset;
+						ValueId id = m_f.Add(load);
+						m_replace.push_back(id);
+						entryInsts.push_back(id);
+						entry = entryLoads.insert({offset, id}).first;
+					}
+					value = entry->second;
+				}
+				else if(preds[b].size() == 1)
+					value = read(offset, preds[b][0]);
+				else
+				{
+					value = newPhi(b, offset);
+					current[b][offset] = value;
+					addOperands(offset, value, b);
+				}
+				current[b][offset] = value;
+				return value;
+			};
+			auto trySeal = [&](uint32_t b) {
+				if(sealed[b]) return;
+				for(uint32_t p : preds[b])
+					if(!filled[p]) return;
+				sealed[b] = 1;
+				for(const auto& [offset, phi] : incomplete[b]) addOperands(offset, phi, b);
+				incomplete[b].clear();
+			};
+			for(uint32_t b : order)
+			{
+				trySeal(b);
+				std::vector<ValueId> rebuilt;
+				for(ValueId id : m_f.blocks[b].insts)
+				{
+					CInst i = m_f.insts[id];
+					if((i.op == Op::LoadField) && fields.count(i.offset))
+					{
+						Replace(id, read(i.offset, b));
+						m_f.insts[id].op = Op::Nop;
+						stats.promoted++;
+						continue;
+					}
+					if((i.op == Op::StoreField) && fields.count(i.offset))
+					{
+						current[b][i.offset] = Resolve(i.a);
+						m_f.insts[id].op = Op::Nop;
+						stats.promoted++;
+						continue;
+					}
+					if((i.op == Op::ExitDyn) || (i.op == Op::Return))
+					{
+						//Leaving: the fields written, stored as they are now
+						for(uint32_t offset : dirty)
+						{
+							ValueId v = read(offset, b);
+							auto entry = entryLoads.find(offset);
+							if((entry != entryLoads.end()) && (Resolve(v) == entry->second)) continue; //unchanged
+							CInst store;
+							store.op = Op::StoreField;
+							store.type = typeOf(offset);
+							store.offset = offset;
+							store.a = v;
+							ValueId sid = m_f.Add(store);
+							m_replace.push_back(sid);
+							rebuilt.push_back(sid);
+						}
+					}
+					rebuilt.push_back(id);
+				}
+				m_f.blocks[b].insts.swap(rebuilt);
+				filled[b] = 1;
+				for(uint32_t s : Successors(m_f.blocks[b])) trySeal(s);
+			}
+			for(uint32_t b : order) trySeal(b);
+			//Phis first in their blocks, the entry loads first in the entry
+			for(uint32_t b = 0; b < nb; b++)
+			{
+				if(phis[b].empty()) continue;
+				auto& insts = m_f.blocks[b].insts;
+				insts.insert(insts.begin(), phis[b].begin(), phis[b].end());
+			}
+			auto& entry = m_f.blocks[0].insts;
+			entry.insert(entry.begin(), entryInsts.begin(), entryInsts.end());
+			Rewrite();
+			//Edges into phi blocks from blocks that do not end with a plain jump: a block of
+			//their own (the back end puts the phi moves before that jump)
+			for(uint32_t b = 0; b < nb; b++)
+			{
+				if(phis[b].empty()) continue;
+				for(uint32_t p : preds[b])
+				{
+					auto& last = m_f.insts[m_f.blocks[p].insts.back()];
+					if(last.op == Op::Jmp) continue;
+					uint32_t edge = static_cast<uint32_t>(m_f.blocks.size());
+					if(last.target == b) last.target = edge;
+					if((last.op == Op::CondJmp) && (last.next == b)) last.next = edge;
+					CInst jump;
+					jump.op = Op::Jmp;
+					jump.target = b;
+					ValueId id = m_f.Add(jump);
+					m_replace.push_back(id);
+					CBlock block;
+					block.insts.push_back(id);
+					m_f.blocks.push_back(block);
+					for(ValueId phi : phis[b])
+					{
+						auto& args = m_f.insts[phi].phiPreds;
+						for(auto& pred : args)
+							if(pred == p) pred = edge;
+					}
+				}
+			}
+			stats.promotedFunctions++;
+		}
+
 		//Deferred sticky flags (MdAccumSz chains read by MdMakeSzAcc) as two OR chains: S, the
 		//masked values (only bit 31, the sign, is read) and Z, their masked zero tests (bit 31).
 		//The same flags, fewer NEON operations. The accumulator's context fields are the block's
@@ -1117,6 +1444,7 @@ namespace
 			switch(op)
 			{
 			case Op::Nop:
+			case Op::Phi:
 			case Op::LoadField:
 			case Op::LoadRef:
 			case Op::LoadRefMasked:
@@ -1386,6 +1714,116 @@ namespace
 		bool m_driftKnown = false, m_driftOk = false;
 		uint32_t m_drift = 0;
 	};
+}
+
+bool VuRec::g_promoteFields = true;
+bool VuRec::g_splitSticky = false;
+
+std::string VuRec::CheckSsa(const CFunction& f)
+{
+	//Reachable blocks, dominators (iterative), definition places
+	size_t nb = f.blocks.size();
+	std::vector<std::vector<uint32_t>> succs(nb), preds(nb);
+	for(uint32_t b = 0; b < nb; b++)
+	{
+		if(f.blocks[b].insts.empty()) continue;
+		const auto& last = f.insts[f.blocks[b].insts.back()];
+		if(last.op == Op::Jmp) succs[b].push_back(last.target);
+		if(last.op == Op::CondJmp)
+		{
+			succs[b].push_back(last.target);
+			if(last.next != last.target) succs[b].push_back(last.next);
+		}
+		for(uint32_t s : succs[b]) preds[s].push_back(b);
+	}
+	std::vector<uint8_t> reach(nb, 0);
+	std::vector<uint32_t> stack = {0};
+	reach[0] = 1;
+	while(!stack.empty())
+	{
+		uint32_t b = stack.back();
+		stack.pop_back();
+		for(uint32_t s : succs[b])
+			if(!reach[s])
+			{
+				reach[s] = 1;
+				stack.push_back(s);
+			}
+	}
+	std::vector<std::vector<uint8_t>> dom(nb, std::vector<uint8_t>(nb, 1));
+	dom[0].assign(nb, 0);
+	dom[0][0] = 1;
+	bool changed = true;
+	while(changed)
+	{
+		changed = false;
+		for(uint32_t b = 1; b < nb; b++)
+		{
+			if(!reach[b]) continue;
+			std::vector<uint8_t> d(nb, 1);
+			bool any = false;
+			for(uint32_t p : preds[b])
+			{
+				if(!reach[p]) continue;
+				any = true;
+				for(size_t k = 0; k < nb; k++) d[k] = d[k] && dom[p][k];
+			}
+			if(!any) d.assign(nb, 0);
+			d[b] = 1;
+			if(d != dom[b])
+			{
+				dom[b] = d;
+				changed = true;
+			}
+		}
+	}
+	std::vector<int32_t> defBlock(f.insts.size(), -1), defPos(f.insts.size(), -1);
+	for(uint32_t b = 0; b < nb; b++)
+		for(size_t n = 0; n < f.blocks[b].insts.size(); n++)
+		{
+			defBlock[f.blocks[b].insts[n]] = static_cast<int32_t>(b);
+			defPos[f.blocks[b].insts[n]] = static_cast<int32_t>(n);
+		}
+	std::ostringstream out;
+	auto check = [&](ValueId v, uint32_t useBlock, int32_t usePos, ValueId user) {
+		if(!v) return;
+		const auto& def = f.insts[v];
+		if((def.op == Op::Const) || (def.op == Op::FieldRef) || (def.op == Op::CtxRef)) return; //placement-free
+		if(defBlock[v] < 0)
+		{
+			out << "v" << user << " uses v" << v << " (" << OpName(def.op) << ") defined nowhere\n";
+			return;
+		}
+		uint32_t db = static_cast<uint32_t>(defBlock[v]);
+		bool ok = (db == useBlock) ? (defPos[v] < usePos) : (dom[useBlock][db] != 0);
+		if(!ok)
+			out << "v" << user << " (" << OpName(f.insts[user].op) << ", block " << useBlock << ") uses v" << v << " (" << OpName(def.op) << ", block " << db
+			    << ") not before it\n";
+	};
+	for(uint32_t b = 0; b < nb; b++)
+	{
+		if(!reach[b]) continue;
+		const auto& insts = f.blocks[b].insts;
+		for(size_t n = 0; n < insts.size(); n++)
+		{
+			ValueId id = insts[n];
+			const auto& i = f.insts[id];
+			if(i.op == Op::Phi)
+			{
+				for(size_t k = 0; k < i.args.size(); k++)
+				{
+					uint32_t p = i.phiPreds[k];
+					check(i.args[k], p, static_cast<int32_t>(f.blocks[p].insts.size()), id);
+				}
+				continue;
+			}
+			check(i.a, b, static_cast<int32_t>(n), id);
+			check(i.b, b, static_cast<int32_t>(n), id);
+			check(i.c, b, static_cast<int32_t>(n), id);
+			for(ValueId arg : i.args) check(arg, b, static_cast<int32_t>(n), id);
+		}
+	}
+	return out.str();
 }
 
 void VuRec::Optimize(CFunction& f, OPT_STATS& stats)

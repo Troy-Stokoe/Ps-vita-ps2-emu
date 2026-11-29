@@ -35,6 +35,9 @@ namespace
 	{
 		bool ok = false; //captured (and optimized)
 		CFunction function;
+		std::unique_ptr<CFunction> reference; //debug (VUREC_DEBUG_PROMOTE): optimized without field promotion
+		int promoteLogged = 0;
+		int debugSame = -1; //debug: the last execution's promoted/reference comparison (-1: none)
 		size_t original = 0, optimized = 0; //IR instructions
 		std::vector<uint32_t> opCounts;    //per Op, in the optimized function
 		uint64_t executions = 0;
@@ -46,6 +49,8 @@ namespace
 		ARM_INFO armInfo;
 		std::unique_ptr<CMemoryFunction> armFunction; //Vita: the code, executable
 		uint32_t pairs = 0;
+		std::map<uint32_t, uint64_t> successors; //verify: next nPC when the block continued
+		uint64_t exits = 0;                       //verify: executions ending with an exception (quota, E bit)
 	};
 
 	struct VERIFY
@@ -186,11 +191,34 @@ namespace
 		ScanFlagReaders();
 		entry->pairs = (entry->function.end - entry->function.begin) / 8 + 1;
 		entry->original = CountInstructions(entry->function);
+		if(const char* dump = std::getenv("VUREC_DUMP_BLOCK"))
+			if((std::strtoul(dump, nullptr, 16) == entry->function.begin) && (!std::getenv("VUREC_DUMP_END") || (std::strtoul(std::getenv("VUREC_DUMP_END"), nullptr, 16) == entry->function.end)))
+				if(FILE* file = std::fopen("vurec_dump_block.txt", "w"))
+				{
+					std::fputs(Dump(entry->function).c_str(), file);
+					std::fclose(file);
+				}
 		if(g_verify.mode == MODE::VERIFY_INTERP) entry->captured = Dump(entry->function);
+		if(std::getenv("VUREC_DEBUG_PROMOTE") && (g_verify.optimize || UsesArm()))
+		{
+			entry->reference = std::make_unique<CFunction>(entry->function);
+			OPT_STATS ignored;
+			g_promoteFields = false;
+			Optimize(*entry->reference, ignored);
+			g_promoteFields = true;
+		}
 		if(g_verify.optimize || UsesArm()) Optimize(entry->function, g_verify.optStats);
+		if(std::getenv("VUREC_CHECK_SSA"))
+		{
+			auto problems = CheckSsa(entry->function);
+			if(!problems.empty() && g_verify.log)
+				std::fprintf(g_verify.log, "SSA %04X-%04X:\n%s", entry->function.begin, entry->function.end, problems.substr(0, 2000).c_str());
+		}
 		if((g_verify.optimize || UsesArm()) && g_scheduleMaxLive) Schedule(entry->function, g_verify.schedStats, g_scheduleMaxLive);
 		entry->optimized = CountInstructions(entry->function);
 		entry->armOk = CompileArm(entry->function, entry->arm, error, &entry->armInfo, (g_verify.mode == MODE::RUN_ARM) && g_chaining ? g_chainTable : nullptr);
+		if(!entry->armOk && (g_verify.mode == MODE::RUN_ARM) && g_chaining)
+			entry->armOk = CompileArm(entry->function, entry->arm, error, &entry->armInfo, nullptr); //not chainable: on its own
 		if(!entry->armOk) g_verify.armRefused[error]++;
 		else
 		{
@@ -221,8 +249,8 @@ namespace
 		auto memory = reinterpret_cast<const uint8_t*>(g_verify.context->m_vuMem);
 		auto a = reinterpret_cast<const uint8_t*>(&other);
 		auto b = reinterpret_cast<const uint8_t*>(&g_verify.context->m_State);
-		std::fprintf(g_verify.log, "MISMATCH block %04X-%04X (execution %llu of it)\n", block->GetBeginAddress(), block->GetEndAddress(),
-		             static_cast<unsigned long long>(count));
+		std::fprintf(g_verify.log, "MISMATCH block %04X-%04X (execution %llu of it), debug %d\n", block->GetBeginAddress(), block->GetEndAddress(),
+		             static_cast<unsigned long long>(count), entry.debugSame);
 		for(size_t n = 0; n < stateDiffs.size() && n < 24; n++)
 		{
 			size_t offset = stateDiffs[n];
@@ -495,12 +523,51 @@ namespace
 			ran = CallCode(*entry.armFunction, context) != 0;
 			otherNs = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
 		}
-		else if(entry.armOk)
+		else
 		{
 			//The IR blocks run: the ARM instructions this execution would run
 			auto& counts = g_verify.blockCounts;
 			counts.assign(entry.function.blocks.size(), 0);
-			ran = Interpret(entry.function, context, &counts);
+			std::vector<uint32_t> finalPromoted;
+			ran = Interpret(entry.function, context, &counts, entry.reference ? &finalPromoted : nullptr);
+			if(entry.reference && ran)
+			{
+				//Debug: the same block without field promotion, from the same state
+				MIPSSTATE promotedState = context.m_State;
+				std::vector<uint8_t> promotedMemory(memory, memory + g_verify.memSize);
+				context.m_State = before;
+				std::memcpy(memory, g_verify.memoryBefore.data(), g_verify.memSize);
+				std::vector<uint32_t> finalReference;
+				std::vector<uint32_t> referenceKicks;
+				CVpu::g_kickLog = &referenceKicks;
+				Interpret(*entry.reference, context, nullptr, &finalReference);
+				CVpu::g_kickLog = &kicksOther;
+				bool same = (std::memcmp(&context.m_State, &promotedState, offsetof(MIPSSTATE, tlbEntries)) == 0) &&
+				            (std::memcmp(memory, promotedMemory.data(), g_verify.memSize) == 0);
+				entry.debugSame = same ? 1 : 0;
+				if(!same && g_verify.log && (entry.promoteLogged++ < 1))
+				{
+					std::fprintf(g_verify.log, "PROMOTION DIFFERS block %04X-%04X; first values differing:\n", entry.function.begin, entry.function.end);
+					int shown = 0;
+					const auto& rf = *entry.reference;
+					for(ValueId v = 1; v < rf.insts.size() && v < entry.function.insts.size() && shown < 12; v++)
+					{
+						const auto& a = rf.insts[v];
+						const auto& p = entry.function.insts[v];
+						if((a.op != p.op) || (a.op == Op::Nop) || (a.op == Op::LoadField) || (a.op == Op::StoreField)) continue;
+						if(std::memcmp(finalReference.data() + v * 4, finalPromoted.data() + v * 4, 16) == 0) continue;
+						std::fprintf(g_verify.log, "  v%u %s: ref %08X promoted %08X\n", v, OpName(a.op), finalReference[v * 4], finalPromoted[v * 4]);
+						shown++;
+					}
+					std::fputs("REFERENCE\n", g_verify.log);
+					std::fputs(Dump(rf).c_str(), g_verify.log);
+					std::fflush(g_verify.log);
+				}
+				context.m_State = promotedState;
+				std::memcpy(memory, promotedMemory.data(), g_verify.memSize);
+			}
+			if(entry.armOk)
+			{
 			uint64_t dynamic = entry.armInfo.prologue, iterations = 1;
 			for(size_t n = 0; n < counts.size(); n++)
 			{
@@ -520,9 +587,8 @@ namespace
 			}
 			//A loop block (Play compiles a VU loop as one block) runs its pairs once per iteration
 			g_verify.pairsRun += iterations * entry.pairs;
+			}
 		}
-		else
-			ran = Interpret(entry.function, context);
 		CVpu::g_kickLog = nullptr;
 		CVpu::g_kickLogOnly = false;
 		if(!ran)
@@ -546,6 +612,9 @@ namespace
 			block->Execute();
 			jitNs = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
 		}
+		//Successors (for regions of blocks): where the block continues to
+		if(context.m_State.nHasException == 0) entry.successors[context.m_State.nPC & 0x3FFF]++;
+		else entry.exits++;
 		if(UsesArm() && kicksOther.empty())
 		{
 			//Timed only without kicks (the JIT's are performed, VuRec's only logged)
@@ -635,7 +704,7 @@ std::string VuRec::VerifySummary()
 	    << static_cast<double>(g_verify.pairs) / converted << "\n";
 	const auto& s = g_verify.optStats;
 	out << "  optimizer (blocks compiled): loads forwarded " << s.loadsForwarded << ", lanes extracted " << s.lanesExtracted << ", lanes inserted " << s.lanesInserted << ", stores removed "
-	    << s.storesRemoved << ", folded " << s.folded << ", branches folded " << s.branchesFolded << ", dead " << s.removed << ", cse " << s.cse << ", guarded " << s.guards << ", sticky split " << s.stickySplit << "; bailed "
+	    << s.storesRemoved << ", folded " << s.folded << ", branches folded " << s.branchesFolded << ", dead " << s.removed << ", cse " << s.cse << ", guarded " << s.guards << ", sticky split " << s.stickySplit << ", promoted " << s.promoted << " in " << s.promotedFunctions << " functions; bailed "
 	    << g_verify.bailed << " executions\n";
 	if(g_verify.schedStats.blocks)
 		out << "  scheduler: " << g_verify.schedStats.blocks << " blocks, " << g_verify.schedStats.moved << " instructions moved, modelled A9 cycles "
@@ -649,6 +718,44 @@ std::string VuRec::VerifySummary()
 			out << "  arm run (PC, from the IR blocks run): " << static_cast<double>(g_verify.armDynamic) / g_verify.armExecutions
 			    << " instructions per block execution, " << static_cast<double>(g_verify.armDynamic) / g_verify.pairsRun << " per VU pair run ("
 			    << static_cast<double>(g_verify.pairsRun) / g_verify.armExecutions << " pairs per execution)\n";
+	}
+	{
+		//How predictable the next block is: executions of blocks whose most frequent
+		//successor takes 90% or more of them
+		uint64_t all = 0, predictable = 0, continued = 0, exited = 0;
+		for(const auto& [b, e] : g_verify.entries)
+		{
+			uint64_t total = e->exits, best = 0;
+			for(const auto& [pc, n] : e->successors)
+			{
+				total += n;
+				best = std::max(best, n);
+			}
+			all += total;
+			exited += e->exits;
+			continued += total - e->exits;
+			if(total && (best * 10 >= total * 9)) predictable += total;
+		}
+		std::vector<std::pair<uint64_t, const ENTRY*>> hot;
+		for(const auto& [b, e] : g_verify.entries) hot.push_back({e->executions, e.get()});
+		std::sort(hot.rbegin(), hot.rend());
+		for(size_t n = 0; n < hot.size() && n < 16; n++)
+		{
+			const auto& e = *hot[n].second;
+			char line[96];
+			std::snprintf(line, sizeof(line), "    %04X-%04X %8llu:", e.function.begin, e.function.end, static_cast<unsigned long long>(e.executions));
+			out << line;
+			for(const auto& [pc, n2] : e.successors)
+			{
+				std::snprintf(line, sizeof(line), " %04X %.0f%%", pc, 100.0 * n2 / std::max<uint64_t>(1, e.executions));
+				out << line;
+			}
+			std::snprintf(line, sizeof(line), " exit %.0f%%\n", 100.0 * e.exits / std::max<uint64_t>(1, e.executions));
+			out << line;
+		}
+		if(all)
+			out << "  successors: " << 100.0 * continued / all << "% of executions continue to another block, " << 100.0 * exited / all
+			    << "% exit; " << 100.0 * predictable / all << "% in blocks with a 90% successor\n";
 	}
 	if(g_verify.jitNs && g_verify.timedAll)
 	{

@@ -126,7 +126,7 @@ namespace
 			Intervals();
 			Allocate(false);
 			Allocate(true);
-			if(m_qSlots * 16 + m_gSlots * 4 > (m_chainTable ? CHAIN_FLAG : 4000))
+			if((((m_gSlots * 4 + 15) & ~15U) + m_qSlots * 16 > (m_chainTable ? CHAIN_FLAG : 60000)) || (m_gSlots * 4 > 4000))
 			{
 				error = "frame too large";
 				return false;
@@ -142,11 +142,17 @@ namespace
 				uint32_t b = m_order[n];
 				m_asm.MarkLabel(m_labels[b]);
 				m_nextBlock = (n + 1 < m_order.size()) ? static_cast<int32_t>(m_order[n + 1]) : -1;
+				m_currentBlock = b;
 				auto start = m_stream.GetSize();
 				for(ValueId id : m_f.blocks[b].insts)
 				{
 					auto before = m_stream.GetSize();
 					if(!Emit(id, error)) return false;
+					if(!m_emitError.empty())
+					{
+						error = m_emitError;
+						return false;
+					}
 					m_valueInstructions[id] = static_cast<uint16_t>((m_stream.GetSize() - before) / 4);
 				}
 				blockInstructions[b] = static_cast<uint32_t>((m_stream.GetSize() - start) / 4);
@@ -417,7 +423,7 @@ namespace
 			size_t count = m_f.insts.size();
 			size_t words = (count + 63) / 64;
 			size_t nb = m_f.blocks.size();
-			std::vector<std::vector<uint64_t>> liveIn(nb, std::vector<uint64_t>(words, 0)), liveOut = liveIn, gen = liveIn, kill = liveIn;
+			std::vector<std::vector<uint64_t>> liveIn(nb, std::vector<uint64_t>(words, 0)), liveOut = liveIn, gen = liveIn, kill = liveIn, phiOut = liveIn;
 			auto set = [](std::vector<uint64_t>& s, ValueId v) { s[v / 64] |= 1ULL << (v % 64); };
 			auto has = [](const std::vector<uint64_t>& s, ValueId v) { return (s[v / 64] >> (v % 64)) & 1; };
 			auto tracked = [&](ValueId v) {
@@ -432,6 +438,13 @@ namespace
 				for(ValueId id : m_f.blocks[b].insts)
 				{
 					const auto& i = m_f.insts[id];
+					if(i.op == Op::Phi)
+					{
+						//Arguments: used at the end of their predecessors (phiOut)
+						for(size_t k = 0; k < i.args.size(); k++)
+							if(tracked(i.args[k])) set(phiOut[i.phiPreds[k]], i.args[k]);
+					}
+					else
 					ForEachUse(i, [&](ValueId v) {
 						if(!tracked(v)) return;
 						if(!has(kill[b], v)) set(gen[b], v);
@@ -458,6 +471,7 @@ namespace
 				{
 					uint32_t b = m_order[n];
 					std::vector<uint64_t> out(words, 0);
+					for(size_t w = 0; w < words; w++) out[w] = phiOut[b][w];
 					for(uint32_t s : Successors(m_f.blocks[b]))
 						for(size_t w = 0; w < words; w++) out[w] |= liveIn[s][w];
 					std::vector<uint64_t> in(words);
@@ -655,9 +669,15 @@ namespace
 
 		//---- Emission helpers ---------------------------------------------------------------
 
+		//Core slots first (ldr/str immediates reach 4 KB), the 16-byte vector slots after them
 		uint32_t GprSlot(const VALUE& v) const
 		{
-			return m_qSlots * 16 + v.slot;
+			return v.slot;
+		}
+
+		uint32_t QSlot(const VALUE& v) const
+		{
+			return ((m_gSlots * 4 + 15) & ~15U) + v.slot;
 		}
 
 		void LoadConst(ASM::REGISTER rd, uint32_t value)
@@ -799,7 +819,7 @@ namespace
 			case Place::Q:
 				return static_cast<ASM::QUAD_REGISTER>(v.reg);
 			case Place::Spill:
-				AddImm(ASM::r12, ASM::rSP, v.slot);
+				AddImm(ASM::r12, ASM::rSP, QSlot(v));
 				m_asm.Vld1_32x4(scratch, ASM::r12);
 				return scratch;
 			case Place::ConstQ:
@@ -821,8 +841,141 @@ namespace
 			const auto& v = m_values[id];
 			if(v.place == Place::Spill)
 			{
-				AddImm(ASM::r12, ASM::rSP, v.slot);
+				AddImm(ASM::r12, ASM::rSP, QSlot(v));
 				m_asm.Vst1_32x4(reg, ASM::r12);
+			}
+		}
+
+		//---- Phi moves: entering block 'to' from 'from', each phi takes its argument -------------
+		struct LOCATION
+		{
+			Place place = Place::None; //Gpr, Q, Spill; None: the temporary (r3 or q15)
+			uint8_t reg = 0;
+			uint32_t slot = 0;
+			bool vector = false;
+			bool operator==(const LOCATION& o) const
+			{
+				if((place != o.place) || (vector != o.vector)) return false;
+				if((place == Place::Gpr) || (place == Place::Q)) return reg == o.reg;
+				if(place == Place::Spill) return slot == o.slot;
+				return place == Place::None;
+			}
+		};
+
+		LOCATION LocationOf(ValueId v) const
+		{
+			const auto& value = m_values[v];
+			LOCATION l;
+			l.vector = value.vector;
+			l.place = value.place;
+			l.reg = value.reg;
+			l.slot = value.slot;
+			return l;
+		}
+
+		bool IsHome(const LOCATION& l) const
+		{
+			return (l.place == Place::Gpr) || (l.place == Place::Q) || (l.place == Place::Spill);
+		}
+
+		bool HasPhis(uint32_t b) const
+		{
+			const auto& insts = m_f.blocks[b].insts;
+			return !insts.empty() && (m_f.insts[insts[0]].op == Op::Phi);
+		}
+
+		void EmitPhiMoves(uint32_t from, uint32_t to)
+		{
+			struct MOVE
+			{
+				ValueId dst, src;
+				bool fromTemp;
+			};
+			std::vector<MOVE> moves;
+			for(ValueId id : m_f.blocks[to].insts)
+			{
+				const auto& i = m_f.insts[id];
+				if(i.op != Op::Phi) break;
+				for(size_t k = 0; k < i.args.size(); k++)
+				{
+					if(i.phiPreds[k] != from) continue;
+					if(!(LocationOf(id) == LocationOf(i.args[k]))) moves.push_back({id, i.args[k], false});
+				}
+			}
+			auto srcLocation = [&](const MOVE& m) {
+				if(m.fromTemp)
+				{
+					LOCATION t;
+					t.place = Place::None;
+					t.vector = m_values[m.dst].vector;
+					return t;
+				}
+				return LocationOf(m.src);
+			};
+			//One move: the source (or the temporary) into the phi's place
+			auto emit = [&](const MOVE& m) {
+				const auto& dst = m_values[m.dst];
+				if(!dst.vector)
+				{
+					ASM::REGISTER r;
+					if(m.fromTemp) r = ASM::r3;
+					else r = (dst.place == Place::Gpr) ? static_cast<ASM::REGISTER>(dst.reg) : ASM::r0;
+					if(!m.fromTemp) UseRInto(m.src, r);
+					if(dst.place == Place::Gpr)
+					{
+						if(r != static_cast<ASM::REGISTER>(dst.reg)) m_asm.Mov(static_cast<ASM::REGISTER>(dst.reg), r);
+					}
+					else
+						m_asm.Str(r, ASM::rSP, ASM::MakeImmediateLdrAddress(GprSlot(dst)));
+					return;
+				}
+				ASM::QUAD_REGISTER q = m.fromTemp ? ASM::q15 : UseQ(m.src, ASM::q14);
+				if(dst.place == Place::Q)
+					MoveQ(static_cast<ASM::QUAD_REGISTER>(dst.reg), q);
+				else
+				{
+					AddImm(ASM::r12, ASM::rSP, QSlot(dst));
+					m_asm.Vst1_32x4(q, ASM::r12);
+				}
+			};
+			while(!moves.empty())
+			{
+				bool progress = false;
+				for(size_t n = 0; n < moves.size(); n++)
+				{
+					//Ready: no other pending move still reads this one's destination
+					auto dst = LocationOf(moves[n].dst);
+					bool blocked = false;
+					for(size_t k = 0; k < moves.size(); k++)
+						if((k != n) && IsHome(srcLocation(moves[k])) && (srcLocation(moves[k]) == dst)) blocked = true;
+					if(blocked) continue;
+					emit(moves[n]);
+					moves.erase(moves.begin() + n);
+					progress = true;
+					break;
+				}
+				if(progress) continue;
+				//A cycle: the first move's destination saved in the temporary, its readers read that
+				for(const auto& m : moves)
+					if(m.fromTemp) m_emitError = "phi moves: two cycles at once";
+				if(!m_emitError.empty()) return;
+				auto saved = LocationOf(moves[0].dst);
+				if(!saved.vector)
+				{
+					if(saved.place == Place::Gpr) m_asm.Mov(ASM::r3, static_cast<ASM::REGISTER>(saved.reg));
+					else m_asm.Ldr(ASM::r3, ASM::rSP, ASM::MakeImmediateLdrAddress(saved.slot));
+				}
+				else
+				{
+					if(saved.place == Place::Q) MoveQ(ASM::q15, static_cast<ASM::QUAD_REGISTER>(saved.reg));
+					else
+					{
+						AddImm(ASM::r12, ASM::rSP, ((m_gSlots * 4 + 15) & ~15U) + saved.slot);
+						m_asm.Vld1_32x4(ASM::q15, ASM::r12);
+					}
+				}
+				for(auto& m : moves)
+					if(!m.fromTemp && (LocationOf(m.src) == saved)) m.fromTemp = true;
 			}
 		}
 
@@ -921,7 +1074,7 @@ namespace
 
 		void Prologue()
 		{
-			m_frameBytes = (m_qSlots * 16 + m_gSlots * 4 + 15) & ~15U;
+			m_frameBytes = ((m_gSlots * 4 + 15) & ~15U) + m_qSlots * 16;
 			if(m_chainTable) m_frameBytes = CHAIN_FRAME; //one frame for the whole chain (its last 16 bytes: the chained flag)
 			m_asm.Stmdb(ASM::rSP, 0x4FF0); //r4-r11, lr
 			m_asm.Vpush(ASM::d8, 8);
@@ -1680,10 +1833,18 @@ namespace
 				}
 				break;
 			}
+			case Op::Phi:
+				break; //its value is moved in by the jumps into the block
 			case Op::Jmp:
+				EmitPhiMoves(m_currentBlock, i.target);
 				if(static_cast<int32_t>(i.target) != m_nextBlock) m_asm.BCc(ASM::CONDITION_AL, m_labels[i.target]);
 				break;
 			case Op::CondJmp:
+				if(HasPhis(i.target) || HasPhis(i.next))
+				{
+					error = "conditional jump into a phi block";
+					return false;
+				}
 				Compare(i);
 				m_asm.BCc(ArmCondition(i.cond), m_labels[i.target]);
 				if(static_cast<int32_t>(i.next) != m_nextBlock) m_asm.BCc(ASM::CONDITION_AL, m_labels[i.next]);
@@ -1723,6 +1884,8 @@ namespace
 		std::vector<int32_t> m_calls;
 		std::map<uint32_t, ASM::LABEL> m_labels;
 		int32_t m_nextBlock = -1;
+		uint32_t m_currentBlock = 0;
+		std::string m_emitError;
 		struct
 		{
 			bool valid = false;

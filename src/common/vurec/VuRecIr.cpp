@@ -9,6 +9,7 @@ const char* VuRec::OpName(Op op)
 	{
 	case Op::Nop: return "nop";
 	case Op::Const: return "const";
+	case Op::Phi: return "phi";
 	case Op::CtxRef: return "ctxref";
 	case Op::LoadField: return "ldfield";
 	case Op::StoreField: return "stfield";
@@ -108,7 +109,7 @@ std::string VuRec::Dump(const CFunction& f)
 			out << "  v" << std::dec << id << std::hex << " = " << OpName(i.op);
 			if(i.op == Op::Const)
 				out << " " << i.cst[0] << (i.type == Type::V128 ? "..." : "");
-			if((i.op == Op::LoadField) || (i.op == Op::StoreField) || (i.op == Op::FieldRef) || (i.op == Op::LoadPtrField))
+			if((i.op == Op::LoadField) || (i.op == Op::StoreField) || (i.op == Op::FieldRef) || (i.op == Op::LoadPtrField) || (i.op == Op::Phi))
 				out << " [" << std::dec << i.offset << std::hex << "]" << (i.type == Type::V128 ? ".128" : "");
 			if(i.a) out << " v" << std::dec << i.a << std::hex;
 			if(i.b) out << " v" << std::dec << i.b << std::hex;
@@ -117,6 +118,8 @@ std::string VuRec::Dump(const CFunction& f)
 			if(i.mask) out << " mask " << static_cast<int>(i.mask);
 			if((i.op == Op::Jmp) || (i.op == Op::CondJmp)) out << " -> " << std::dec << i.target << std::hex;
 			if(i.op == Op::CondJmp) out << " else " << std::dec << i.next << std::hex;
+			if(i.op == Op::Phi)
+				for(size_t n = 0; n < i.args.size(); n++) out << " [b" << std::dec << i.phiPreds[n] << ": v" << i.args[n] << "]" << std::hex;
 			out << "\n";
 		}
 	}

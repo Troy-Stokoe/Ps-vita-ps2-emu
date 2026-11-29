@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include "VuRecIr.h"
 
 namespace VuRec
@@ -17,10 +18,17 @@ namespace VuRec
 		uint64_t cse = 0;
 		uint64_t guards = 0; //functions with an entry guard (ordered pipeTime compares folded)
 		uint64_t stickySplit = 0; //MdAccumSz turned into S/Z OR chains
+		uint64_t promoted = 0;          //field loads and stores turned into SSA values (loops)
+		uint64_t promotedFunctions = 0;
 	};
 
 	//Field forwarding, folding (constants, x + c chains, compares of the same base + offsets),
 	//dead stores, dead code. Results are unchanged (checked by the verification harness).
 	void Optimize(CFunction&, OPT_STATS&);
+	extern bool g_promoteFields; //fields as SSA values in functions with a loop (on)
+	extern bool g_splitSticky;   //sticky accumulation as two OR chains (off: more registers alive, slower on the Vita)
+	//Each use after its definition (dominated by it; phi arguments: at their predecessor's end):
+	//"" when so, else what is not
+	std::string CheckSsa(const CFunction&);
 	size_t CountInstructions(const CFunction&);
 }

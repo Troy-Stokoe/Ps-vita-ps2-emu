@@ -10,5 +10,5 @@ namespace VuRec
 	//operand rules). The reference the compiled code is checked against on the PC.
 	//blockCounts (optional, one per block): incremented for each block run. false: the function
 	//bailed out (Op::Bail) before changing anything
-	bool Interpret(const CFunction&, CMIPS&, std::vector<uint64_t>* blockCounts = nullptr);
+	bool Interpret(const CFunction&, CMIPS&, std::vector<uint64_t>* blockCounts = nullptr, std::vector<uint32_t>* finalValues = nullptr);
 }

@@ -92,6 +92,7 @@
 #include "ThreadProfiler.h"
 #include "Vu1Stats.h"
 #include "vurec/VuRecVerify.h"
+#include "vurec/VuRecOpt.h"
 #include "ee/Vpu.h"
 
 // Memory layout: the newlib heap holds the emulated PS2 (EE/IOP RAM, VU, GS
@@ -431,6 +432,8 @@ namespace
 		else if(key == "texture_page_hash_cache") CTextureCache::g_pageHashCache = value != 0; //texture hashes from per-page hashes kept until the page is written (on since 28 Nov: SH2 texHash 40 to 26 ms)
 		else if(key == "vurec_sched") VuRec::g_scheduleMaxLive = static_cast<uint32_t>(value); //VuRec scheduler: vector pressure limit (10; 0 off)
 		else if(key == "vurec_chain") VuRec::g_chaining = value != 0; //VuRec run mode: blocks chained (on)
+		else if(key == "vurec_split_sticky") VuRec::g_splitSticky = value != 0; //VuRec: sticky flags as two OR chains (off)
+		else if(key == "vurec_promote") VuRec::g_promoteFields = value != 0; //VuRec: fields as SSA values in loops (on)
 		else if(key == "vurec") g_vurecMode = static_cast<int>(value); //VU1 recompiler: 1 run, 2 verify against the JIT (off)
 		else if(key == "vu_short_minmax") VUShared::g_shortComparable = value != 0; //MINI/MAX compare keys with one constant (same results; on since 28 Nov: SH2 VU1 366 to 351 ms)
 		else if(key == "vu1_async_while_running") CVpu::g_asyncWhileRunning = value != 0; //the worker takes queued VIF1 data between a long program's slices (on)
