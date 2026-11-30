@@ -445,6 +445,7 @@ namespace
 		else if(key == "vu_short_minmax") VUShared::g_shortComparable = value != 0; //MINI/MAX compare keys with one constant (same results; on since 28 Nov: SH2 VU1 366 to 351 ms)
 		else if(key == "vu1_async_while_running") CVpu::g_asyncWhileRunning = value != 0; //the worker takes queued VIF1 data between a long program's slices (on)
 		else if(key == "vu1_async_path3_sync") CVpu::g_asyncPath3Sync = value != 0; //PATH3 waits for queued VIF1 work (on)
+		else if(key == "vu1_async_path3_queue") CVpu::g_asyncPath3Queue = value != 0; //PATH3 data queued after VIF1 work instead of waiting for it (on)
 		else if(key == "re4_vu1_hle") Re4Vu1Hle::Enable(value != 0); //RE4: world vertex program without VU1
 		else if(key == "gs_frames_ahead") CGSHandler::g_framesAhead = value; //vblanks the emulation thread may lead the GS thread (2-4)
 		else if(key == "re4_skin") CVpu::g_nativeProgram = (value != 0) ? std::function<bool(CVpu&, uint32)>(Re4Skin::Run) : nullptr; //RE4: skinning programs natively
@@ -1726,6 +1727,21 @@ namespace
 							lastDisc = discNow;
 							lastReads = readsNow;
 							lastVuSync = vuNow;
+							if(FILE* syncFile = std::fopen(VITAPS2_DATA_DIR "/vu1sync.txt", "w"))
+							{
+								static const char* sites[5] = {"other", "path3_gif_dma", "vif1_program_end", "cmsar1", "micromem_write"};
+								for(int s = 0; s < 5; s++)
+									std::fprintf(syncFile, "%s %llu ms %llu waits\n", sites[s], static_cast<unsigned long long>(CVpu::g_syncSiteUs[s].load() / 1000), static_cast<unsigned long long>(CVpu::g_syncSiteCount[s].load()));
+								std::fprintf(syncFile, "path3_queued %llu passes %llu signal_holds %llu inflight_ms %llu backlog_max %llu idle_wait_ms %llu\n", static_cast<unsigned long long>(CVpu::g_asyncStats.path3Queued.load()),
+								             static_cast<unsigned long long>(CVpu::g_asyncStats.path3Passes.load()), static_cast<unsigned long long>(CVpu::g_asyncStats.signalHolds.load()),
+								             static_cast<unsigned long long>(CVpu::g_asyncStats.path3InFlightUs.load() / 1000), static_cast<unsigned long long>(CVpu::g_asyncStats.kickBacklogMax.load()), static_cast<unsigned long long>(CVpu::g_asyncStats.path3IdleWaitUs.load() / 1000));
+								{
+									static char kicks[1024];
+									session->GetVm()->m_ee->m_vpu1->DescribeKicks(kicks, sizeof(kicks));
+									std::fprintf(syncFile, "%s\n", kicks);
+								}
+								std::fclose(syncFile);
+							}
 							static uint64_t lastSpu = 0, lastMail = 0, lastLimiter = 0;
 							uint64_t spuNow = EmuProfile::g_spuWaitUs, mailNow = EmuProfile::g_mailboxWaitUs, limiterNow = EmuProfile::g_limiterUs;
 							std::fprintf(perfFile, ",%.1f,%.1f,%.1f", (spuNow - lastSpu) / 1000.0, (mailNow - lastMail) / 1000.0, (limiterNow - lastLimiter) / 1000.0);

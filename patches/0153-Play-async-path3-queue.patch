@@ -1,0 +1,507 @@
+--- a/Source/ee/Vpu.h
++++ b/Source/ee/Vpu.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <atomic>
++#include <chrono>
+ #include <condition_variable>
+ #include <deque>
+ #include <functional>
+@@ -28,6 +29,12 @@
+ 	std::atomic<uint64> quietWaits = 0;
+ 	std::atomic<uint64> quietWaitUs = 0;
+ 	std::atomic<uint64> path3Syncs = 0;
++	std::atomic<uint64> path3Queued = 0; //GIF DMA transfers queued (vu1_async_path3_queue)
++	std::atomic<uint64> path3Passes = 0; //kicks let past PATH3 data waiting on MSKPATH3
++	std::atomic<uint64> signalHolds = 0;  //kick delivery stopped by a GS SIGNAL not yet acknowledged
++	std::atomic<uint64> path3InFlightUs = 0; //GIF DMA transfers queued: time until the GIF had them
++	std::atomic<uint64> kickBacklogMax = 0;
++	std::atomic<uint64> path3IdleWaitUs = 0; //the EE idle, waiting for queued GIF DMA data to reach the GIF
+ 	//Relay: XGKICK packets, VIF1 DIRECT transfers, replaced programs' output
+ 	std::atomic<uint64> kicks = 0;
+ 	std::atomic<uint64> kickBytes = 0;
+@@ -178,6 +185,19 @@
+ 	//EE thread: publishes the records not yet published (vif_publish_batch)
+ 	void PublishPending();
+ 	void QueuePath3Mask(bool masked);
++	//EE thread (asynchronous VIF1): GIF DMA (PATH3) data queued after the VIF1 work queued before it
++	//instead of waiting for that work (vu1_async_path3_queue, on): the EE runs on while VU1 draws
++	void QueuePath3Data(const uint8* data, uint32 size);
++	static inline bool g_asyncPath3Queue = true;
++	void DescribeKicks(char* out, size_t size);
++	//EE thread: the GIF DMA transfer whose data is queued (in progress until the GIF has it all)
++	uint32 m_path3InFlightAddress = ~0u;
++	uint32 m_path3InFlightQwc = 0;
++	std::chrono::steady_clock::time_point m_path3InFlightStart;
++	bool HasPath3Outstanding() const
++	{
++		return m_path3Outstanding != 0;
++	}
+ 	//True when the worker touches no VIF1 state: nothing queued, or it waits for the EE
+ 	//(VIF1 stalled on an interrupt or a stopped program). VIF1 state is then the EE's.
+ 	bool IsAsyncQuiet() const
+@@ -189,6 +209,9 @@
+ 	}
+ 	//EE thread: waits until IsAsyncQuiet()
+ 	void WaitAsyncQuiet();
++	//EE thread, the EE idle: waits for the queued GIF DMA data to reach the GIF (delivering kicks meanwhile)
++	//instead of letting emulated time run on while VU1 works. Gives up when only the EE can make progress
++	void WaitPath3Delivered();
+ 	//EE thread, after it changed VIF1 state: a stalled worker tries again
+ 	void ResumeAsync();
+ 	static inline VPU_ASYNC_STATS g_asyncStats;
+@@ -242,7 +265,10 @@
+ 	}
+ 	//EE thread: waits for a running microprogram to end, then flushes its
+ 	//GIF packets and pending interrupt.
+-	void Sync();
++	void Sync(int site = 0);
++	//Sync wait time by site (0 other, 1 PATH3 GIF DMA, 2 VIF1 program end, 3 CMSAR1, 4 micro memory write)
++	static inline std::atomic<uint64_t> g_syncSiteUs[5] = {};
++	static inline std::atomic<uint64_t> g_syncSiteCount[5] = {};
+ 	//EE thread: like Sync(), but gives up after timeoutMs (returns false if
+ 	//the microprogram is still running). For waits that are only there for
+ 	//timing: a program may legitimately run until the EE or VIF1 feeds it.
+@@ -339,6 +365,7 @@
+ 	{
+ 		ASYNC_RECORD_TAG = 1,  //the DMA tag is included
+ 		ASYNC_RECORD_SKIP = 2, //filler to the end of the ring
++		ASYNC_RECORD_PATH3 = 4, //GIF DMA (PATH3) data: to the GIF after the VIF1 work before it
+ 	};
+ 	struct ASYNC_RECORD
+ 	{
+@@ -359,11 +386,17 @@
+ 	{
+ 		std::vector<uint8> data;
+ 		bool tagIncluded = false;
++		bool path3 = false;
+ 	};
+ 	std::mutex m_asyncMutex; //the overflow queue
+ 	std::deque<ASYNC_PACKET> m_asyncQueue;
+ 	std::atomic<bool> m_asyncOverflow = false; //records go to m_asyncQueue (ring write position frozen)
+-	void QueueVifRecord(const uint8* data, uint32 size, bool tagIncluded);
++	void QueueVifRecord(const uint8* data, uint32 size, bool tagIncluded, bool path3 = false);
++	void TakePath3Record(const uint8* data, uint32 size); //worker
++	bool LetPastMaskedPath3();
++	bool BringPathForward(uint32 path);
++	bool m_inKickFlush = false;    //EE thread
++	uint32 m_path3Outstanding = 0; //EE thread: PATH3 records queued and not yet sent to the GIF
+ 	//vif_merge (EE thread): a tag record written to the ring and not yet published
+ 	bool m_asyncHeld = false;
+ 	uint32 m_asyncHeldOffset = 0; //its ring offset
+--- a/Source/ee/Vpu.cpp
++++ b/Source/ee/Vpu.cpp
+@@ -256,6 +256,14 @@
+ 					m_asyncRead.store(read + record->size, std::memory_order_release);
+ 					continue;
+ 				}
++				if(record->flags & ASYNC_RECORD_PATH3)
++				{
++					TakePath3Record(reinterpret_cast<const uint8*>(record + 1), record->size);
++					m_asyncRead.store(read + sizeof(ASYNC_RECORD) + ((record->size + 15) & ~15u), std::memory_order_release);
++					m_asyncQueued.fetch_sub(1, std::memory_order_acq_rel);
++					worked = true;
++					continue;
++				}
+ 				m_asyncCurrentInRing = true;
+ 				m_asyncCurrentEnd = read + sizeof(ASYNC_RECORD) + ((record->size + 15) & ~15u);
+ 				if(CVif::g_unpackPrefetch)
+@@ -278,6 +286,14 @@
+ 				}
+ 				m_asyncCurrent = std::move(m_asyncQueue.front());
+ 				m_asyncQueue.pop_front();
++				if(m_asyncCurrent.path3)
++				{
++					TakePath3Record(m_asyncCurrent.data.data(), static_cast<uint32>(m_asyncCurrent.data.size()));
++					m_asyncCurrent.data.clear();
++					m_asyncQueued.fetch_sub(1, std::memory_order_acq_rel);
++					worked = true;
++					continue;
++				}
+ 				m_asyncCurrentInRing = false;
+ 				m_asyncInProgress = true;
+ 				m_vif->BeginAsyncPacket(m_asyncCurrent.data.data(), static_cast<uint32>(m_asyncCurrent.data.size()), m_asyncCurrent.tagIncluded);
+@@ -315,6 +331,78 @@
+ 	return worked;
+ }
+ 
++void CVpu::QueuePath3Data(const uint8* data, uint32 size)
++{
++	EmuProfile::CScope profileScope(EmuProfile::SECTION_VIF_QUEUE);
++	g_asyncStats.path3Queued.fetch_add(1, std::memory_order_relaxed);
++	while(size > ASYNC_RECORD_MAX)
++	{
++		m_path3Outstanding++;
++		QueueVifRecord(data, ASYNC_RECORD_MAX, false, true);
++		data += ASYNC_RECORD_MAX;
++		size -= ASYNC_RECORD_MAX;
++	}
++	m_path3Outstanding++;
++	QueueVifRecord(data, size, false, true);
++	if(m_asyncUnpublished) PublishPending(); //the worker turns it into a kick as soon as it gets there
++}
++
++void CVpu::TakePath3Record(const uint8* data, uint32 size)
++{
++	PENDING_KICK kick;
++	kick.path = 3;
++	kick.packet.assign(data, data + size);
++	std::lock_guard<std::mutex> lock(m_kickMutex);
++	m_pendingKicks.push_back(std::move(kick));
++	m_hasPendingKicks = true;
++	if(m_pendingKicks.size() > g_asyncStats.kickBacklogMax.load(std::memory_order_relaxed)) g_asyncStats.kickBacklogMax.store(m_pendingKicks.size(), std::memory_order_relaxed);
++}
++
++//EE thread: the PATH3 data at the front waits on MSKPATH3. On the GS side PATH1 and PATH2 go on
++//meanwhile: the first kick behind the PATH3 data that is not PATH3 data (a mask change, a PATH1
++//or PATH2 packet) moves to the front (the PATH3 data keeps its order). false when there is none
++bool CVpu::LetPastMaskedPath3()
++{
++	std::lock_guard<std::mutex> lock(m_kickMutex);
++	size_t index = 1;
++	while((index < m_pendingKicks.size()) && (m_pendingKicks[index].path == 3) && (m_pendingKicks[index].mask < 0)) index++;
++	if(index >= m_pendingKicks.size()) return false;
++	auto& front = m_pendingKicks.front();
++	if(m_kickOffset != 0)
++	{
++		front.packet.erase(front.packet.begin(), front.packet.begin() + m_kickOffset);
++		m_kickOffset = 0;
++	}
++	PENDING_KICK kick = std::move(m_pendingKicks[index]);
++	m_pendingKicks.erase(m_pendingKicks.begin() + index);
++	m_pendingKicks.push_front(std::move(kick));
++	g_asyncStats.path3Passes.fetch_add(1, std::memory_order_relaxed);
++	return true;
++}
++
++//EE thread: the first queued piece of data for that path (2: VIF1 DIRECT, 3: GIF DMA) moves to the
++//front (each path's own pieces keep their order). false when there is none
++bool CVpu::BringPathForward(uint32 path)
++{
++	std::lock_guard<std::mutex> lock(m_kickMutex);
++	if(m_kickOffset != 0)
++	{
++		//The front one is partly sent, at a packet boundary (the GIF is on no path): the rest stays first behind
++		auto& front = m_pendingKicks.front();
++		if(front.shared || front.custom || (m_gif.GetActivePath() != 0)) return false;
++		front.packet.erase(front.packet.begin(), front.packet.begin() + m_kickOffset);
++		m_kickOffset = 0;
++	}
++	size_t index = 1;
++	while((index < m_pendingKicks.size()) && !((m_pendingKicks[index].path == path) && (m_pendingKicks[index].mask < 0) && !m_pendingKicks[index].custom)) index++;
++	if(index >= m_pendingKicks.size()) return false;
++	PENDING_KICK kick = std::move(m_pendingKicks[index]);
++	m_pendingKicks.erase(m_pendingKicks.begin() + index);
++	m_pendingKicks.push_front(std::move(kick));
++	g_asyncStats.path3Passes.fetch_add(1, std::memory_order_relaxed);
++	return true;
++}
++
+ void CVpu::QueueVifData(const uint8* data, uint32 size, bool tagIncluded)
+ {
+ 	EmuProfile::CScope profileScope(EmuProfile::SECTION_VIF_QUEUE);
+@@ -331,7 +419,7 @@
+ 	QueueVifRecord(data, size, tagIncluded);
+ }
+ 
+-void CVpu::QueueVifRecord(const uint8* data, uint32 size, bool tagIncluded)
++void CVpu::QueueVifRecord(const uint8* data, uint32 size, bool tagIncluded, bool path3)
+ {
+ 	if(!m_asyncRing)
+ 	{
+@@ -346,7 +434,7 @@
+ 		//vif_merge: the data after a held tag joins its record when it fits there, then both go
+ 		uint32 dataSize = (size + 15) & ~15u;
+ 		uint32 recordEnd = m_asyncHeldOffset + sizeof(ASYNC_RECORD) + 0x10;
+-		if(!tagIncluded && !m_asyncOverflow.load(std::memory_order_acquire) && (recordEnd + dataSize <= m_asyncRingSize) &&
++		if(!tagIncluded && !path3 && !m_asyncOverflow.load(std::memory_order_acquire) && (recordEnd + dataSize <= m_asyncRingSize) &&
+ 		   (((m_asyncHeldEnd + dataSize - m_asyncReadSeen) <= m_asyncRingSize) ||
+ 		    ((m_asyncReadSeen = m_asyncRead.load(std::memory_order_acquire)), ((m_asyncHeldEnd + dataSize - m_asyncReadSeen) <= m_asyncRingSize))))
+ 		{
+@@ -367,6 +455,7 @@
+ 		ASYNC_PACKET packet;
+ 		packet.data.assign(data, data + size);
+ 		packet.tagIncluded = tagIncluded;
++		packet.path3 = path3;
+ 		m_asyncQueue.push_back(std::move(packet));
+ 		g_asyncStats.packets.store(g_asyncStats.packets.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); //EE thread only: no read-modify-write
+ 		m_asyncQueued.fetch_add(1, std::memory_order_acq_rel);
+@@ -435,7 +524,7 @@
+ 			for(uint32 i = 0; i < ahead; i += 64) __builtin_prefetch(next + i, 1);
+ 		}
+ 		record->size = size;
+-		record->flags = tagIncluded ? ASYNC_RECORD_TAG : 0;
++		record->flags = (tagIncluded ? ASYNC_RECORD_TAG : 0) | (path3 ? ASYNC_RECORD_PATH3 : 0);
+ 		std::memcpy(record + 1, data, size);
+ 		//vif_merge: a tag announcing data (QWC != 0) waits for it
+ 		if(g_asyncMerge && tagIncluded && (size == 0x10) && ((*reinterpret_cast<const uint32*>(data) & 0xFFFF) != 0))
+@@ -579,7 +668,7 @@
+ 	if(m_asyncStalled.exchange(false, std::memory_order_acq_rel)) WakeWorker();
+ }
+ 
+-void CVpu::Sync()
++void CVpu::Sync(int site)
+ {
+ 	if(!m_threaded) return;
+ 	EmuProfile::CScope profileScope(EmuProfile::SECTION_VU1_SYNC);
+@@ -589,11 +678,15 @@
+ 		struct WAIT_TIMER
+ 		{
+ 			std::chrono::steady_clock::time_point start;
++			int site;
+ 			~WAIT_TIMER()
+ 			{
+-				EmuProfile::g_vuSyncUs += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
++				auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
++				EmuProfile::g_vuSyncUs += us;
++				g_syncSiteUs[site] += us;
++				g_syncSiteCount[site]++;
+ 			}
+-		} waitTimer{waitStart};
++		} waitTimer{waitStart, (site >= 0 && site < 5) ? site : 0};
+ 		//The EE thread has its own core: poll (a sleep lasts far longer than most programs).
+ 		for(uint32 spins = 0; !IsWorkerIdle(); spins++)
+ 		{
+@@ -648,6 +741,16 @@
+ {
+ 	if(!m_hasPendingKicks) return;
+ 	if(IsWorkerThread()) return; //the GIF belongs to the EE thread
++	if(m_inKickFlush) return;     //unmasking PATH3 resumes GIF DMA, whose handler comes here
++	m_inKickFlush = true;
++	struct GUARD
++	{
++		bool& flag;
++		~GUARD()
++		{
++			flag = false;
++		}
++	} guard{m_inKickFlush};
+ 	EmuProfile::CScope profileScope(EmuProfile::SECTION_VU1_RELAY);
+ 	CGsPacketMetadata metadata;
+ 	metadata.pathIndex = 1;
+@@ -670,12 +773,39 @@
+ 		}
+ 		if(kick->mask >= 0)
+ 		{
+-			m_gif.SetPath3Masked(kick->mask != 0);
++			bool masked = kick->mask != 0;
++			{
++				std::lock_guard<std::mutex> lock(m_kickMutex);
++				m_pendingKicks.pop_front();
++			}
++			m_gif.SetPath3Masked(masked);
++			continue;
++		}
++		if((activePath != 0) && (activePath != kick->path))
++		{
++			//The GIF is in the middle of another path's packet (PATH3 data or VIF1 DIRECT data split
++			//over transfers): its next piece, queued behind this kick, goes first
++			if(((activePath == 3) || (activePath == 2)) && BringPathForward(activePath)) continue;
++			return;
++		}
++		if(kick->path == 3)
++		{
++			//GIF DMA data (PATH3), queued in order with the VIF1 work
++			const uint8* bytes = kick->packet.data();
++			uint32 size = static_cast<uint32>(kick->packet.size());
++			if(m_kickOffset < size) m_kickOffset += m_gif.ProcessMultiplePackets(bytes, size, m_kickOffset, size, CGsPacketMetadata(3));
++			if(m_kickOffset < size)
++			{
++				//Masked between packets: a kick behind it may go first, then this one again
++				if((m_gif.GetActivePath() == 0) && m_gif.IsPath3Masked() && LetPastMaskedPath3()) continue;
++				return;
++			}
++			m_kickOffset = 0;
++			m_path3Outstanding--;
+ 			std::lock_guard<std::mutex> lock(m_kickMutex);
+ 			m_pendingKicks.pop_front();
+ 			continue;
+ 		}
+-		if((activePath != 0) && (activePath != kick->path)) return;
+ 		if(kick->path == 2)
+ 		{
+ 			//VIF1 DIRECT data (asynchronous VIF1)
+@@ -689,7 +819,14 @@
+ 				CGSHandler::g_imageDataOwner = kick->shared ? &kick->shared : nullptr;
+ 				m_kickOffset += m_gif.ProcessMultiplePackets(bytes, size, m_kickOffset, size, directMetadata);
+ 				CGSHandler::g_imageDataOwner = nullptr;
+-				if(m_kickOffset < size) return; //the GS holds a signal: the rest goes later
++				if(m_kickOffset < size)
++				{
++					g_asyncStats.signalHolds.fetch_add(1, std::memory_order_relaxed);
++					g_asyncStats.signalHolds.fetch_add(1, std::memory_order_relaxed);
++			//The GS holds a signal: queued GIF DMA data may pass (it went to the GIF at once before)
++					if((m_gif.GetActivePath() == 0) && !m_gif.IsPath3Masked() && BringPathForward(3)) continue;
++					return;
++				}
+ 			}
+ 			m_kickOffset = 0;
+ 			std::lock_guard<std::mutex> lock(m_kickMutex);
+@@ -735,7 +872,12 @@
+ 			m_kickOffset += consumed;
+ 			if(m_gif.GetActivePath() == 0) break;
+ 		}
+-		if(refused && (m_kickOffset < size)) return; //the GS holds a signal: the rest goes later
++		if(refused && (m_kickOffset < size))
++		{
++			//The GS holds a signal: queued GIF DMA data may pass (it went to the GIF at once before)
++			if((m_gif.GetActivePath() == 0) && !m_gif.IsPath3Masked() && BringPathForward(3)) continue;
++			return;
++		}
+ 		m_kickOffset = 0;
+ 		std::lock_guard<std::mutex> lock(m_kickMutex);
+ 		m_pendingKicks.pop_front();
+@@ -1117,3 +1259,36 @@
+ 	SaveMiniState();
+ #endif
+ }
++
++void CVpu::DescribeKicks(char* out, size_t size)
++{
++	std::lock_guard<std::mutex> lock(m_kickMutex);
++	int n = std::snprintf(out, size, "kicks %u outstanding %u offset %u activePath %u masked %d queued %u stalled %d overflow %u inflush %d:", static_cast<uint32>(m_pendingKicks.size()), m_path3Outstanding, m_kickOffset,
++	                      m_gif.GetActivePath(), m_gif.IsPath3Masked() ? 1 : 0, m_asyncQueued.load(), m_asyncStalled.load() ? 1 : 0, static_cast<uint32>(m_asyncQueue.size()), m_inKickFlush ? 1 : 0);
++	for(size_t i = 0; (i < m_pendingKicks.size()) && (i < 12) && (n > 0) && (size_t(n) < size); i++)
++	{
++		const auto& k = m_pendingKicks[i];
++		n += std::snprintf(out + n, size - n, " [p%u m%d c%d s%d %u]", k.path, k.mask, k.custom ? 1 : 0, k.shared ? 1 : 0, static_cast<uint32>(k.shared ? k.shared->size() : k.packet.size()));
++	}
++}
++
++void CVpu::WaitPath3Delivered()
++{
++	if(!m_path3Outstanding) return;
++	EmuProfile::CScope profileScope(EmuProfile::SECTION_VU1_SYNC);
++	auto start = std::chrono::steady_clock::now();
++	for(uint32 spins = 0;; spins++)
++	{
++		FlushPendingXgKicks();
++		if(!m_path3Outstanding) break;
++		if(m_asyncStalled.load(std::memory_order_acquire)) break; //VIF1 waits for the EE
++		if(IsAsyncQuiet() && IsWorkerIdle())
++		{
++			//Everything is with the EE thread: the GIF refuses the next kick (a signal or the mask)
++			FlushPendingXgKicks();
++			break;
++		}
++		if((spins & 63) == 63) std::this_thread::yield();
++	}
++	g_asyncStats.path3IdleWaitUs.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count(), std::memory_order_relaxed);
++}
+--- a/Source/ee/Ee_SubSystem.h
++++ b/Source/ee/Ee_SubSystem.h
+@@ -30,6 +30,7 @@
+ 		void Reset(uint32);
+ 		int ExecuteCpu(int);
+ 		bool IsCpuIdle() const;
++		void WaitVu1WhileIdle();
+ 		//ExecuteCpu handles kernel calls and interrupt checks and goes on with its quota
+ 		//instead of returning after each one (on by default)
+ 		static inline bool g_stayInSlice = true;
+--- a/Source/ee/Ee_SubSystem.cpp
++++ b/Source/ee/Ee_SubSystem.cpp
+@@ -160,11 +160,39 @@
+ 	m_dmac.SetChannelTransferFunction(CDMAC::CHANNEL_ID_GIF,
+ 	                                  [this](uint32 address, uint32 qwc, uint32 direction, bool tagIncluded) {
+ 		                                  //PATH1 packets kicked by a threaded VU1 come first
++		                                  if(m_vpu1->IsAsync() && CVpu::g_asyncPath3Sync && CVpu::g_asyncPath3Queue)
++		                                  {
++			                                  //Asynchronous VIF1: the data is queued (copied as a DMA reads it) and goes to the GIF
++			                                  //after the VIF1 work queued before it. The transfer stays in progress until then
++			                                  //(as GIF DMA waiting for PATH1 and PATH2): the EE runs on meanwhile
++			                                  bool inFlight = (m_vpu1->m_path3InFlightAddress == address) && (m_vpu1->m_path3InFlightQwc == qwc);
++			                                  if(!inFlight && (!m_vpu1->IsAsyncQuiet() || m_vpu1->HasPath3Outstanding()))
++			                                  {
++				                                  bool spr = (address & 0x80000000) != 0;
++				                                  uint8* memory = spr ? m_spr : m_ram;
++				                                  uint32 memorySize = spr ? PS2::EE_SPR_SIZE : PS2::EE_RAM_SIZE;
++				                                  uint32 start = (address & (memorySize - 1)) + (tagIncluded ? 0x10 : 0);
++				                                  uint32 end = (address & (memorySize - 1)) + qwc * 0x10;
++				                                  if((end <= memorySize) && (end > start)) m_vpu1->QueuePath3Data(memory + start, end - start);
++				                                  m_vpu1->m_path3InFlightAddress = address;
++				                                  m_vpu1->m_path3InFlightQwc = qwc;
++				                                  m_vpu1->m_path3InFlightStart = std::chrono::steady_clock::now();
++				                                  inFlight = true;
++			                                  }
++			                                  if(inFlight)
++			                                  {
++				                                  m_vpu1->FlushPendingXgKicks();
++				                                  if(m_vpu1->HasPath3Outstanding()) return 0u;
++				                                  m_vpu1->m_path3InFlightAddress = ~0u;
++				                                  CVpu::g_asyncStats.path3InFlightUs.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - m_vpu1->m_path3InFlightStart).count(), std::memory_order_relaxed);
++				                                  return qwc;
++			                                  }
++		                                  }
+ 		                                  if(m_vpu1->IsAsync() && CVpu::g_asyncPath3Sync && !m_vpu1->IsAsyncQuiet())
+ 		                                  {
+ 			                                  //Asynchronous VIF1: the VIF1 work queued before this goes first
+ 			                                  CVpu::g_asyncStats.path3Syncs.fetch_add(1, std::memory_order_relaxed);
+-			                                  m_vpu1->Sync();
++			                                  m_vpu1->Sync(1);
+ 		                                  }
+ 		                                  m_vpu1->FlushPendingXgKicks();
+ 		                                  return m_gif.ReceiveDMA(address, qwc, direction, tagIncluded);
+@@ -356,7 +384,7 @@
+ 		//in emulated time, as if the program took no emulated time (as without the thread).
+ 		//Otherwise the game sees its frames take far longer: Resident Evil 4 drew 77 frames
+ 		//in 900 vblanks with the thread, 393 without.
+-		m_vpu1->Sync();
++		m_vpu1->Sync(2);
+ 	}
+ 	if(vif1Async || m_vpu1->IsVuReady() || (m_vpu1->IsVuRunning() && !m_vpu1->GetVif().IsWaitingForProgramEnd()))
+ 	{
+@@ -768,7 +796,7 @@
+ 		bool validAddress = (nData & 0x7) == 0;
+ 		if(validAddress)
+ 		{
+-			m_vpu1->Sync();
++			m_vpu1->Sync(3);
+ 			m_vpu1->ExecuteMicroProgram(nData);
+ 		}
+ 	}
+@@ -859,7 +887,7 @@
+ 
+ uint32 CSubSystem::Vu1MicroMemWriteHandler(uint32 address, uint32 value)
+ {
+-	m_vpu1->Sync();
++	m_vpu1->Sync(4);
+ 	uint32 baseAddress = (address - PS2::MICROMEM1ADDR) & ~0x03;
+ 	*reinterpret_cast<uint32*>(m_microMem1 + baseAddress) = value;
+ 	m_vpu1->InvalidateMicroProgram(baseAddress, baseAddress + 4);
+@@ -1069,3 +1097,12 @@
+ 
+ 	strcpy(reinterpret_cast<char*>(m_fakeIopRam + 0xC00), "sio2man");
+ }
++
++void CSubSystem::WaitVu1WhileIdle()
++{
++	//The EE waits (a DMA, an interrupt) with GIF DMA data queued behind VU1 work: emulated time stays
++	//while VU1 gets there, as when the transfer waited for that work (vu1_async_path3_queue)
++	if(!m_vpu1->IsAsync() || !m_vpu1->HasPath3Outstanding()) return;
++	m_vpu1->WaitPath3Delivered();
++	m_dmac.ResumeDMA2();
++}
+--- a/Source/ee/GIF.h
++++ b/Source/ee/GIF.h
+@@ -65,6 +65,10 @@
+ 
+ 	uint32 GetActivePath() const;
+ 	void SetPath3Masked(bool);
++	bool IsPath3Masked() const
++	{
++		return m_path3Masked;
++	}
+ 
+ 	void LoadState(Framework::CZipArchiveReader&);
+ 	void SaveState(Framework::CZipArchiveWriter&);
+--- a/Source/PS2VM.cpp
++++ b/Source/PS2VM.cpp
+@@ -761,6 +761,7 @@
+ 		if(hleIdle) EmuProfile::g_idleTriggers[EmuProfile::IDLE_HLE_POLL].fetch_add(1, std::memory_order_relaxed);
+ 		if(hleIdle || m_ee->IsCpuIdle())
+ 		{
++			m_ee->WaitVu1WhileIdle();
+ 			m_cpuUtilisation.eeIdleTicks += (m_eeExecutionTicks - executed);
+ 			executed = m_eeExecutionTicks;
+ 		}

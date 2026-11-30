@@ -411,6 +411,7 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--no-vu1-async")) CVpu::g_asyncVif1 = false;
 		else if(!std::strcmp(argv[i], "--no-vu1-async-while-running")) CVpu::g_asyncWhileRunning = false; //queued VIF1 data waits for a running program to end
 		else if(!std::strcmp(argv[i], "--vu1-async-no-p3sync")) CVpu::g_asyncPath3Sync = false; //PATH3 does not wait for queued VIF1 work
+		else if(!std::strcmp(argv[i], "--vu1-async-no-p3queue")) CVpu::g_asyncPath3Queue = false; //PATH3 waits for queued VIF1 work instead of queueing after it
 #ifdef VITAPS2_HAS_GL
 		else if(!std::strcmp(argv[i], "--re4-skip-dof") && (i + 1 < argc)) CGSH_Hardware::g_re4SkipDof = std::strtoul(argv[++i], nullptr, 0);
 		else if(!std::strcmp(argv[i], "--gs-shaders")) CGSH_Hardware::g_shaderBatches = true; //batch program (gs_shaders, the default)
@@ -708,6 +709,11 @@ int main(int argc, char** argv)
 				std::printf("VIF1 STAT %08X CODE %08X NUM %u TOP %X ITOP %X\n", vif1.GetRegister(0x10003C00), vif1.GetRegister(0x10003C80),
 				            vif1.GetRegister(0x10003C60), vif1.GetRegister(0x10003CE0), vif1.GetRegister(0x10003CD0));
 			std::printf("GIF STAT %08X active path %u\n", ee.m_gif.GetRegister(0x10003020), ee.m_gif.GetActivePath());
+			{
+				static char kicks[1024];
+				ee.m_vpu1->DescribeKicks(kicks, sizeof(kicks));
+				std::printf("%s\n", kicks);
+			}
 			std::printf("VU1 ready %d running %d threaded %d start %04X pc %04X\n", ee.m_vpu1->IsVuReady() ? 1 : 0, ee.m_vpu1->IsVuRunning() ? 1 : 0,
 			            ee.m_vpu1->IsThreaded() ? 1 : 0, ee.m_vpu1->GetProgramStart(), ee.m_vpu1->GetCurrentPc());
 			if(!ramDumpPath.empty())
