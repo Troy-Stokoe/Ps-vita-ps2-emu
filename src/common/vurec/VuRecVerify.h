@@ -29,6 +29,13 @@ namespace VuRec
 	extern bool g_chaining;
 	//Loops of blocks compiled as one function (VuRecRegion; setting vurec_regions)
 	extern bool g_regions;
+	//Observable exactness (VuRecFlags): MAC flag updates nothing can read are not done (vurec_mac_liveness, on);
+	//no sticky flag work while micro memory has no status reader (vurec_sticky_dead, off: a program
+	//uploaded later could read sticky flags set before)
+	extern bool g_macLiveness;
+	extern bool g_stickyDead;
+	//Verify: VuRec's state carried from block to block, observables compared (flag internals may differ)
+	extern bool g_lockstep;
 	//Run mode: time spent in VuRec's code measured (setting vurec_time; costs a clock read per call)
 	extern bool g_timeRuns;
 	//Run mode: block executions before chaining and regions (the successor profile is taken meanwhile)

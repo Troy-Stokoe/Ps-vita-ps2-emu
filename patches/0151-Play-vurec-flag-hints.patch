@@ -1,0 +1,66 @@
+diff --git a/Source/ee/VuBasicBlock.h b/Source/ee/VuBasicBlock.h
+--- a/Source/ee/VuBasicBlock.h
++++ b/Source/ee/VuBasicBlock.h
+@@ -31,7 +31,10 @@
+ 	//off (the code generator crashed on RE4's loop with it on)
+ 	static inline bool g_promoteLoopVectors = false;
+ 	//Measuring only (vu_arm_dump --flags-dead-outside): no MAC flag result is taken as read after the block
+-	static inline bool g_flagsDeadOutside = false;
++	//Per thread (VU0 blocks compile on the EE thread, VU1 ones on its own): VuRec sets these
++	//while it captures a block (src/common/vurec/VuRecFlags.cpp proved them)
++	static inline thread_local bool g_flagsDeadOutside = false;
++	static inline thread_local bool g_skipSticky = false; //no sticky flag work at all (COMPILEHINT_SKIP_STICKY)
+ 	static inline uint64 g_loopVariants = 0;
+ 
+ protected:
+diff --git a/Source/ee/VuBasicBlock.cpp b/Source/ee/VuBasicBlock.cpp
+--- a/Source/ee/VuBasicBlock.cpp
++++ b/Source/ee/VuBasicBlock.cpp
+@@ -48,6 +48,11 @@
+ 
+ 	ComputeSkipFlagsHints(fmacPipelineInfo.stallDelays, hints);
+ 	uint32 stickyFlushIndex = ComputeDeferStickyHints(fmacPipelineInfo.stallDelays, hints);
++	if(g_skipSticky)
++	{
++		stickyFlushIndex = -1;
++		for(auto& hint : hints) hint = (hint & ~VUShared::COMPILEHINT_DEFER_STICKY) | VUShared::COMPILEHINT_SKIP_STICKY;
++	}
+ 
+ 	//Loop copy: a block of 3 pairs or more branching back to its start, linkable (no
+ 	//conditional branch in the last pair's delay slot)
+diff --git a/Source/ee/VUShared.h b/Source/ee/VUShared.h
+--- a/Source/ee/VUShared.h
++++ b/Source/ee/VUShared.h
+@@ -104,6 +104,8 @@
+ 		//Sticky flags are OR'ed into CMIPS::m_vuStickyAccumulator; the block
+ 		//queues them in the sticky pipeline later
+ 		COMPILEHINT_DEFER_STICKY = (1 << 3),
++		//No sticky flag work (nothing can read the status: VuRec decides)
++		COMPILEHINT_SKIP_STICKY = (1 << 4),
+ 	};
+ 
+ 	//Queues the accumulated sticky flags as one sticky pipeline entry
+diff --git a/Source/ee/VUShared.cpp b/Source/ee/VUShared.cpp
+--- a/Source/ee/VUShared.cpp
++++ b/Source/ee/VUShared.cpp
+@@ -275,6 +275,20 @@
+ 
+ void VUShared::TestSZFlags(CMipsJitter* codeGen, uint8 dest, size_t regOffset, uint32 relativePipeTime, uint32 compileHints)
+ {
++	//No sticky flags: the MAC flags only (if used)
++	if(compileHints & COMPILEHINT_SKIP_STICKY)
++	{
++		if(compileHints & COMPILEHINT_SKIP_FMAC_UPDATE) return;
++		codeGen->MD_PushRel(regOffset);
++		codeGen->MD_MakeSignZero();
++		if(dest != 0xF)
++		{
++			codeGen->PushCst((dest << 4) | dest);
++			codeGen->And();
++		}
++		QueueInFlagPipeline(g_pipeInfoMac, codeGen, LATENCY_MAC, relativePipeTime);
++		return;
++	}
+ 	//MAC flags unused and sticky flags deferred: accumulate them in a vector
+ 	//register (no transfer from the vector unit, which stalls on ARM)
+ 	if((compileHints & COMPILEHINT_DEFER_STICKY) && (compileHints & COMPILEHINT_SKIP_FMAC_UPDATE) &&

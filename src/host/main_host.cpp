@@ -361,6 +361,10 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--vu-block-counts")) CMipsExecutor::g_vuBlockCounts = new std::map<const void*, CMipsExecutor::VU_BLOCK_COUNT>(); //vublocks.txt: VU block executions and code (no VU block linking)
 		else if(!std::strcmp(argv[i], "--audio-hash")) g_audioHash = true;
 		else if(!std::strcmp(argv[i], "--vurec-sched") && (i + 1 < argc)) VuRec::g_scheduleMaxLive = static_cast<uint32_t>(std::atoi(argv[++i])); //VuRec scheduler pressure limit (0: off; default 10)
+		else if(!std::strcmp(argv[i], "--vurec-noregions")) VuRec::g_regions = false;
+		else if(!std::strcmp(argv[i], "--vurec-nomac")) VuRec::g_macLiveness = false;
+		else if(!std::strcmp(argv[i], "--vurec-sticky-dead")) VuRec::g_stickyDead = true;
+		else if(!std::strcmp(argv[i], "--vurec-lockstep")) VuRec::g_lockstep = true;
 		else if(!std::strcmp(argv[i], "--vurec-wrap-test")) VuRec::g_wrapTest = true; //pipeTime moved before its wraps at the 1M/2M-th VU1 block (guard test)
 		else if(!std::strcmp(argv[i], "--vurec-opt")) g_vurecOpt = true; //with --vurec-verify: the optimized IR is checked
 		else if(!std::strcmp(argv[i], "--vurec-verify")) g_vurecVerify = true; //VuRec's IR interpreter against the VU JIT, block by block (vurec_verify.txt; run without --mtvu)

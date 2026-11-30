@@ -27,6 +27,7 @@
 #include "VuRecArm.h"
 #include "VuRecSched.h"
 #include "VuRecRegion.h"
+#include "VuRecFlags.h"
 
 using namespace VuRec;
 
@@ -53,7 +54,12 @@ namespace
 		CBasicBlock* block = nullptr;
 		std::unique_ptr<REGION> region;
 		bool regionTried = false;
-		bool stale = false; //its microcode range was cleared since the executor last dispatched it
+		bool stale = false;
+		bool macRead = true;   //its MAC flags may be read after it (VuRecFlags)
+		bool macSkipped = false, stickySkipped = false; //compiled without that flag work
+		bool recheck = false;  //micro code it depends on changed: checked at its next dispatch
+		bool statusReader = true; //a status reader was in micro memory when it was captured
+		std::vector<CODE_RANGE> macRanges; //its microcode range was cleared since the executor last dispatched it
 		std::unique_ptr<CFunction> reference; //debug (VUREC_DEBUG_PROMOTE): optimized without field promotion
 		int promoteLogged = 0;
 		int debugSame = -1; //debug: the last execution's promoted/reference comparison (-1: none)
@@ -83,6 +89,11 @@ namespace
 		std::unordered_map<uint32_t, ENTRY*> byAddress; //the latest entry for a start address
 		int64_t runNs = 0;      //run mode: time in VuRec's code (chains included), clock included
 		uint64_t runCalls = 0;
+		uint64_t macDeadExecutions = 0, noStatusExecutions = 0, recompiles = 0;
+		MIPSSTATE shadow, realAfter; //lockstep: VuRec's state, the real one after the last block
+		bool shadowValid = false;
+		bool statusReaderUnknown = true; //scan micro memory again (it changed)
+		bool statusReaderPresent = true;
 		ENTRY* previous = nullptr;      //run modes: the block dispatched last (successor profile)
 		bool previousContinued = false; //and it left with no exception
 		uint64_t regionsBuilt = 0, regionExecutions = 0, regionsDropped = 0, clears = 0;
@@ -117,6 +128,9 @@ uint32_t VuRec::g_scheduleMaxLive = 6; //measured best on the Vita (0, 6, 10)
 bool VuRec::g_wrapTest = false;
 bool VuRec::g_chaining = true;
 bool VuRec::g_regions = true;
+bool VuRec::g_macLiveness = true;
+bool VuRec::g_stickyDead = false;
+bool VuRec::g_lockstep = false;
 bool VuRec::g_timeRuns = false;
 uint32_t VuRec::g_trainExecutions = 100000;
 
@@ -203,25 +217,37 @@ namespace
 		}
 	}
 
-	ENTRY& EntryFor(CBasicBlock* block)
+	void CompileEntry(ENTRY* entry, CBasicBlock* block)
 	{
-		auto& entry = g_verify.entries[block];
-		if(entry) return *entry;
-		entry = std::make_unique<ENTRY>();
 		auto vuBlock = static_cast<CVuBasicBlock*>(block);
 		std::string error;
+		//Observable exactness (VuRecFlags): flag work nothing can see is not done
+		entry->macRanges.clear();
+		entry->macRead = MacFlagsReadAfter(*g_verify.context, block->GetEndAddress(), entry->macRanges);
+		if(g_verify.statusReaderUnknown)
+		{
+			g_verify.statusReaderPresent = AnyStatusReader(*g_verify.context, 0x4000);
+			g_verify.statusReaderUnknown = false;
+		}
+		entry->statusReader = g_verify.statusReaderPresent;
+		entry->macSkipped = g_macLiveness && !entry->macRead;
+		entry->stickySkipped = g_stickyDead && !entry->statusReader;
+		CVuBasicBlock::g_flagsDeadOutside = entry->macSkipped;
+		CVuBasicBlock::g_skipSticky = entry->stickySkipped;
 		entry->ok = CaptureBlock(*vuBlock, entry->function, error);
+		CVuBasicBlock::g_flagsDeadOutside = false;
+		CVuBasicBlock::g_skipSticky = false;
 		if(!entry->ok)
 		{
 			g_verify.unsupported[error]++;
-			return *entry;
+			return;
 		}
 		ScanFlagReaders();
 		entry->pairs = (entry->function.end - entry->function.begin) / 8 + 1;
 		entry->original = CountInstructions(entry->function);
 		entry->raw = entry->function;
 		entry->block = block;
-		g_verify.byAddress[entry->function.begin] = entry.get();
+		g_verify.byAddress[entry->function.begin] = entry;
 		if(const char* dump = std::getenv("VUREC_DUMP_BLOCK"))
 			if((std::strtoul(dump, nullptr, 16) == entry->function.begin) && (!std::getenv("VUREC_DUMP_END") || (std::strtoul(std::getenv("VUREC_DUMP_END"), nullptr, 16) == entry->function.end)))
 				if(FILE* file = std::fopen("vurec_dump_block.txt", "w"))
@@ -260,7 +286,44 @@ namespace
 		entry->opCounts.assign(static_cast<size_t>(Op::Bail) + 1, 0);
 		for(const auto& b : entry->function.blocks)
 			for(ValueId id : b.insts) entry->opCounts[static_cast<size_t>(entry->function.insts[id].op)]++;
+	}
+
+	ENTRY& EntryFor(CBasicBlock* block)
+	{
+		auto& entry = g_verify.entries[block];
+		if(entry) return *entry;
+		entry = std::make_unique<ENTRY>();
+		CompileEntry(entry.get(), block);
 		return *entry;
+	}
+
+	//Its flag assumptions no longer hold (the micro code it looked at changed): compiled again,
+	//the regions using it dropped (built again later)
+	void Recompile(ENTRY& entry, CBasicBlock* block)
+	{
+		g_verify.recompiles++;
+		g_chainTable[(entry.function.begin >> 3) & (CHAIN_SLOTS - 1)] = 0;
+		for(auto& [b, e] : g_verify.entries)
+		{
+			if(!e->region) continue;
+			bool member = false;
+			for(const ENTRY* m : e->region->members)
+				if(m == &entry) member = true;
+			if(!member) continue;
+			g_chainTable[(e->function.begin >> 3) & (CHAIN_SLOTS - 1)] = 0;
+			e->region.reset();
+			e->regionTried = false;
+		}
+		entry.region.reset();
+		entry.regionTried = false;
+		entry.function = CFunction();
+		entry.raw = CFunction();
+		entry.ok = false;
+		entry.armOk = false;
+		entry.arm.clear();
+		entry.armInfo = ARM_INFO();
+		entry.armFunction.reset();
+		CompileEntry(&entry, block);
 	}
 
 	void WriteSummaryFile()
@@ -353,6 +416,21 @@ namespace
 		//while no member is stale; its entry's slot goes so that it is checked again
 		for(auto& [b, e] : g_verify.entries)
 			if((e->function.begin < end) && (start <= e->function.end)) e->stale = true;
+		//Blocks whose flag assumptions read that code: checked again at their next dispatch
+		g_verify.statusReaderUnknown = true;
+		for(auto& [b, e] : g_verify.entries)
+		{
+			bool depends = e->stickySkipped;
+			for(const auto& r : e->macRanges)
+				if(e->macSkipped && (r.begin < end) && (start < r.end)) depends = true;
+			if(!depends) continue;
+			e->recheck = true;
+			g_chainTable[(e->function.begin >> 3) & (CHAIN_SLOTS - 1)] = 0;
+			for(auto& [b2, e2] : g_verify.entries)
+				if(e2->region)
+					for(const ENTRY* m : e2->region->members)
+						if(m == e.get()) g_chainTable[(e2->function.begin >> 3) & (CHAIN_SLOTS - 1)] = 0;
+		}
 		for(auto& [b, e] : g_verify.entries)
 		{
 			if(!e->region) continue;
@@ -369,6 +447,15 @@ namespace
 			g_verify.entries.clear();
 			g_verify.byAddress.clear();
 		}
+	}
+
+	//State that observable exactness lets differ: the MAC and sticky flag pipelines and their
+	//mirrors (any value a program reads through them shows in VI, VF or nPC)
+	bool IsFlagInternal(size_t offset)
+	{
+		auto in = [&](size_t begin, size_t size) { return (offset >= begin) && (offset < begin + size); };
+		return in(offsetof(MIPSSTATE, pipeMac), sizeof(MIPSSTATE::pipeMac)) || in(offsetof(MIPSSTATE, pipeSticky), sizeof(MIPSSTATE::pipeSticky)) ||
+		       in(offsetof(MIPSSTATE, nCOP2MF), 4) || in(offsetof(MIPSSTATE, nCOP2SF), 4);
 	}
 
 	//The ARM code: 1 when it ran, 0 when it bailed out (nothing written)
@@ -566,6 +653,17 @@ namespace
 		g_verify.executions++;
 		auto& entry = EntryFor(block);
 		entry.stale = false; //dispatched: current at its address
+		if(entry.recheck)
+		{
+			entry.recheck = false;
+			if(g_verify.statusReaderUnknown)
+			{
+				g_verify.statusReaderPresent = AnyStatusReader(*g_verify.context, 0x4000);
+				g_verify.statusReaderUnknown = false;
+			}
+			bool holds = (!entry.macSkipped || RangesUnchanged(*g_verify.context, entry.macRanges)) && (!entry.stickySkipped || !g_verify.statusReaderPresent);
+			if(!holds) Recompile(entry, block);
+		}
 		if(!entry.ok || (UsesArm() && !entry.armOk))
 		{
 			g_verify.notConverted++;
@@ -580,6 +678,8 @@ namespace
 			g_verify.armWeighted += entry.armInfo.instructions;
 		}
 		entry.executions++;
+		if(!entry.macRead) g_verify.macDeadExecutions++;
+		if(!entry.statusReader) g_verify.noStatusExecutions++;
 		//Run modes: the block dispatched before continued to this one (no exception in between)
 		if((g_verify.mode != MODE::VERIFY_INTERP) && (g_verify.mode != MODE::VERIFY_ARM))
 		{
@@ -651,6 +751,17 @@ namespace
 		auto memory = reinterpret_cast<uint8_t*>(context.m_vuMem);
 		MIPSSTATE before = context.m_State;
 		g_verify.memoryBefore.assign(memory, memory + g_verify.memSize);
+		//Lockstep: VuRec goes on from its own state (its flag internals may differ from the JIT's);
+		//what changed outside VU code since the last block comes from the real state
+		size_t stateBytes = offsetof(MIPSSTATE, tlbEntries);
+		if(g_lockstep && g_verify.shadowValid)
+		{
+			auto start = reinterpret_cast<uint8_t*>(&context.m_State);
+			auto shadow = reinterpret_cast<const uint8_t*>(&g_verify.shadow);
+			auto realAfter = reinterpret_cast<const uint8_t*>(&g_verify.realAfter);
+			for(size_t offset = 0; offset < stateBytes; offset += 4)
+				if(std::memcmp(start + offset, realAfter + offset, 4) == 0) std::memcpy(start + offset, shadow + offset, 4);
+		}
 
 		//VuRec first, its kicks only logged
 		std::vector<uint32_t> kicksOther, kicksJit;
@@ -780,7 +891,12 @@ namespace
 		auto b = reinterpret_cast<const uint8_t*>(&context.m_State);
 		for(size_t offset = 0; offset < offsetof(MIPSSTATE, tlbEntries); offset += 4)
 		{
-			if(std::memcmp(a + offset, b + offset, 4) != 0) stateDiffs.push_back(offset);
+			if(std::memcmp(a + offset, b + offset, 4) != 0)
+			{
+				//Lockstep: flag internals nothing reads may differ (observable exactness)
+				if(g_lockstep && IsFlagInternal(offset)) continue;
+				stateDiffs.push_back(offset);
+			}
 		}
 		std::vector<size_t> memoryDiffs;
 		if(std::memcmp(g_verify.memoryOther.data(), memory, g_verify.memSize) != 0)
@@ -800,6 +916,13 @@ namespace
 			if(g_verify.log && (count <= 2) && (g_verify.mismatchBlocks <= 50))
 				LogMismatch(block, entry, before, other, g_verify.memoryOther.data(), stateDiffs, memoryDiffs, kicksOther.size(), kicksJit.size(),
 				            count);
+		}
+		if(g_lockstep)
+		{
+			//VuRec's state goes on; after a difference, from the JIT's (one report, not a cascade)
+			g_verify.shadow = (stateDiffs.empty() && memoryDiffs.empty() && !kicksDiffer) ? other : context.m_State;
+			g_verify.realAfter = context.m_State;
+			g_verify.shadowValid = true;
 		}
 		if(UsesArm() && (g_verify.executions >= g_verify.nextSummary))
 		{
@@ -831,6 +954,9 @@ std::string VuRec::VerifySummary()
 	    << " verified, " << g_verify.ran << " ran, " << g_verify.notConverted << " not converted; " << g_verify.mismatches << " mismatches in "
 	    << g_verify.mismatchBlocks << " blocks\n";
 	for(const auto& [why, n] : g_verify.unsupported) out << "  not converted (" << n << " blocks): " << why << "\n";
+	if(g_verify.executions)
+		out << "  flags: " << 100.0 * g_verify.macDeadExecutions / g_verify.executions << "% of executions in blocks whose MAC flags nothing reads after, "
+		    << 100.0 * g_verify.noStatusExecutions / g_verify.executions << "% with no status reader in micro memory\n";
 	if(g_verify.runCalls)
 		out << "  run: " << g_verify.runNs / 1000000 << " ms in VuRec code over " << g_verify.runCalls << " calls (chains), "
 		    << static_cast<double>(g_verify.runNs) / g_verify.runCalls / 1000.0 << " us a call\n";
@@ -913,7 +1039,8 @@ std::string VuRec::VerifySummary()
 					std::snprintf(line, sizeof(line), " [%04X-%04X]", m->function.begin, m->function.end);
 					out << line;
 				}
-			out << (complete ? " (complete)" : " (incomplete)") << (e.region ? " region" : "") << "\n";
+			out << (complete ? " (complete)" : " (incomplete)") << (e.region ? " region" : "") << (e.macRead ? " mac-read" : " MAC-DEAD")
+			    << (e.statusReader ? " status-reader" : " NO-STATUS-READER") << "\n";
 		}
 		if(all)
 			out << "  successors: " << 100.0 * continued / all << "% of executions continue to another block, " << 100.0 * exited / all
