@@ -130,6 +130,7 @@ bool VuRec::g_chaining = true;
 bool VuRec::g_regions = true;
 bool VuRec::g_macLiveness = true;
 bool VuRec::g_stickyDead = false;
+bool VuRec::g_stickySegments = true;
 bool VuRec::g_lockstep = false;
 bool VuRec::g_timeRuns = false;
 uint32_t VuRec::g_trainExecutions = 100000;
@@ -234,9 +235,11 @@ namespace
 		entry->stickySkipped = g_stickyDead && !entry->statusReader;
 		CVuBasicBlock::g_flagsDeadOutside = entry->macSkipped;
 		CVuBasicBlock::g_skipSticky = entry->stickySkipped;
+		CVuBasicBlock::g_stickySegments = g_stickySegments;
 		entry->ok = CaptureBlock(*vuBlock, entry->function, error);
 		CVuBasicBlock::g_flagsDeadOutside = false;
 		CVuBasicBlock::g_skipSticky = false;
+		CVuBasicBlock::g_stickySegments = false;
 		if(!entry->ok)
 		{
 			g_verify.unsupported[error]++;
@@ -735,7 +738,7 @@ namespace
 			g_verify.previousContinued = context.m_State.nHasException == 0;
 			if(g_verify.executions >= g_verify.nextSummary)
 			{
-				g_verify.nextSummary = g_verify.executions + (1 << 20); //run mode: rarely (it is not free)
+				g_verify.nextSummary = g_verify.executions + (g_timeRuns ? (1 << 16) : (1 << 20)); //run mode: rarely (it is not free)
 				WriteSummaryFile();
 			}
 			return true;

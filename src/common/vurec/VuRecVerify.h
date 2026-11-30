@@ -34,6 +34,8 @@ namespace VuRec
 	//uploaded later could read sticky flags set before)
 	extern bool g_macLiveness;
 	extern bool g_stickyDead;
+	//Sticky flags deferred in groups ending at status readers (exact; vurec_sticky_segments, on)
+	extern bool g_stickySegments;
 	//Verify: VuRec's state carried from block to block, observables compared (flag internals may differ)
 	extern bool g_lockstep;
 	//Run mode: time spent in VuRec's code measured (setting vurec_time; costs a clock read per call)

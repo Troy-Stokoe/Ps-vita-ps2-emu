@@ -1,0 +1,138 @@
+diff --git a/Source/ee/VuBasicBlock.h b/Source/ee/VuBasicBlock.h
+--- a/Source/ee/VuBasicBlock.h
++++ b/Source/ee/VuBasicBlock.h
+@@ -35,6 +35,8 @@
+ 	//while it captures a block (src/common/vurec/VuRecFlags.cpp proved them)
+ 	static inline thread_local bool g_flagsDeadOutside = false;
+ 	static inline thread_local bool g_skipSticky = false; //no sticky flag work at all (COMPILEHINT_SKIP_STICKY)
++	//Sticky flags deferred in groups ending before each status reader or FSSET (VuRec)
++	static inline thread_local bool g_stickySegments = false;
+ 	static inline uint64 g_loopVariants = 0;
+ 
+ protected:
+@@ -77,6 +79,7 @@
+ 	bool CheckIsSpecialIntegerLoop(unsigned int) const;
+ 	void ComputeSkipFlagsHints(const std::vector<uint32>&, std::vector<uint32>&) const;
+ 	uint32 ComputeDeferStickyHints(const std::vector<uint32>&, std::vector<uint32>&) const;
++	std::vector<uint32> ComputeStickySegments(const std::vector<uint32>&, std::vector<uint32>&) const;
+ 	BlockFmacPipelineInfo ComputeFmacStallDelays(uint32, uint32) const;
+ 	static void EmitXgKick(CMipsJitter*);
+ 
+diff --git a/Source/ee/VuBasicBlock.cpp b/Source/ee/VuBasicBlock.cpp
+--- a/Source/ee/VuBasicBlock.cpp
++++ b/Source/ee/VuBasicBlock.cpp
+@@ -1,3 +1,4 @@
++#include <algorithm>
+ #include "VuBasicBlock.h"
+ #include "MA_VU.h"
+ #include "offsetof_def.h"
+@@ -47,10 +48,17 @@
+ 	hints.resize(maxInstructions);
+ 
+ 	ComputeSkipFlagsHints(fmacPipelineInfo.stallDelays, hints);
+-	uint32 stickyFlushIndex = ComputeDeferStickyHints(fmacPipelineInfo.stallDelays, hints);
++	std::vector<uint32> stickyFlushes;
++	if(g_stickySegments && !g_skipSticky)
++		stickyFlushes = ComputeStickySegments(fmacPipelineInfo.stallDelays, hints);
++	else
++	{
++		uint32 single = ComputeDeferStickyHints(fmacPipelineInfo.stallDelays, hints);
++		if(single != -1) stickyFlushes.push_back(single);
++	}
+ 	if(g_skipSticky)
+ 	{
+-		stickyFlushIndex = -1;
++		stickyFlushes.clear();
+ 		for(auto& hint : hints) hint = (hint & ~VUShared::COMPILEHINT_DEFER_STICKY) | VUShared::COMPILEHINT_SKIP_STICKY;
+ 	}
+ 
+@@ -93,7 +101,7 @@
+ 		    EmitXgKick(jitter);
+ 		    hasPendingXgKick = false;
+ 	    };
+-	if(stickyFlushIndex != -1)
++	if(!stickyFlushes.empty())
+ 	{
+ 		jitter->PushCst(0);
+ 		jitter->PullRel(offsetof(CMIPS, m_vuStickyAccumulator));
+@@ -460,9 +468,20 @@
+ 			hasPendingXgKick = true;
+ 		}
+ 
+-		if(instructionIndex == stickyFlushIndex)
++		if(std::find(stickyFlushes.begin(), stickyFlushes.end(), instructionIndex) != stickyFlushes.end())
+ 		{
+ 			VUShared::FlushDeferredSticky(jitter, relativePipeTime);
++			if(stickyFlushes.size() > 1)
++			{
++				//The next group starts empty
++				jitter->PushCst(0);
++				jitter->PullRel(offsetof(CMIPS, m_vuStickyAccumulator));
++				if(jitter->SupportsMdSignZeroAccumulate())
++				{
++					jitter->MD_PushCstExpandW(0U);
++					jitter->MD_PullRel(offsetof(CMIPS, m_vuStickyAccumulator128));
++				}
++			}
+ 		}
+ 
+ 		//Adjust pipeTime
+@@ -753,6 +772,58 @@
+ //Sticky flags are cumulative: when nothing in the block reads or sets the status,
+ //the entries of FMAC instructions that become visible before the block ends can be
+ //merged into one (queued after the last of them). Returns that instruction's index.
++//Sticky flags in groups: each status reader (FSEQ/FSAND/FSOR) sees the FMAC results landed by
++//its time; those form a group queued as one sticky entry at its last FMAC (landing when that
++//one's own entry would: the entries are cumulative, so a reader sees the same value). FSSET
++//resets the pipeline: all pending ones are queued before it. At the end, those landing in the
++//block are a group; those landing after stay one entry each (as without deferral).
++//Returns the flush indices (groups of one are not deferred)
++std::vector<uint32> CVuBasicBlock::ComputeStickySegments(const std::vector<uint32>& fmacStallDelays, std::vector<uint32>& hints) const
++{
++	auto arch = static_cast<CMA_VU*>(m_context.m_pArch);
++	uint32 maxInstructions = static_cast<uint32>(hints.size());
++	uint32 maxPipeTime = maxInstructions;
++	for(const auto& fmacStallDelay : fmacStallDelays)
++		maxPipeTime += fmacStallDelay;
++
++	std::vector<uint32> flushes;
++	std::vector<std::pair<uint32, uint32>> pending; //(instruction, landing pipe time)
++	auto group = [&](auto&& in) {
++		std::vector<uint32> members;
++		for(auto it = pending.begin(); it != pending.end();)
++		{
++			if(in(*it))
++			{
++				members.push_back(it->first);
++				it = pending.erase(it);
++			}
++			else
++				++it;
++		}
++		if(members.size() < 2) return; //alone: its own entry, as without deferral
++		for(auto index : members) hints[index] |= VUShared::COMPILEHINT_DEFER_STICKY;
++		flushes.push_back(members.back());
++	};
++	uint32 relativePipeTime = 0;
++	for(uint32 address = m_begin; address <= m_end; address += 8)
++	{
++		uint32 instructionIndex = (address - m_begin) / 8;
++		uint32 opcodeLo = m_context.m_pMemoryMap->GetInstruction(address + 0);
++		uint32 opcodeHi = m_context.m_pMemoryMap->GetInstruction(address + 4);
++		relativePipeTime += fmacStallDelays[instructionIndex];
++		uint32 loOp = (opcodeLo >> 25) & 0x7F;
++		bool loi = (opcodeHi & 0x80000000) != 0;
++		if(!loi && (loOp == 0x15)) group([](const auto&) { return true; });                                      //FSSET
++		else if(!loi && ((loOp == 0x14) || (loOp == 0x16) || (loOp == 0x17))) group([&](const auto& p) { return p.second <= relativePipeTime; }); //a reader
++		auto hiOps = arch->GetAffectedOperands(&m_context, address + 4, opcodeHi);
++		if(hiOps.writeMACflags) pending.push_back({instructionIndex, relativePipeTime + VUShared::LATENCY_MAC});
++		relativePipeTime++;
++	}
++	group([&](const auto& p) { return p.second < maxPipeTime; });
++	std::sort(flushes.begin(), flushes.end());
++	return flushes;
++}
++
+ uint32 CVuBasicBlock::ComputeDeferStickyHints(const std::vector<uint32>& fmacStallDelays, std::vector<uint32>& hints) const
+ {
+ 	static const bool disabled = (getenv("PLAY_NO_VU_STICKY_DEFER") != nullptr);
