@@ -104,25 +104,6 @@ namespace Gpu
 		TriangleFan,
 	};
 
-	//How the fragment color is made (the GS TEX0 TFX/TCC with the renderer's conventions: vertex color
-	//and alpha are the GS values / 128, so 1.0 = 0x80, as the fixed-function path used them)
-	enum class TextureFunction : uint8_t
-	{
-		None,      //untextured: vertex color
-		Modulate,  //rgb = tex * color * 2 (GS MODULATE)
-		Decal,     //rgb = tex
-		Highlight, //rgb = tex * color * 2 + color.a (GS HIGHLIGHT)
-		Highlight2,
-	};
-
-	enum class AlphaSource : uint8_t
-	{
-		Vertex,       //color.a * 2
-		Texture,      //tex.a (TCC=1, DECAL)
-		TextureTimesVertex, //tex.a * color.a * 2 (TCC=1, MODULATE)
-		Constant,     //DRAW_STATE::alphaConstant (FIX through alpha)
-	};
-
 	struct BLEND
 	{
 		bool enabled = false;
@@ -142,30 +123,41 @@ namespace Gpu
 	{
 		bool enabled = false;
 		Compare func = Compare::Always;
-		float reference = 0; //in the fragment alpha's scale (see AlphaSource)
+		float reference = 0; //against the fragment alpha (0..1, as DRAW_STATE makes it)
 	};
 
-	//Everything about a generic batch draw besides its vertices (the renderer's ApplyState result)
+	//Everything about a generic batch draw besides its vertices (the renderer's ApplyState result).
+	//The fragment, as the fixed-function path makes it (GS colors: 0x80 = 1.0; every step saturates to 0..1):
+	//  rgb   = textured ? (decal ? tex.rgb : tex.rgb * color.rgb * 2) : color.rgb
+	//  alpha = fixAlpha ? fixValue
+	//        : (textured && textureAlpha && !decal) ? tex.a * color.a * (textureAlphaDoubled ? 2 : 4)
+	//        : (textured && textureAlpha) ? tex.a * (textureAlphaDoubled ? 1 : 2)
+	//        : color.a * 2
+	//  fog:  rgb = rgb * f + fogColor * (1 - f), f = fog factor of the vertex (BATCH_VERTEX::fogS, 0..1)
+	//  then the alpha test (fragment alpha against alphaTest.reference), then blending
 	struct DRAW_STATE
 	{
-		TextureFunction textureFunction = TextureFunction::None;
-		AlphaSource alphaSource = AlphaSource::Vertex;
-		float alphaConstant = 0;       //AlphaSource::Constant
-		float alphaScale = 1.0f;       //texture alpha scale (TEXA expansion)
+		bool textured = false;
+		bool decal = false;               //TFX DECAL (else MODULATE)
+		bool textureAlpha = false;        //TCC
+		bool textureAlphaDoubled = false; //texture alpha already expanded (0x80 -> 0xFF)
+		bool fixAlpha = false;            //alpha = fixValue (blend FIX carried in the fragment alpha)
+		float fixValue = 0;
 		Texture texture = 0;
 		SAMPLER sampler;
 		bool fog = false;
-		uint32_t fogColor = 0;         //0x00BBGGRR
+		uint32_t fogColor = 0; //0x00BBGGRR
 		ALPHA_TEST alphaTest;
 		DEPTH depth;
 		BLEND blend;
 		bool colorMask[4] = {true, true, true, true};
 		bool scissor = false;
-		int32_t scissorX = 0, scissorY = 0, scissorWidth = 0, scissorHeight = 0;
+		int32_t scissorX = 0, scissorY = 0, scissorWidth = 0, scissorHeight = 0; //GL convention: from the bottom-left
 	};
 
-	//The renderer's batch vertex (GSH_Hardware BATCH_VERTEX): position x, y, z, w (pixels, depth 0..1),
-	//color bytes r, g, b, a, texture s, t (normalised), fog factor (0 fogged .. 1 clear)
+	//The renderer's batch vertex (GSH_Hardware BATCH_VERTEX): position x, y, z, w in clip space (already
+	//projected; w = 1/q for perspective textures), color bytes r, g, b, a (0x80 = 1.0), texture s, t
+	//(normalised), fog: fogS = the fog factor (0 fogged .. 1 clear, (fog + 0.5) / 256), fogT unused
 	struct BATCH_VERTEX
 	{
 		float x, y, z, w;
@@ -281,6 +273,8 @@ namespace Gpu
 
 		//---- Textures
 		virtual Texture CreateTexture(uint32_t width, uint32_t height, TextureFormat, const void* pixels) = 0;
+		//New storage for a texture (size and contents; pixels may be nullptr: undefined contents)
+		virtual void SetTextureImage(Texture, uint32_t width, uint32_t height, const void* pixels) = 0;
 		virtual void UpdateTexture(Texture, uint32_t x, uint32_t y, uint32_t width, uint32_t height, const void* pixels, uint32_t strideBytes) = 0;
 		virtual void DestroyTexture(Texture) = 0;
 		//The texels in memory (row stride in bytes), when the CPU can reach them (nullptr: not possible);
@@ -328,5 +322,6 @@ namespace Gpu
 	std::unique_ptr<CDevice> Create(Backend);
 	//The device the renderer and UI use (set at start-up)
 	CDevice& Device();
+	bool HasDevice();
 	void SetDevice(CDevice*);
 }

@@ -24,6 +24,9 @@
 #include <vector>
 #include "GSH_Primitives.h"
 #include "GpuGl.h"
+#include "Gpu.h"
+#include "GpuGlDevice.h"
+#include <unordered_map>
 #include "TextureCache.h"
 
 class CGSH_Hardware : public CGSH_Primitives
@@ -463,6 +466,7 @@ private:
 		uint32 fbw = 0;  //units of 64 pixels
 		uint32 psm = 0;
 		uint32 width = 0, height = 0;
+		Gpu::Target gpuTarget = 0; //the device's target (color texture and depth); the GL names below are its, GL backend
 		GLuint framebuffer = 0;
 		GLuint colorTexture = 0;
 		GLuint depthBuffer = 0;
@@ -795,6 +799,7 @@ private:
 		uint32 width, height;
 		GLuint framebuffer, colorTexture, depthBuffer;
 		uint32 releasedFrame = 0; //m_frameNumber when it went into the pool
+		Gpu::Target gpuTarget = 0;
 	};
 	void DeletePooledTarget(const POOLED_TARGET&);
 	enum { TARGET_POOL_SIZE = 12 };
@@ -929,6 +934,19 @@ private:
 	const TARGET* m_lastDisplayedTarget = nullptr;
 	uint32 m_lastDisplayedBatches = 0;
 	GLenum m_batchMode = GL_TRIANGLES;
+	//GPU API (docs/GXM_RENDERER.md): generic batches go through Gpu::CDevice::DrawBatch with this state
+	//(filled by ApplyState), the texture unit 0 binding and its sampler tracked by BindTex/TexParam
+	Gpu::DRAW_STATE m_drawState;
+	std::unique_ptr<Gpu::CDevice> m_ownedDevice;
+	GLenum m_activeUnit = GL_TEXTURE0;
+	GLuint m_unit0Texture = 0;
+	std::unordered_map<GLuint, Gpu::SAMPLER> m_samplers;
+	GLenum m_blendEquation = GL_FUNC_ADD, m_blendSrc = GL_ONE, m_blendDst = GL_ZERO;
+	Gpu::CDevice& Dev();
+	void ActiveUnit(GLenum unit);
+	void BindTex(GLuint texture);
+	void TexParam(GLenum parameter, GLint value);
+	void FillDrawState();
 	std::vector<BATCH_VERTEX> m_batch;
 	// Batch program, triangle batches: indices into m_batch (strip triangles share vertices)
 	std::vector<uint16> m_batchIndices;
