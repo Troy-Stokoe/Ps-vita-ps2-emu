@@ -28,6 +28,7 @@
 #include "vurec/VuRecOpt.h"
 #include "vurec/VuRecArm.h"
 #include "vurec/VuRecRegion.h"
+#include "eerec/EeRecRun.h"
 
 namespace
 {
@@ -52,6 +53,7 @@ int main(int argc, char** argv)
 	unsigned int print = 0;
 	bool verbose = false;
 	bool dumpIr = false;
+	bool trace = false;
 	std::string armDir;
 	std::vector<std::pair<uint32, double>> addresses;
 	for(int i = 2; i < argc; i++)
@@ -60,6 +62,7 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--vu0-macro-flags")) CCOP_VU::g_macroFlagRuns = true;
 		else if(!std::strcmp(argv[i], "--verbose")) verbose = true;
 		else if(!std::strcmp(argv[i], "--ir")) dumpIr = true;
+		else if(!std::strcmp(argv[i], "--trace")) trace = true; //the trace EeRec builds at each address
 		else if(!std::strcmp(argv[i], "--arm-out") && (i + 1 < argc)) armDir = argv[++i];
 		else if(!std::strcmp(argv[i], "--no-vu0-macro-flags")) CCOP_VU::g_macroFlagRuns = false;
 		else
@@ -109,6 +112,11 @@ int main(int argc, char** argv)
 	Jitter::CCodeGen_AArch32::SetExceptionPoison(offsetof(CMIPS, m_State.nHasException));
 	CBasicBlock::EnableMemoryExceptionPoison(true);
 
+	if(trace)
+	{
+		for(auto [start, weight] : addresses) std::fputs(EeRec::DebugTrace(ee, start & ~3U, dumpIr).c_str(), stdout);
+		return 0;
+	}
 	std::map<std::string, double> ops, symbols, failures, armRefused;
 	double armWeighted = 0, armGuestWeighted = 0, armWeight = 0;
 	VuRec::OPT_STATS optStats;

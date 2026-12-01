@@ -1032,6 +1032,7 @@ namespace
 
 		void PromoteFields(OPT_STATS& stats)
 		{
+			if(g_noPromote) return;
 			if(!HasBackEdge() && !g_promoteStraight) return;
 			//The entry block must have no predecessor: a fresh one before it if needed
 			{
@@ -1745,6 +1746,7 @@ namespace
 
 bool VuRec::g_promoteFields = true;
 thread_local bool VuRec::g_promoteStraight = false;
+thread_local bool VuRec::g_noPromote = false;
 bool VuRec::g_splitSticky = false;
 
 std::string VuRec::CheckSsa(const CFunction& f)

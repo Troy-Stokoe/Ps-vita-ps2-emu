@@ -4,6 +4,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <condition_variable>
+#include <deque>
+#include <thread>
 #include <map>
 #include <set>
 #include <memory>
@@ -29,6 +32,7 @@
 bool EeRec::g_regions = true;
 bool EeRec::g_singles = true;
 uint32_t EeRec::g_maxMembers = 8;
+bool EeRec::g_promote = false;
 
 namespace
 {
@@ -77,9 +81,11 @@ namespace
 			if(g_run.mode == EeRec::RUN_MODE::VERIFY) m_reference = m_ir;
 			g_run.irCaptured += VuRec::CountInstructions(m_ir);
 			//Fields as SSA values across the whole trace, stored where it leaves
-			VuRec::g_promoteStraight = true;
+			VuRec::g_promoteStraight = EeRec::g_promote;
+			VuRec::g_noPromote = !EeRec::g_promote;
 			VuRec::Optimize(m_ir, g_run.optStats);
 			VuRec::g_promoteStraight = false;
+			VuRec::g_noPromote = false;
 			g_run.irOptimized += VuRec::CountInstructions(m_ir);
 			std::vector<uint8_t> code;
 			VuRec::ARM_INFO info;
@@ -112,6 +118,14 @@ namespace
 			MakeStub();
 			if(g_run.mode != EeRec::RUN_MODE::VERIFY) m_ir = VuRec::CFunction(); //kept for checking only
 			return true;
+		}
+
+		//Code compiled elsewhere (the background compiler) installed: the JIT chain function and its link slots
+		void Install(const std::vector<uint8_t>& code, const VuRec::ARM_INFO& info)
+		{
+			SetNativeCode(code.data(), code.size(), info.chainEntry);
+			if(info.linkSlots[0] >= 0) SetLinkSlot(LINK_SLOT_NEXT, static_cast<uint32>(info.linkSlots[0]), info.linkSlotDefaults[0]);
+			if(info.linkSlots[1] >= 0) SetLinkSlot(LINK_SLOT_BRANCH, static_cast<uint32>(info.linkSlots[1]), info.linkSlotDefaults[1]);
 		}
 
 		void Execute() override
@@ -311,20 +325,44 @@ namespace
 		return true;
 	}
 
-	BasicBlockPtr Build(CMIPS& context, uint32 address, const std::function<bool(uint32)>& excluded, std::vector<Tier2::RANGE>& ranges)
+	//Successors of a block (constant exits after the optimizer), by start and code: blocks are members
+	//of many traces, the optimizer runs once for each
+	struct SUCCESSORS
 	{
-		//The trace: blocks reached from the start through exits to constant addresses (both ways of
-		//branches, calls) and the return sites of calls, breadth first, code that has run only
-		std::vector<VuRec::CFunction> members;
+		std::vector<uint32_t> code;
+		std::vector<uint32_t> targets;
+	};
+	std::map<uint32, SUCCESSORS> g_successors;
+
+	const std::vector<uint32_t>& Successors(CMIPS& context, uint32 begin, uint32 end, const VuRec::CFunction& f)
+	{
+		std::vector<uint32_t> code;
+		for(uint32 a = begin; a <= end; a += 4) code.push_back(context.m_pMemoryMap->GetInstruction(a));
+		auto& entry = g_successors[begin];
+		if(!entry.code.empty() && (entry.code == code)) return entry.targets;
+		VuRec::CFunction analysed = f;
+		VuRec::OPT_STATS ignored;
+		VuRec::Optimize(analysed, ignored);
+		bool complete = false;
+		entry.targets = VuRec::StaticSuccessors(analysed, complete, 0xFFFFFFFF);
+		entry.code = std::move(code);
+		return entry.targets;
+	}
+
+	//The trace: blocks reached from the start through exits to constant addresses (both ways of
+	//branches, calls) and the return sites of calls, breadth first, code that has run only
+	bool GatherMembers(CMIPS& context, uint32 address, const std::function<bool(uint32)>& excluded, std::vector<VuRec::CFunction>& members,
+	                   std::vector<Tier2::RANGE>& ranges, uint32& firstEnd, uint32& firstBranch, uint32& instructions)
+	{
 		std::vector<uint32> work{address};
 		std::set<uint32> seen{address};
-		uint32 instructions = 0;
-		uint32 firstEnd = 0, firstBranch = MIPS_INVALID_PC;
-		std::string error;
+		instructions = 0;
+		firstEnd = 0;
+		firstBranch = MIPS_INVALID_PC;
 		for(size_t next = 0; (next < work.size()) && (members.size() < EeRec::g_maxMembers) && (instructions < 192); next++)
 		{
 			uint32 pc = work[next];
-			if((pc != address) && excluded(pc)) continue;
+			if((pc != address) && ((pc & 3) || (pc < 0x100000) || excluded(pc))) continue;
 			uint32 branch = MIPS_INVALID_PC;
 			uint32 end = BlockEnd(context, pc, branch);
 			VuRec::CFunction f;
@@ -334,7 +372,7 @@ namespace
 				if(pc == address)
 				{
 					g_run.failed[why]++;
-					return nullptr;
+					return false;
 				}
 				continue;
 			}
@@ -347,17 +385,22 @@ namespace
 			ranges.push_back({pc, end});
 			if(EeRec::g_regions)
 			{
-				VuRec::CFunction analysed = f;
-				VuRec::OPT_STATS ignored;
-				VuRec::Optimize(analysed, ignored);
-				bool complete = false;
-				auto successors = VuRec::StaticSuccessors(analysed, complete, 0xFFFFFFFF);
-				//A call comes back after its delay slot
-				if(branch != MIPS_INVALID_PC)
+				//Successors from the block's branch: its static target, the fall-through of conditional
+				//branches, the return site of calls (jr: none)
+				std::vector<uint32> successors;
+				if(branch == MIPS_INVALID_PC)
+				{
+					successors.push_back(end + 4);
+				}
+				else
 				{
 					uint32 opcode = context.m_pMemoryMap->GetInstruction(branch);
-					bool call = ((opcode >> 26) == 0x03) || (((opcode >> 26) == 0x00) && ((opcode & 0x3F) == 0x09));
-					if(call) successors.push_back(branch + 8);
+					uint32 primary = opcode >> 26, funct = opcode & 0x3F;
+					uint32 target = context.m_pArch->GetInstructionEffectiveAddress(&context, branch, opcode);
+					bool jump = (primary == 0x02) || (primary == 0x03) || ((primary == 0x00) && ((funct == 0x08) || (funct == 0x09)));
+					bool call = (primary == 0x03) || ((primary == 0x00) && (funct == 0x09));
+					if(target != MIPS_INVALID_PC) successors.push_back(target);
+					if(!jump || call) successors.push_back(branch + 8);
 				}
 				for(uint32 s : successors)
 				{
@@ -366,6 +409,175 @@ namespace
 			}
 			members.push_back(std::move(f));
 		}
+		return true;
+	}
+
+	//Background compilation (run mode): the EE thread captures the members, a worker stitches, optimizes
+	//and compiles them, then asks the executor for the address again; the block is installed then
+	struct JOB
+	{
+		uint32 address = 0, firstEnd = 0, linkNext = 0, linkBranch = 0, instructions = 0;
+		std::vector<VuRec::CFunction> members;
+		std::vector<Tier2::RANGE> ranges;
+		std::vector<uint32> code; //the members' guest code when captured (installed only if unchanged)
+		bool ok = false;
+		std::string error;
+		std::vector<uint8_t> arm;
+		VuRec::ARM_INFO info;
+		size_t irCaptured = 0, irOptimized = 0;
+	};
+
+	struct COMPILER
+	{
+		std::mutex mutex;
+		std::condition_variable wake;
+		std::deque<std::unique_ptr<JOB>> queue;
+		std::map<uint32, std::unique_ptr<JOB>> done;
+		std::set<uint32> inFlight;
+		std::thread thread;
+		CMIPS* context = nullptr;
+		bool started = false;
+	} g_compiler;
+
+	std::vector<uint32> GuestCode(CMIPS& context, const std::vector<Tier2::RANGE>& ranges)
+	{
+		std::vector<uint32> code;
+		for(const auto& r : ranges)
+			for(uint32 a = r.begin; a <= r.end; a += 4) code.push_back(context.m_pMemoryMap->GetInstruction(a));
+		return code;
+	}
+
+	void CompileJob(JOB& job)
+	{
+		std::vector<const VuRec::CFunction*> pointers;
+		for(const auto& m : job.members) pointers.push_back(&m);
+		VuRec::CFunction f = (job.members.size() == 1) ? job.members[0] : VuRec::StitchRegion(pointers, 0xFFFFFFFF);
+		job.members.clear();
+		job.irCaptured = VuRec::CountInstructions(f);
+		VuRec::g_promoteStraight = EeRec::g_promote;
+		VuRec::g_noPromote = !EeRec::g_promote;
+		VuRec::OPT_STATS stats;
+		VuRec::Optimize(f, stats);
+		job.irOptimized = VuRec::CountInstructions(f);
+		VuRec::ARM_OPTIONS options;
+		options.jitChain = true;
+		options.linkTargets[0] = reinterpret_cast<uintptr_t>(&NextBlockTrampoline);
+		options.linkTargets[1] = reinterpret_cast<uintptr_t>(&BranchBlockTrampoline);
+		options.linkPcs[0] = job.linkNext;
+		options.linkPcs[1] = job.linkBranch;
+		options.dispatch = reinterpret_cast<uintptr_t>(&RegionExitTrampoline);
+		job.ok = VuRec::CompileArm(f, job.arm, job.error, &job.info, nullptr, &options);
+	}
+
+	void CompilerThread()
+	{
+		for(;;)
+		{
+			std::unique_ptr<JOB> job;
+			{
+				std::unique_lock<std::mutex> lock(g_compiler.mutex);
+				g_compiler.wake.wait(lock, [] { return !g_compiler.queue.empty(); });
+				job = std::move(g_compiler.queue.front());
+				g_compiler.queue.pop_front();
+			}
+			CompileJob(*job);
+			uint32 address = job->address;
+			{
+				std::lock_guard<std::mutex> lock(g_compiler.mutex);
+				g_compiler.done[address] = std::move(job);
+				g_compiler.inFlight.erase(address);
+			}
+			static_cast<CEeExecutor*>(g_compiler.context->m_executor.get())->RequestTier2(address);
+		}
+	}
+
+	BasicBlockPtr BuildAsync(CMIPS& context, uint32 address, const std::function<bool(uint32)>& excluded, std::vector<Tier2::RANGE>& ranges, bool& pending)
+	{
+		if(!g_compiler.started)
+		{
+			//Thunks made here (the EE thread) before the worker looks them up
+			Jitter::CCodeGen_AArch32::GetChainedThunk(reinterpret_cast<uintptr_t>(&NextBlockTrampoline));
+			Jitter::CCodeGen_AArch32::GetChainedThunk(reinterpret_cast<uintptr_t>(&BranchBlockTrampoline));
+			Jitter::CCodeGen_AArch32::GetChainedThunk(reinterpret_cast<uintptr_t>(&RegionExitTrampoline));
+			g_compiler.context = &context;
+			g_compiler.started = true;
+			g_compiler.thread = std::thread(CompilerThread);
+			g_compiler.thread.detach();
+		}
+		std::unique_ptr<JOB> ready;
+		{
+			std::lock_guard<std::mutex> lock(g_compiler.mutex);
+			if(g_compiler.inFlight.count(address))
+			{
+				pending = true;
+				return nullptr;
+			}
+			auto found = g_compiler.done.find(address);
+			if(found != g_compiler.done.end())
+			{
+				ready = std::move(found->second);
+				g_compiler.done.erase(found);
+			}
+		}
+		if(ready && (GuestCode(context, ready->ranges) == ready->code))
+		{
+			if(!ready->ok)
+			{
+				g_run.failed[ready->error]++;
+				return nullptr;
+			}
+			auto block = std::make_shared<CEeRecBlock>(context, address, ready->firstEnd);
+			block->Install(ready->arm, ready->info);
+			ranges = ready->ranges;
+			g_run.built++;
+			if(ready->ranges.size() > 1) g_run.regions++;
+			else g_run.singles++;
+			g_run.members += static_cast<uint32_t>(ready->ranges.size());
+			g_run.guestInstructions += ready->instructions;
+			g_run.irCaptured += ready->irCaptured;
+			g_run.irOptimized += ready->irOptimized;
+			g_run.armBytes += ready->arm.size();
+			for(uint32_t n : ready->info.blockInstructions) g_run.armInstructions += n;
+			g_run.linkSlots += (ready->info.linkSlots[0] >= 0) + (ready->info.linkSlots[1] >= 0);
+			if((g_run.built & 63) == 0) EeRec::WriteRunSummary();
+			return block;
+		}
+		//Captured now (the EE thread), compiled by the worker
+		auto job = std::make_unique<JOB>();
+		job->address = address;
+		uint32 firstBranch = MIPS_INVALID_PC;
+		if(!GatherMembers(context, address, excluded, job->members, job->ranges, job->firstEnd, firstBranch, job->instructions)) return nullptr;
+		if((job->members.size() == 1) && !EeRec::g_singles)
+		{
+			g_run.failed["single block (eerec_singles=0)"]++;
+			return nullptr;
+		}
+		job->linkNext = job->firstEnd + 4;
+		job->linkBranch = 1;
+		if(firstBranch != MIPS_INVALID_PC)
+		{
+			uint32 opcode = context.m_pMemoryMap->GetInstruction(firstBranch);
+			uint32 target = context.m_pArch->GetInstructionEffectiveAddress(&context, firstBranch, opcode);
+			if(target != MIPS_INVALID_PC) job->linkBranch = target;
+		}
+		job->code = GuestCode(context, job->ranges);
+		{
+			std::lock_guard<std::mutex> lock(g_compiler.mutex);
+			g_compiler.inFlight.insert(address);
+			g_compiler.queue.push_back(std::move(job));
+		}
+		g_compiler.wake.notify_one();
+		pending = true;
+		return nullptr;
+	}
+
+	BasicBlockPtr Build(CMIPS& context, uint32 address, const std::function<bool(uint32)>& excluded, std::vector<Tier2::RANGE>& ranges, bool& pending)
+	{
+		if(g_run.mode == EeRec::RUN_MODE::RUN) return BuildAsync(context, address, excluded, ranges, pending);
+		std::vector<VuRec::CFunction> members;
+		uint32 instructions = 0, firstEnd = 0, firstBranch = MIPS_INVALID_PC;
+		std::string error;
+		if(!GatherMembers(context, address, excluded, members, ranges, firstEnd, firstBranch, instructions)) return nullptr;
 		if((members.size() == 1) && !EeRec::g_singles)
 		{
 			g_run.failed["single block (eerec_singles=0)"]++;
@@ -394,6 +606,47 @@ namespace
 		if((g_run.built & 63) == 0) EeRec::WriteRunSummary();
 		return block;
 	}
+}
+
+std::string EeRec::DebugTrace(CMIPS& context, uint32_t address, bool dumpIr)
+{
+	std::vector<VuRec::CFunction> members;
+	std::vector<Tier2::RANGE> ranges;
+	uint32 instructions = 0, firstEnd = 0, firstBranch = MIPS_INVALID_PC;
+	if(!GatherMembers(context, address, [](uint32) { return false; }, members, ranges, firstEnd, firstBranch, instructions)) return "no trace\n";
+	std::vector<const VuRec::CFunction*> pointers;
+	size_t memberInsts = 0;
+	for(const auto& m : members)
+	{
+		pointers.push_back(&m);
+		memberInsts += VuRec::CountInstructions(m);
+	}
+	VuRec::CFunction f = (members.size() == 1) ? members[0] : VuRec::StitchRegion(pointers, 0xFFFFFFFF);
+	size_t stitched = VuRec::CountInstructions(f);
+	VuRec::g_promoteStraight = EeRec::g_promote;
+	VuRec::g_noPromote = !EeRec::g_promote;
+	VuRec::OPT_STATS stats;
+	VuRec::Optimize(f, stats);
+	VuRec::g_promoteStraight = false;
+	VuRec::g_noPromote = false;
+	size_t optimized = VuRec::CountInstructions(f);
+	std::vector<uint8_t> code;
+	std::string error;
+	VuRec::ARM_INFO info;
+	VuRec::ARM_OPTIONS options;
+	options.jitChain = true;
+	bool compiled = VuRec::CompileArm(f, code, error, &info, nullptr, &options);
+	uint32_t inlineInstructions = 0;
+	for(uint32_t n : info.blockInstructions) inlineInstructions += n;
+	std::ostringstream out;
+	out << std::hex << "trace " << address << std::dec << ": " << members.size() << " members, " << instructions << " EE instructions; IR " << memberInsts
+	    << " in members, " << stitched << " stitched, " << optimized << " optimized; " << f.blocks.size() << " IR blocks; ARM "
+	    << (compiled ? "" : ("refused: " + error + " ")) << inlineInstructions << " inline instructions, " << code.size() << " bytes\n";
+	out << "  members:";
+	for(const auto& r : ranges) out << std::hex << " " << r.begin << "-" << r.end << std::dec;
+	out << "\n";
+	if(dumpIr) out << VuRec::Dump(f);
+	return out.str();
 }
 
 void EeRec::StartRun(RUN_MODE mode, const std::string& directory)

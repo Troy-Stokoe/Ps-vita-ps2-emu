@@ -446,6 +446,7 @@ namespace
 		else if(key == "eerec") g_eerecMode = static_cast<int>(value); //EE recompiler: 1 run, 2 verify (off)
 		else if(key == "eerec_singles") EeRec::g_singles = value != 0;   //EeRec: single blocks too (on)
 		else if(key == "eerec_members") EeRec::g_maxMembers = static_cast<uint32_t>(value); //EeRec: blocks per trace (8)
+		else if(key == "eerec_promote") EeRec::g_promote = value != 0; //EeRec traces: registers stored at the exits only (off)
 		else if(key == "eerec_regions") EeRec::g_regions = value != 0;   //EeRec: the JIT's multi-block regions (on); off: single blocks
 		else if(key == "vurec") g_vurecMode = static_cast<int>(value); //VU1 recompiler: 1 run, 2 verify against the JIT (off)
 		else if(key == "vu_short_minmax") VUShared::g_shortComparable = value != 0; //MINI/MAX compare keys with one constant (same results; on since 28 Nov: SH2 VU1 366 to 351 ms)

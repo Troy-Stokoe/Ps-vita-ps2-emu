@@ -248,6 +248,14 @@ namespace
 				stack.pop_back();
 			}
 			std::reverse(m_order.begin(), m_order.end());
+			if(m_jitChain && (m_order.size() > 2))
+			{
+				//EeRec: blocks leaving to the executor (quota spent) after the rest: the hot path runs straight on
+				std::stable_partition(m_order.begin() + 1, m_order.end(), [this](uint32_t b) {
+					const auto& insts = m_f.blocks[b].insts;
+					return insts.empty() || (m_f.insts[insts.back()].op != Op::Return);
+				});
+			}
 			for(uint32_t b : m_order)
 			{
 				const auto& insts = m_f.blocks[b].insts;

@@ -133,6 +133,25 @@ halves included; VU0 flag rings updated per FMAC). The gains come from regions:
   instead of per block, and a compiler that fits in a few MB (the IR's per-instruction vectors, the
   optimizer's copies).
 
+## Trace rework (1 Dec 2026)
+
+- **Promotion off for traces** (`eerec_promote`, off; `VuRec::g_noPromote`): with it, every exit stored
+  every promoted field (traces have loops, so promotion ran anyway): 22CFC0 went from 6,591 to 1,421
+  inline ARM instructions (77 to 17 per EE instruction). Loads stay forwarded across the trace.
+- **Exit blocks out of line** (JIT chain mode: blocks ending in Return laid out last).
+- **Successors from the MIPS branch** (target, fall-through, call return site) instead of an
+  optimizer run per member; `eerec_dump --trace` builds a trace on the PC (sizes, IR).
+- **Background compiler**: the EE thread captures the members, a worker stitches, optimizes and
+  compiles, then asks the executor again (`g_eerecBuild` pending result, patch 0155); installed only if
+  the guest code is unchanged. Chained thunks made on the EE thread first.
+- **RE4 (warm, steady fps)**: no promotion, compiled on the EE thread: 4.93 against 5.21, EE 86 against
+  88, JIT 24 ms a frame; background compiler: 4.86 against 5.23, EE 88 = 88, JIT 8, but the worker
+  takes CPU from the VU1 and GS threads (their waits grow). Compile cost: ~3 ms a trace on the PC,
+  ~60 on the Vita (optimizer 57%, capture 15%, ARM 19%).
+- **Where it stands**: EeRec's code runs as fast as the JIT's, not faster; compilation costs CPU that
+  no thread has spare. A gain needs both faster code (the VU0 flag rings per FMAC, upper-half stores,
+  quota/nPC per member) and compilation paid once (a persistent cache like the JIT's).
+
 ## The other threads (to halve RE4, not covered by EeRec)
 
 - VU1 worker: RE4's native skinning and world handler (116 ms) are RE4-only code: faster versions

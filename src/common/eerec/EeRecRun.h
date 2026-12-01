@@ -12,6 +12,8 @@
 // Verify mode: blocks are entered from the executor only; each execution runs the IR interpreter
 // first (stores kept aside), then the ARM code from the same state; MIPSSTATE and stored bytes are
 // compared (eerec_verify.txt). Executions reaching a memory handler are not compared.
+class CMIPS;
+
 namespace EeRec
 {
 	enum class RUN_MODE
@@ -23,10 +25,14 @@ namespace EeRec
 	void StartRun(RUN_MODE, const std::string& directory);
 	std::string RunSummary();
 	void WriteRunSummary();
+	//PC tools (eerec_dump --trace): the trace EeRec builds at an address, its IR sizes and ARM code size
+	std::string DebugTrace(CMIPS&, uint32_t address, bool dumpIr);
 	//Regions: the JIT's multi-block regions (on); off: single blocks only
 	extern bool g_regions;
 	//Single blocks (no region there) compiled too (on)
 	extern bool g_singles;
 	//Blocks a trace may hold (8; 24 ran the Vita out of heap while compiling)
 	extern uint32_t g_maxMembers;
+	//Traces: guest registers as values stored only at the exits (off: loads forwarded, stores where they are)
+	extern bool g_promote;
 }
