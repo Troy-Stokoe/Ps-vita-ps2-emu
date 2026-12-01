@@ -169,14 +169,14 @@ bool Gxm::CompileCg(const char* source, bool fragment, std::vector<uint8_t>& gxp
 	return ok;
 }
 
-bool Gxm::CDevice::Init(std::string& error)
+bool Gxm::CDevice::Init(std::string& error, void (*displayCallback)(const void*), uint32_t callbackDataSize)
 {
 	SceGxmInitializeParams init;
 	std::memset(&init, 0, sizeof(init));
 	init.flags = 0;
 	init.displayQueueMaxPendingCount = 2;
-	init.displayQueueCallback = DisplayQueueCallback;
-	init.displayQueueCallbackDataSize = 4;
+	init.displayQueueCallback = displayCallback ? displayCallback : DisplayQueueCallback;
+	init.displayQueueCallbackDataSize = callbackDataSize;
 	init.parameterBufferSize = SCE_GXM_DEFAULT_PARAMETER_BUFFER_SIZE;
 	int result = sceGxmInitialize(&init);
 	if(result < 0)
@@ -220,7 +220,8 @@ bool Gxm::CDevice::Init(std::string& error)
 		return false;
 	}
 
-	const uint32_t patcherBufferSize = 64 * 1024, patcherUsseSize = 64 * 1024;
+	//Patched programs: one a shader variant and blend state (GpuGxm)
+	const uint32_t patcherBufferSize = 1024 * 1024, patcherUsseSize = 1024 * 1024;
 	m_patcherBuffer = Alloc(MemKind::Lpddr, patcherBufferSize, SCE_GXM_MEMORY_ATTRIB_READ);
 	m_patcherVertexUsse = Alloc(MemKind::VertexUsse, patcherUsseSize);
 	m_patcherFragmentUsse = Alloc(MemKind::FragmentUsse, patcherUsseSize);

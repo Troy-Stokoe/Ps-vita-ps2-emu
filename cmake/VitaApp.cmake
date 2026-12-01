@@ -25,6 +25,8 @@ add_executable(vitaps2
 	src/vita/main_vita.cpp
 	src/gpu/GxmCore.cpp
 	src/gpu/GxmCore.h
+	src/gpu/GpuGxm.cpp
+	src/gpu/GpuGxm.h
 	src/vita/CpuScreen.cpp
 	src/vita/CpuScreen.h
 	src/vita/FastNew.cpp

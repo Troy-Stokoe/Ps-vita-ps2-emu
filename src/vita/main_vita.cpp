@@ -73,6 +73,7 @@
 #include "GameProfiles.h"
 #include "JitCacheSetup.h"
 #include "GxmCore.h"
+#include "GpuGxm.h"
 #include "ee/PS2OS.h"
 #include "iop/IopBios.h"
 #include "Theme.h"
@@ -2378,7 +2379,8 @@ int main()
 		SceIoStat stat;
 		if(sceIoGetstat(VITAPS2_DATA_DIR "/gxm_selftest.txt", &stat) >= 0)
 		{
-			//The file says which: "gl" the vitaGL draws (GXM can only be initialised once per process), else GXM
+			//The file says which: "gl" the vitaGL draws (GXM can only be initialised once per process), "api" every
+			//Gpu::CDevice call through GpuGxm (stage 2), else the stage 0 GXM core test
 			char kind[8] = {};
 			if(FILE* file = std::fopen(VITAPS2_DATA_DIR "/gxm_selftest.txt", "r"))
 			{
@@ -2388,7 +2390,8 @@ int main()
 			gxmSelfTest = true;
 			if(std::strncmp(kind, "gl", 2) != 0)
 			{
-				std::string report = Gxm::SelfTest();
+				if(std::strncmp(kind, "api", 3) == 0) Gpu::SetGxmShaderCacheDir(VITAPS2_DATA_DIR "/gxp");
+				std::string report = (std::strncmp(kind, "api", 3) == 0) ? Gpu::GxmApiSelfTest() : Gxm::SelfTest();
 				if(FILE* file = std::fopen(VITAPS2_DATA_DIR "/gxm_selftest_result.txt", "w"))
 				{
 					std::fputs(report.c_str(), file);

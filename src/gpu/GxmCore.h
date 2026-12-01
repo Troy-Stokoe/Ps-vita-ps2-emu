@@ -43,7 +43,8 @@ namespace Gxm
 	class CDevice
 	{
 	public:
-		bool Init(std::string& error);
+		//displayCallback: run by GXM for each display queue entry (callbackDataSize bytes of data); nullptr = offscreen only
+		bool Init(std::string& error, void (*displayCallback)(const void*) = nullptr, uint32_t callbackDataSize = 4);
 		void Term();
 		SceGxmContext* Context() const
 		{
