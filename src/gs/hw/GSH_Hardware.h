@@ -940,6 +940,12 @@ private:
 	std::unique_ptr<Gpu::CDevice> m_ownedDevice;
 	GLenum m_activeUnit = GL_TEXTURE0;
 	GLuint m_unit0Texture = 0;
+	GLuint m_boundTex[2] = {}; //per texture unit
+	GLuint CurrentTex() const
+	{
+		return m_boundTex[(m_activeUnit == GL_TEXTURE1) ? 1 : 0];
+	}
+	GLuint NewTexture();
 	std::unordered_map<GLuint, Gpu::SAMPLER> m_samplers;
 	GLenum m_blendEquation = GL_FUNC_ADD, m_blendSrc = GL_ONE, m_blendDst = GL_ZERO;
 	Gpu::CDevice& Dev();

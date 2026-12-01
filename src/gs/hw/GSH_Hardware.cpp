@@ -424,34 +424,34 @@ void CGSH_Hardware::InitializeImpl()
 	glEnableClientState(GL_COLOR_ARRAY);
 	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
 
-	glGenTextures(1, &m_displayUploadTexture);
+	m_displayUploadTexture = NewTexture();
 	BindTex(m_displayUploadTexture);
 	TexParam(GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 	TexParam(GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	std::vector<uint32> empty(1024 * 1024, 0xFF000000);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1024, 1024, 0, GL_RGBA, GL_UNSIGNED_BYTE, empty.data());
+	Dev().SetTextureImage(CurrentTex(), 1024, 1024, empty.data());
 
 	// Fog: texture unit 1 interpolates towards the fog color by a factor
 	// looked up in this ramp (alpha = fog value) from a texture coordinate.
 	{
 		std::vector<uint32> ramp(256);
 		for(uint32 i = 0; i < 256; i++) ramp[i] = 0x00FFFFFF | (i << 24);
-		glGenTextures(1, &m_fogRamp);
+		m_fogRamp = NewTexture();
 		BindTex(m_fogRamp);
 		TexParam(GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 		TexParam(GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 		TexParam(GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 		TexParam(GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, ramp.data());
+		Dev().SetTextureImage(CurrentTex(), 256, 1, ramp.data());
 	}
 
 	// Untextured draws still go through the texture combiner (for the alpha
 	// scale), sampling a 1x1 white texture.
 	CACHED_TEXTURE white;
-	glGenTextures(1, &white.texture);
+	white.texture = NewTexture();
 	BindTex(white.texture);
 	uint32 whiteTexel = 0xFFFFFFFF;
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &whiteTexel);
+	Dev().SetTextureImage(CurrentTex(), 1, 1, &whiteTexel);
 	m_glTextures[{0, 0}] = white;
 }
 
@@ -493,26 +493,26 @@ void CGSH_Hardware::ReleaseImpl()
 	ReleaseRetainedWorld();
 	for(auto& texture : m_glTextures)
 	{
-		glDeleteTextures(1, &texture.second.texture);
+		Dev().DestroyTexture(texture.second.texture);
 	}
 	m_glTextures.clear();
-	if(m_fogRamp) glDeleteTextures(1, &m_fogRamp);
+	if(m_fogRamp) Dev().DestroyTexture(m_fogRamp);
 	m_fogRamp = 0;
-	if(m_displayUploadTexture) glDeleteTextures(1, &m_displayUploadTexture);
+	if(m_displayUploadTexture) Dev().DestroyTexture(m_displayUploadTexture);
 	for(auto& [size, ring] : m_alphaClutTargets)
 	{
 		for(auto& entry : ring)
 		{
 			glDeleteFramebuffers(1, &entry.framebuffer);
-			glDeleteTextures(1, &entry.texture);
+			Dev().DestroyTexture(entry.texture);
 		}
 	}
 	m_alphaClutTargets.clear();
-	if(m_alphaClutTexture) glDeleteTextures(1, &m_alphaClutTexture);
+	if(m_alphaClutTexture) Dev().DestroyTexture(m_alphaClutTexture);
 	m_alphaClutTexture = 0;
 	if(m_alphaClutProgram) glDeleteProgram(m_alphaClutProgram);
 	m_alphaClutProgram = 0;
-	if(m_feedbackTexture) glDeleteTextures(1, &m_feedbackTexture);
+	if(m_feedbackTexture) Dev().DestroyTexture(m_feedbackTexture);
 	if(m_feedbackFramebuffer) glDeleteFramebuffers(1, &m_feedbackFramebuffer);
 	m_feedbackFramebuffer = 0;
 	m_feedbackTexture = 0;
@@ -1581,7 +1581,7 @@ void CGSH_Hardware::ShrinkTarget(TARGET& target, uint32 rows)
 	else
 	{
 		glDeleteFramebuffers(1, &oldFramebuffer);
-		glDeleteTextures(1, &oldColor);
+		Dev().DestroyTexture(oldColor);
 		glDeleteRenderbuffers(1, &oldDepth);
 	}
 	target.validRows = std::min(target.validRows, rows);
@@ -1749,11 +1749,11 @@ void CGSH_Hardware::UploadTarget(TARGET& target, uint32 x0, uint32 y0, uint32 wi
 			uint32 block[64];
 			std::fill(block, block + 64, pixel);
 			GLuint scratch = 0;
-			glGenTextures(1, &scratch);
+			scratch = NewTexture();
 			BindTex(scratch);
 			TexParam(GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 			TexParam(GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, block);
+			Dev().SetTextureImage(CurrentTex(), 8, 8, block);
 			auto vertex = [&](uint32 px, uint32 py) {
 				BATCH_VERTEX v = {};
 				v.x = static_cast<float>(px) / static_cast<float>(target.width) * 2.0f - 1.0f;
@@ -1767,7 +1767,7 @@ void CGSH_Hardware::UploadTarget(TARGET& target, uint32 x0, uint32 y0, uint32 wi
 			auto tl = vertex(x0, y0), tr = vertex(x0 + width, y0), bl = vertex(x0, y0 + height), br = vertex(x0 + width, y0 + height);
 			std::vector<BATCH_VERTEX> quad = {tl, tr, bl, tr, br, bl};
 			DrawCopyQuads(scratch, target.framebuffer, target.width, target.height, quad);
-			glDeleteTextures(1, &scratch);
+			Dev().DestroyTexture(scratch);
 			g_solidUploads++;
 			g_solidUploadPixels += width * height;
 			m_depthSceneValid = false;
@@ -1796,11 +1796,11 @@ void CGSH_Hardware::UploadTarget(TARGET& target, uint32 x0, uint32 y0, uint32 wi
 		// a few rows. The scratch texture is deleted after the draw (vitaGL frees it when the GPU
 		// is done with it).
 		GLuint scratch = 0;
-		glGenTextures(1, &scratch);
+		scratch = NewTexture();
 		BindTex(scratch);
 		TexParam(GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 		TexParam(GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+		Dev().SetTextureImage(CurrentTex(), width, height, pixels);
 		auto vertex = [&](uint32 px, uint32 py) {
 			BATCH_VERTEX v = {};
 			v.x = static_cast<float>(px) / static_cast<float>(target.width) * 2.0f - 1.0f;
@@ -1814,13 +1814,13 @@ void CGSH_Hardware::UploadTarget(TARGET& target, uint32 x0, uint32 y0, uint32 wi
 		auto tl = vertex(x0, y0), tr = vertex(x0 + width, y0), bl = vertex(x0, y0 + height), br = vertex(x0 + width, y0 + height);
 		std::vector<BATCH_VERTEX> quad = {tl, tr, bl, tr, br, bl};
 		DrawCopyQuads(scratch, target.framebuffer, target.width, target.height, quad);
-		glDeleteTextures(1, &scratch);
+		Dev().DestroyTexture(scratch);
 		g_gpuUploads++;
 	}
 	else
 	{
 		BindTex(target.colorTexture);
-		glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+		Dev().UpdateTexture(CurrentTex(), x0, y0, width, height, pixels, 0);
 	}
 	m_depthSceneValid = false;
 	GetTimes().uploadGlUs += NowUs() - glStart;
@@ -2758,9 +2758,9 @@ void CGSH_Hardware::BindTexture()
 			FlushBatch();
 			if(!m_feedbackTexture || (m_feedbackWidth != target->width) || (m_feedbackHeight != target->height))
 			{
-				if(!m_feedbackTexture) glGenTextures(1, &m_feedbackTexture);
+				if(!m_feedbackTexture) m_feedbackTexture = NewTexture();
 				BindTex(m_feedbackTexture);
-				glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, target->width, target->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+				Dev().SetTextureImage(CurrentTex(), target->width, target->height, nullptr);
 				m_feedbackWidth = target->width;
 				m_feedbackHeight = target->height;
 				if(m_feedbackFramebuffer) glDeleteFramebuffers(1, &m_feedbackFramebuffer);
@@ -2899,19 +2899,19 @@ void CGSH_Hardware::BindTexture()
 		uint64 decodeStart = NowUs();
 		if(pictureRows < rows) texture->DecodeRows(pictureRows, rows);
 		GetTimes().texDecodeUs += NowUs() - decodeStart;
-		if(!glTexture.texture) glGenTextures(1, &glTexture.texture);
+		if(!glTexture.texture) glTexture.texture = NewTexture();
 		BindTex(glTexture.texture);
 		uint64 glStart = NowUs();
 		// New storage, as below
-		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, s.tw, rows, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+		Dev().SetTextureImage(CurrentTex(), s.tw, rows, nullptr);
 		for(const auto& rect : pictureRects)
 		{
 			//The first rows of a rectangle are the first bytes of its data
-			glTexSubImage2D(GL_TEXTURE_2D, 0, rect.x, rect.y, rect.w, std::min(rect.h, rows), GL_RGBA, GL_UNSIGNED_BYTE, rect.data.get());
+			Dev().UpdateTexture(CurrentTex(), rect.x, rect.y, rect.w, std::min(rect.h, rows), rect.data.get(), 0);
 		}
 		if(pictureRows < rows)
 		{
-			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, pictureRows, s.tw, rows - pictureRows, GL_RGBA, GL_UNSIGNED_BYTE, texture->Texels() + pictureRows * s.tw);
+			Dev().UpdateTexture(CurrentTex(), 0, pictureRows, s.tw, rows - pictureRows, texture->Texels() + pictureRows * s.tw, 0);
 		}
 		GetTimes().texGlUs += NowUs() - glStart;
 		glTexture.generation = texture->GetGeneration();
@@ -2925,7 +2925,7 @@ void CGSH_Hardware::BindTexture()
 		texture->DecodeAll();
 		GetTimes().texDecodeUs += NowUs() - decodeStart;
 		GetTimes().partUs[GPU_PART_TEX_DECODE] += NowUs() - decodeStart;
-		if(!glTexture.texture) glGenTextures(1, &glTexture.texture);
+		if(!glTexture.texture) glTexture.texture = NewTexture();
 		BindTex(glTexture.texture);
 		const void* texels = texture->Texels();
 		if((regionU.size != s.tw) || (regionV.size != s.th))
@@ -2941,7 +2941,7 @@ void CGSH_Hardware::BindTexture()
 		// Always new storage: draws queued earlier in the frame may still
 		// sample the previous contents.
 		uint64 glStart = NowUs();
-		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, regionU.size, regionV.size, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+		Dev().SetTextureImage(CurrentTex(), regionU.size, regionV.size, texels);
 		GetTimes().texGlUs += NowUs() - glStart;
 		GetTimes().partUs[GPU_PART_TEX_GL] += NowUs() - glStart;
 		glTexture.generation = texture->GetGeneration();
@@ -2952,7 +2952,7 @@ void CGSH_Hardware::BindTexture()
 			// address entry gets a new one next time, as draws queued earlier may still
 			// sample this one).
 			auto& contentTexture = m_glTextures[{contentKey, regionKey}];
-			if(contentTexture.texture) glDeleteTextures(1, &contentTexture.texture);
+			if(contentTexture.texture) Dev().DestroyTexture(contentTexture.texture);
 			contentTexture = glTexture;
 			glTexture.texture = 0;
 			glTexture.generation = ~0U;
@@ -2991,7 +2991,7 @@ void CGSH_Hardware::BindTexture()
 		{
 			if((it->first.first != 0) && ((m_useCounter - it->second.lastUse > 8192) || !it->second.texture))
 			{
-				glDeleteTextures(1, &it->second.texture);
+				Dev().DestroyTexture(it->second.texture);
 				it = m_glTextures.erase(it);
 			}
 			else
@@ -3104,7 +3104,7 @@ bool CGSH_Hardware::BindAlphaClutTexture()
 		m_alphaClutSourceLocation = glGetUniformLocation(m_alphaClutProgram, "uSource");
 		m_alphaClutClutLocation = glGetUniformLocation(m_alphaClutProgram, "uClut");
 		m_alphaClutModeLocation = glGetUniformLocation(m_alphaClutProgram, "uMode");
-		glGenTextures(1, &m_alphaClutTexture);
+		m_alphaClutTexture = NewTexture();
 		BindTex(m_alphaClutTexture);
 		TexParam(GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 		TexParam(GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -3181,7 +3181,7 @@ bool CGSH_Hardware::BindAlphaClutTexture()
 	}
 	ActiveUnit(GL_TEXTURE1);
 	BindTex(m_alphaClutTexture);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, clut);
+	Dev().SetTextureImage(CurrentTex(), 256, 1, clut);
 	TexParam(GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 	TexParam(GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 
@@ -3192,9 +3192,9 @@ bool CGSH_Hardware::BindAlphaClutTexture()
 		ring.emplace_back();
 		auto& entry = ring.back();
 		ActiveUnit(GL_TEXTURE0);
-		glGenTextures(1, &entry.texture);
+		entry.texture = NewTexture();
 		BindTex(entry.texture);
-		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+		Dev().SetTextureImage(CurrentTex(), width, height, nullptr);
 		glGenFramebuffers(1, &entry.framebuffer);
 		glBindFramebuffer(GL_FRAMEBUFFER, entry.framebuffer);
 		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, entry.texture, 0);
@@ -5907,7 +5907,7 @@ void CGSH_Hardware::FlushPoints()
 			std::memcpy(&m_transferPixels[row * width], &m_pointPixels[index], width * 4);
 		}
 		BindTex(target.colorTexture);
-		glTexSubImage2D(GL_TEXTURE_2D, 0, m_pointX0, m_pointY0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, m_transferPixels.data());
+		Dev().UpdateTexture(CurrentTex(), m_pointX0, m_pointY0, width, height, m_transferPixels.data(), 0);
 		MarkTargetDirty(target, m_pointX0, m_pointY0, m_pointX1 + 1, m_pointY1 + 1);
 		m_stats.pointRects++;
 		m_stats.drawCalls++;
@@ -5983,7 +5983,17 @@ void CGSH_Hardware::ActiveUnit(GLenum unit)
 void CGSH_Hardware::BindTex(GLuint texture)
 {
 	glBindTexture(GL_TEXTURE_2D, texture);
+	m_boundTex[(m_activeUnit == GL_TEXTURE1) ? 1 : 0] = texture;
 	if(m_activeUnit == GL_TEXTURE0) m_unit0Texture = texture;
+}
+
+//A new texture from the device (nearest, clamped), the binding left as it was
+GLuint CGSH_Hardware::NewTexture()
+{
+	GLuint texture = Dev().CreateTexture(1, 1, Gpu::TextureFormat::Rgba8, nullptr);
+	m_samplers[texture] = Gpu::SAMPLER{Gpu::Filter::Nearest, Gpu::Wrap::Clamp, Gpu::Wrap::Clamp};
+	glBindTexture(GL_TEXTURE_2D, CurrentTex());
+	return texture;
 }
 
 void CGSH_Hardware::TexParam(GLenum parameter, GLint value)
@@ -6340,7 +6350,7 @@ void CGSH_Hardware::FlipImpl(const DISPLAY_INFO& dispInfo)
 			}
 			if(!m_frameDumpPath.empty()) WriteFrameDump(m_frameBuffer.data(), width, height);
 			BindTex(m_displayUploadTexture);
-			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, m_frameBuffer.data());
+			Dev().UpdateTexture(CurrentTex(), 0, 0, width, height, m_frameBuffer.data(), 0);
 			m_display.texture = m_displayUploadTexture;
 			m_display.textureWidth = 1024;
 			m_display.textureHeight = 1024;
@@ -6373,7 +6383,7 @@ void CGSH_Hardware::DiscardGpuCopies()
 			++it;
 			continue;
 		}
-		glDeleteTextures(1, &it->second.texture);
+		Dev().DestroyTexture(it->second.texture);
 		it = m_glTextures.erase(it);
 	}
 	m_textureCache.MarkAllWritten();
