@@ -48,15 +48,26 @@ namespace
 		}
 	};
 
-	//Two triangles covering x0..x1, y0..y1 (pixels), one color, depth z, texture coordinates s0..s1, t0..t1
+	//Batch vertices are in clip space: pixels of the current viewport (rows from memory row 0, GL's bottom) to NDC
+	float g_viewWidth = 64, g_viewHeight = 64;
+	float ToClipX(float x)
+	{
+		return x / g_viewWidth * 2 - 1;
+	}
+	float ToClipY(float y)
+	{
+		return y / g_viewHeight * 2 - 1;
+	}
+
+	//Two triangles covering x0..x1, y0..y1 (pixels), one color, window depth z, texture coordinates s0..s1, t0..t1
 	void Quad(std::vector<BATCH_VERTEX>& out, float x0, float y0, float x1, float y1, uint32_t rgba, float z = 0.5f, float s0 = 0, float t0 = 0, float s1 = 1,
 	          float t1 = 1, float fog = 1.0f)
 	{
 		auto vertex = [&](float x, float y, float s, float t) {
 			BATCH_VERTEX v;
-			v.x = x;
-			v.y = y;
-			v.z = z;
+			v.x = ToClipX(x);
+			v.y = ToClipY(y);
+			v.z = z * 2 - 1;
 			v.w = 1;
 			v.r = rgba & 0xFF;
 			v.g = (rgba >> 8) & 0xFF;
@@ -93,6 +104,11 @@ std::string Gpu::GxmApiSelfTest()
 		gpu.ReadPixels(target, x, y, 1, 1, &value);
 		return value;
 	};
+	auto View = [&](uint32_t width, uint32_t height) {
+		gpu.Viewport(0, 0, width, height);
+		g_viewWidth = static_cast<float>(width);
+		g_viewHeight = static_cast<float>(height);
+	};
 	auto draw = [&](const DRAW_STATE& state, const std::vector<BATCH_VERTEX>& vertices, Primitive primitive = Primitive::Triangles) {
 		VERTICES v;
 		v.cpu = vertices.data();
@@ -126,6 +142,33 @@ std::string Gpu::GxmApiSelfTest()
 		data = static_cast<const uint8_t*>(gpu.TextureData(r8, stride));
 		test.CheckTrue("R8 5x3: stride 8", data && (stride == 8) && (data[2 * 8 + 4] == indices[14]));
 		gpu.DestroyTexture(r8);
+		//SetTextureImage: new size and contents
+		Texture resized = gpu.CreateTexture(4, 4, TextureFormat::Rgba8, nullptr);
+		uint32_t wide[10 * 2];
+		for(uint32_t n = 0; n < 20; n++) wide[n] = Rgba(n, n * 2, n * 3, 0xFF);
+		gpu.SetTextureImage(resized, 10, 2, wide);
+		data = static_cast<const uint8_t*>(gpu.TextureData(resized, stride));
+		test.CheckTrue("SetTextureImage 10x2: stride 64", data && (stride == 64));
+		if(data) test.Check("SetTextureImage texel (9,1)", *reinterpret_cast<const uint32_t*>(data + stride + 9 * 4), wide[19]);
+		//A target whose color gets new storage: drawn at the new size, with depth
+		gpu.SetTextureImage(resized, 16, 16, nullptr);
+		Target resizedTarget = gpu.CreateTarget(resized, true);
+		gpu.SetTextureImage(resized, 64, 32, nullptr);
+		gpu.BindTarget(resizedTarget, false);
+		View(64, 32);
+		gpu.ClearColor(Rgba(1, 1, 1, 1));
+		gpu.ClearDepth(0.5f);
+		std::vector<BATCH_VERTEX> v;
+		Quad(v, 40, 16, 64, 32, Rgba(0, 0xFF, 0, 0x80), 0.6f);
+		DRAW_STATE state;
+		state.depth.test = true;
+		state.depth.func = Compare::GreaterEqual;
+		state.depth.write = true;
+		draw(state, v);
+		test.Check("target after SetTextureImage 64x32, depth", pixel(resizedTarget, 60, 30), Rgba(0, 0xFF, 0, 0xFF));
+		test.Check("target after SetTextureImage, cleared", pixel(resizedTarget, 2, 2), Rgba(1, 1, 1, 1));
+		gpu.DestroyTarget(resizedTarget);
+		gpu.DestroyTexture(resized);
 	}
 
 	//---- A 64x64 target with depth: clears, batches
@@ -133,7 +176,7 @@ std::string Gpu::GxmApiSelfTest()
 	Target target = gpu.CreateTarget(colorTexture, true);
 	test.CheckTrue("CreateTarget/TargetColor", target && (gpu.TargetColor(target) == colorTexture));
 	gpu.BindTarget(target, false);
-	gpu.Viewport(0, 0, 64, 64);
+	View(64, 64);
 	gpu.ClearColor(CLEAR);
 	gpu.ClearDepth(0.0f);
 	test.Check("ClearColor", pixel(target, 32, 32), CLEAR);
@@ -154,28 +197,30 @@ std::string Gpu::GxmApiSelfTest()
 		struct CASE
 		{
 			const char* name;
-			TextureFunction tfx;
-			AlphaSource alpha;
-			float alphaScale, alphaConstant;
+			bool textured, decal, tcc, doubled, fix;
+			float fixValue;
 			uint32_t vertex, expected;
 		};
 		const CASE cases[] = {
-		    {"Modulate, vertex alpha", TextureFunction::Modulate, AlphaSource::Vertex, 1, 0, Rgba(0x80, 0x80, 0x80, 0x40), Rgba(0x80, 0x40, 0x20, 0x80)},
-		    {"Modulate x0.5 color", TextureFunction::Modulate, AlphaSource::Vertex, 1, 0, Rgba(0x40, 0x40, 0x40, 0x80), Rgba(0x40, 0x20, 0x10, 0xFF)},
-		    {"Decal, texture alpha x2", TextureFunction::Decal, AlphaSource::Texture, 2, 0, Rgba(0, 0, 0, 0), Rgba(0x80, 0x40, 0x20, 0x80)},
-		    {"Modulate, texture*vertex alpha x4", TextureFunction::Modulate, AlphaSource::TextureTimesVertex, 4, 0, Rgba(0x80, 0x80, 0x80, 0x40),
-		     Rgba(0x80, 0x40, 0x20, 0x40)},
-		    {"Highlight, constant alpha", TextureFunction::Highlight, AlphaSource::Constant, 1, 0.5f, Rgba(0x80, 0x80, 0x80, 0x10), Rgba(0xA0, 0x60, 0x40, 0x80)},
-		    {"None, constant alpha", TextureFunction::None, AlphaSource::Constant, 1, 0.25f, Rgba(0x20, 0x40, 0x60, 0x80), Rgba(0x20, 0x40, 0x60, 0x40)},
+		    {"modulate, vertex alpha", true, false, false, false, false, 0, Rgba(0x80, 0x80, 0x80, 0x40), Rgba(0x80, 0x40, 0x20, 0x80)},
+		    {"modulate x0.5 color", true, false, false, false, false, 0, Rgba(0x40, 0x40, 0x40, 0x80), Rgba(0x40, 0x20, 0x10, 0xFF)},
+		    {"decal, TCC (x2)", true, true, true, false, false, 0, Rgba(0, 0, 0, 0), Rgba(0x80, 0x40, 0x20, 0x80)},
+		    {"modulate, TCC (texture*vertex x4)", true, false, true, false, false, 0, Rgba(0x80, 0x80, 0x80, 0x40), Rgba(0x80, 0x40, 0x20, 0x40)},
+		    {"modulate, TCC doubled (x2)", true, false, true, true, false, 0, Rgba(0x80, 0x80, 0x80, 0x80), Rgba(0x80, 0x40, 0x20, 0x40)},
+		    {"decal, TCC doubled (x1)", true, true, true, true, false, 0, Rgba(0, 0, 0, 0), Rgba(0x80, 0x40, 0x20, 0x40)},
+		    {"untextured, fix alpha 0.25", false, false, false, false, true, 0.25f, Rgba(0x20, 0x40, 0x60, 0x80), Rgba(0x20, 0x40, 0x60, 0x40)},
+		    {"modulate, TCC, fix alpha wins 0.5", true, false, true, false, true, 0.5f, Rgba(0x80, 0x80, 0x80, 0x10), Rgba(0x80, 0x40, 0x20, 0x80)},
 		};
 		int32_t x = 0;
 		for(const auto& c : cases)
 		{
 			DRAW_STATE state;
-			state.textureFunction = c.tfx;
-			state.alphaSource = c.alpha;
-			state.alphaScale = c.alphaScale;
-			state.alphaConstant = c.alphaConstant;
+			state.textured = c.textured;
+			state.decal = c.decal;
+			state.textureAlpha = c.tcc;
+			state.textureAlphaDoubled = c.doubled;
+			state.fixAlpha = c.fix;
+			state.fixValue = c.fixValue;
 			state.texture = texture;
 			std::vector<BATCH_VERTEX> v;
 			Quad(v, static_cast<float>(x), 32, static_cast<float>(x + 8), 40, c.vertex);
@@ -188,8 +233,7 @@ std::string Gpu::GxmApiSelfTest()
 		uint32_t ramp[4] = {Rgba(0, 0, 0, 255), Rgba(200, 0, 0, 255), Rgba(0, 0, 0, 255), Rgba(200, 0, 0, 255)};
 		Texture rampTexture = gpu.CreateTexture(2, 2, TextureFormat::Rgba8, ramp);
 		DRAW_STATE state;
-		state.textureFunction = TextureFunction::Decal;
-		state.alphaSource = AlphaSource::Texture;
+		state.textured = state.decal = state.textureAlpha = state.textureAlphaDoubled = true;
 		state.texture = rampTexture;
 		std::vector<BATCH_VERTEX> v;
 		//s = 0.5 everywhere (between texel centres 0.25 and 0.75): (0 + 200) / 2
@@ -311,10 +355,10 @@ std::string Gpu::GxmApiSelfTest()
 		Texture otherColor = gpu.CreateTexture(32, 32, TextureFormat::Rgba8, nullptr);
 		Target other = gpu.CreateTarget(otherColor, false);
 		gpu.BindTarget(other, false);
-		gpu.Viewport(0, 0, 32, 32);
+		View(32, 32);
 		gpu.ClearColor(Rgba(9, 9, 9, 9));
 		gpu.BindTarget(target, true);
-		gpu.Viewport(0, 0, 64, 64);
+		View(64, 64);
 		v.clear();
 		Quad(v, 16, 0, 24, 16, Rgba(255, 0, 255, 0x80), 0.58f); //fails against the stored 0.6
 		Quad(v, 24, 0, 32, 16, Rgba(255, 255, 255, 0x80), 0.62f); //passes
@@ -342,9 +386,9 @@ std::string Gpu::GxmApiSelfTest()
 		DRAW_STATE state;
 		auto vertex = [](float x, float y, uint32_t rgba) {
 			BATCH_VERTEX v = {};
-			v.x = x;
-			v.y = y;
-			v.z = 0.5f;
+			v.x = ToClipX(x);
+			v.y = ToClipY(y);
+			v.z = 0.0f;
 			v.w = 1;
 			v.r = rgba & 0xFF;
 			v.g = (rgba >> 8) & 0xFF;
@@ -454,10 +498,10 @@ std::string Gpu::GxmApiSelfTest()
 		Texture sourceColor = gpu.CreateTexture(16, 16, TextureFormat::Rgba8, nullptr);
 		Target source = gpu.CreateTarget(sourceColor, false);
 		gpu.BindTarget(source, false);
-		gpu.Viewport(0, 0, 16, 16);
+		View(16, 16);
 		gpu.ClearColor(Rgba(0xAA, 0xBB, 0xCC, 0xDD));
 		gpu.BindTarget(target, true);
-		gpu.Viewport(0, 0, 64, 64);
+		View(64, 64);
 		std::vector<BATCH_VERTEX> v;
 		Quad(v, 0, 32, 8, 40, Rgba(1, 2, 3, 0x80));
 		draw(DRAW_STATE(), v); //scene open on the target
@@ -479,7 +523,7 @@ std::string Gpu::GxmApiSelfTest()
 	//Renderer-written programs: matrix and color uniforms, a sampler, an R8 texture read as rrrr, culling
 	{
 		gpu.BindTarget(target, false);
-		gpu.Viewport(0, 0, 64, 64);
+		View(64, 64);
 		gpu.ClearColor(CLEAR);
 		PROGRAM_DESC desc;
 		desc.name = "test";
@@ -565,7 +609,7 @@ std::string Gpu::GxmApiSelfTest()
 	//The screen: BeginScreen, a draw, read-back, Present
 	{
 		gpu.BeginScreen(Rgba(0x20, 0x00, 0x40, 0xFF));
-		gpu.Viewport(0, 0, 960, 544);
+		View(960, 544);
 		std::vector<BATCH_VERTEX> v;
 		Quad(v, 100, 100, 300, 200, Rgba(0x00, 0xC0, 0x00, 0x80));
 		draw(DRAW_STATE(), v);
@@ -576,7 +620,7 @@ std::string Gpu::GxmApiSelfTest()
 		for(int n = 0; n < 60; n++)
 		{
 			gpu.BeginScreen(Rgba(0x20, 0x00, 0x40, 0xFF));
-			gpu.Viewport(0, 0, 960, 544);
+			View(960, 544);
 			v.clear();
 			Quad(v, static_cast<float>(100 + n * 8), 100, static_cast<float>(300 + n * 8), 300, Rgba(0x00, 0xC0, 0x00, 0x80));
 			draw(DRAW_STATE(), v);
@@ -600,9 +644,9 @@ std::string Gpu::GxmApiSelfTest()
 			{
 				auto& v = vertices[b * perBatch + n];
 				v = {};
-				v.x = static_cast<float>((b * 7 + n * 13) % 512);
-				v.y = static_cast<float>((b * 11 + n * 5) % 512);
-				v.z = static_cast<float>(n % 7) / 7.0f;
+				v.x = static_cast<float>((b * 7 + n * 13) % 512) / 256.0f - 1;
+				v.y = static_cast<float>((b * 11 + n * 5) % 512) / 256.0f - 1;
+				v.z = static_cast<float>(n % 7) / 3.5f - 1;
 				v.w = 1;
 				v.r = static_cast<uint8_t>(b);
 				v.g = static_cast<uint8_t>(n * 3);
@@ -613,7 +657,7 @@ std::string Gpu::GxmApiSelfTest()
 				v.fogS = 1;
 			}
 		DRAW_STATE states[4];
-		states[1].textureFunction = TextureFunction::Modulate;
+		states[1].textured = true;
 		states[1].texture = texture;
 		states[2].blend.enabled = true;
 		states[2].blend.colorSrc = BlendFactor::SrcAlpha;
@@ -625,7 +669,7 @@ std::string Gpu::GxmApiSelfTest()
 		states[3].alphaTest.func = Compare::Greater;
 		states[3].alphaTest.reference = 0.1f;
 		gpu.BindTarget(big, false);
-		gpu.Viewport(0, 0, 512, 512);
+		View(512, 512);
 		gpu.ClearColor(0);
 		gpu.ClearDepth(0);
 		//Warm-up: every variant compiled and patched

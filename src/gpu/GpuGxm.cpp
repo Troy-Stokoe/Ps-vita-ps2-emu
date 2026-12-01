@@ -300,6 +300,21 @@ namespace
 	    "	return tex2D(uTex, vTex);\n"
 	    "}\n";
 
+	//How a batch fragment is made, from DRAW_STATE (Gpu.h: the fixed-function path's formula)
+	enum class TextureFunction : uint32_t
+	{
+		None,     //rgb = color
+		Modulate, //rgb = tex * color * 2
+		Decal,    //rgb = tex
+	};
+	enum class AlphaSource : uint32_t
+	{
+		Vertex,             //color.a * 2
+		Texture,            //tex.a * scale (TCC, decal: 1 doubled, else 2)
+		TextureTimesVertex, //tex.a * color.a * scale (TCC, modulate: 2 doubled, else 4)
+		Constant,           //fixValue
+	};
+
 	//Batch fragment variants: what g_batchFragmentShader (GSH_Hardware.cpp) computes with its uniforms,
 	//specialised. Key: texture function (3 bits), alpha source (2), fog (1), alpha test (4: Compare + 1, 0 = none),
 	//scissor by discard (1)
@@ -335,7 +350,6 @@ namespace
 		case TextureFunction::None: s += "	float3 rgb = vColor.rgb;\n"; break;
 		case TextureFunction::Modulate: s += "	float3 rgb = t.rgb * vColor.rgb * 2.0;\n"; break;
 		case TextureFunction::Decal: s += "	float3 rgb = t.rgb;\n"; break;
-		default: s += "	float3 rgb = t.rgb * vColor.rgb * 2.0 + vColor.a * 2.0;\n"; break;
 		}
 		switch(alpha)
 		{
@@ -480,6 +494,7 @@ namespace
 		}
 
 		Texture CreateTexture(uint32_t width, uint32_t height, TextureFormat, const void* pixels) override;
+		void SetTextureImage(Texture, uint32_t width, uint32_t height, const void* pixels) override;
 		void UpdateTexture(Texture, uint32_t x, uint32_t y, uint32_t width, uint32_t height, const void* pixels, uint32_t strideBytes) override;
 		void DestroyTexture(Texture) override;
 		void* TextureData(Texture, uint32_t& strideBytes) override;
@@ -563,6 +578,7 @@ namespace
 			SceGxmDepthStencilSurface depthSurface;
 			SceGxmRenderTarget* renderTarget = nullptr;
 			uint32_t lastScene = 0;
+			uint32_t depthWidth = 0, depthHeight = 0; //tile-aligned size of the depth memory
 		};
 		struct BUFFER
 		{
@@ -649,6 +665,7 @@ namespace
 		BATCH_FRAGMENT* GetBatchFragment(uint32_t key);
 		const SceGxmTexture* TextureDesc(TEXTURE&, const SAMPLER&);
 
+		bool AllocDepth(TARGET&, uint32_t width, uint32_t height);
 		bool PrepareGeometry(Primitive, const VERTICES&, uint32_t stride);
 		bool TryPrepareGeometry(Primitive, const VERTICES&, uint32_t stride);
 		void IssueGeometry(const VERTICES&);
@@ -1223,6 +1240,10 @@ namespace
 		TARGET* target = GetTarget(m_bound);
 		TEXTURE* color = target ? GetTexture(target->color) : nullptr;
 		if(!color) return false;
+		auto renderTarget = RenderTargetFor(color->width, color->height);
+		if(!renderTarget) return false;
+		//The color grew (SetTextureImage): a depth buffer that covers it (its contents start again)
+		if(target->depth && ((target->depthWidth < color->width) || (target->depthHeight < color->height)) && !AllocDepth(*target, color->width, color->height)) return false;
 		sceGxmColorSurfaceInit(&m_colorSurface, SCE_GXM_COLOR_FORMAT_A8B8G8R8, SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
 		                       SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, color->width, color->height, color->stride / 4, color->memory.cpu);
 		SceGxmDepthStencilSurface* depth = nullptr;
@@ -1232,7 +1253,7 @@ namespace
 			sceGxmDepthStencilSurfaceSetForceLoadMode(&target->depthSurface, load ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
 			depth = &target->depthSurface;
 		}
-		if(!BeginScene(&m_colorSurface, depth, target->renderTarget, nullptr)) return false;
+		if(!BeginScene(&m_colorSurface, depth, renderTarget, nullptr)) return false;
 		m_sceneWidth = color->width;
 		m_sceneHeight = color->height;
 		m_sceneDepth = target->depth;
@@ -1322,8 +1343,9 @@ namespace
 	void CGxmDevice::SetViewportState(float x, float y, float width, float height)
 	{
 		if(m_stateValid && (x == m_setViewport[0]) && (y == m_setViewport[1]) && (width == m_setViewport[2]) && (height == m_setViewport[3])) return;
-		//NDC -1..1 to the viewport, y = -1 at memory row y (as GL with the renderer's targets); depth as given
-		sceGxmSetViewport(m_context, x + width * 0.5f, width * 0.5f, y + height * 0.5f, height * 0.5f, 0.0f, 1.0f);
+		//NDC -1..1 to the viewport, y = -1 at memory row y (as GL with the renderer's targets), depth as GL's
+		//default depth range (window depth = z * 0.5 + 0.5)
+		sceGxmSetViewport(m_context, x + width * 0.5f, width * 0.5f, y + height * 0.5f, height * 0.5f, 0.5f, 0.5f);
 		m_setViewport[0] = x;
 		m_setViewport[1] = y;
 		m_setViewport[2] = width;
@@ -1415,6 +1437,29 @@ namespace
 		return static_cast<Texture>(m_textures.size() - 1);
 	}
 
+	void CGxmDevice::SetTextureImage(Texture handle, uint32_t width, uint32_t height, const void* pixels)
+	{
+		TEXTURE* texture = GetTexture(handle);
+		if(!texture || !width || !height) return;
+		if(m_sceneOpen && (m_sceneColor == handle)) EndScene();
+		uint32_t bpp = (texture->format == TextureFormat::R8) ? 1 : 4;
+		uint32_t stride = AlignUp(width, 8) * bpp;
+		ALLOCATION memory = HeapAlloc(stride * height, 256);
+		if(!memory) return;
+		//The old storage goes once the GPU is done with it; the new one has no GPU work pending
+		FreeLater(texture->memory, Later(texture->lastRead, texture->lastWrite));
+		texture->memory = memory;
+		texture->width = width;
+		texture->height = height;
+		texture->stride = stride;
+		texture->lastRead = texture->lastWrite = *m_notify; //complete
+		texture->descValid = false;
+		if(pixels)
+		{
+			for(uint32_t y = 0; y < height; y++) CopyToGpu(memory.cpu + y * stride, static_cast<const uint8_t*>(pixels) + y * width * bpp, width * bpp);
+		}
+	}
+
 	void CGxmDevice::UpdateTexture(Texture handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height, const void* pixels, uint32_t strideBytes)
 	{
 		TEXTURE* texture = GetTexture(handle);
@@ -1473,6 +1518,23 @@ namespace
 	//---------------------------------------------------------------------------------------------
 	// Targets
 
+	bool CGxmDevice::AllocDepth(TARGET& target, uint32_t width, uint32_t height)
+	{
+		uint32_t depthWidth = AlignUp(width, SCE_GXM_TILE_SIZEX), depthHeight = AlignUp(height, SCE_GXM_TILE_SIZEY);
+		ALLOCATION memory = HeapAlloc(depthWidth * depthHeight * 4, 4096);
+		if(!memory) return false;
+		std::memset(memory.cpu, 0, depthWidth * depthHeight * 4);
+		if(target.depthMemory) FreeLater(target.depthMemory, target.lastScene);
+		target.depthMemory = memory;
+		target.depthWidth = depthWidth;
+		target.depthHeight = depthHeight;
+		sceGxmDepthStencilSurfaceInit(&target.depthSurface, SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, depthWidth, memory.cpu, nullptr);
+		sceGxmDepthStencilSurfaceSetBackgroundDepth(&target.depthSurface, 1.0f);
+		sceGxmDepthStencilSurfaceSetForceStoreMode(&target.depthSurface, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
+		target.depth = true;
+		return true;
+	}
+
 	Target CGxmDevice::CreateTarget(Texture colorHandle, bool depth)
 	{
 		TEXTURE* color = GetTexture(colorHandle);
@@ -1482,18 +1544,7 @@ namespace
 		target.color = colorHandle;
 		target.renderTarget = RenderTargetFor(color->width, color->height);
 		if(!target.renderTarget) return 0;
-		if(depth)
-		{
-			uint32_t depthWidth = AlignUp(color->width, SCE_GXM_TILE_SIZEX), depthHeight = AlignUp(color->height, SCE_GXM_TILE_SIZEY);
-			target.depthMemory = HeapAlloc(depthWidth * depthHeight * 4, 4096);
-			if(!target.depthMemory) return 0;
-			std::memset(target.depthMemory.cpu, 0, depthWidth * depthHeight * 4);
-			sceGxmDepthStencilSurfaceInit(&target.depthSurface, SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, depthWidth,
-			                              target.depthMemory.cpu, nullptr);
-			sceGxmDepthStencilSurfaceSetBackgroundDepth(&target.depthSurface, 1.0f);
-			sceGxmDepthStencilSurfaceSetForceStoreMode(&target.depthSurface, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
-			target.depth = true;
-		}
+		if(depth && !AllocDepth(target, color->width, color->height)) return 0;
 		for(size_t n = 1; n < m_targets.size(); n++)
 		{
 			if(!m_targets[n].used)
@@ -1577,7 +1628,7 @@ namespace
 		m_vertexUniformOwner = m_fragmentUniformOwner = nullptr;
 		m_batchTextureUnit = -1;
 		sceGxmReserveVertexDefaultUniformBuffer(m_context, &uniforms);
-		float depthValues[4] = {depth, 0, 0, 0};
+		float depthValues[4] = {depth * 2.0f - 1.0f, 0, 0, 0}; //window depth 'depth'
 		sceGxmSetUniformDataF(uniforms, m_clearDepthParam, 0, 4, depthValues);
 		sceGxmReserveFragmentDefaultUniformBuffer(m_context, &uniforms);
 		float colorValues[4] = {static_cast<float>(rgba & 0xFF) / 255.0f, static_cast<float>((rgba >> 8) & 0xFF) / 255.0f,
@@ -1962,7 +2013,27 @@ namespace
 			scissorDiscard = !m_regionClipExact && !(aligned(x0, SCE_GXM_TILE_SIZEX, m_sceneWidth) && aligned(y0, SCE_GXM_TILE_SIZEY, m_sceneHeight) &&
 			                                         aligned(x1, SCE_GXM_TILE_SIZEX, m_sceneWidth) && aligned(y1, SCE_GXM_TILE_SIZEY, m_sceneHeight));
 		}
-		uint32_t key = (static_cast<uint32_t>(state.textureFunction) << KEY_TFX_SHIFT) | (static_cast<uint32_t>(state.alphaSource) << KEY_ALPHA_SHIFT) |
+		//The fixed-function formula (Gpu.h DRAW_STATE) as a variant and its constants
+		bool decal = state.textured && state.decal;
+		TextureFunction textureFunction = !state.textured ? TextureFunction::None : decal ? TextureFunction::Decal : TextureFunction::Modulate;
+		AlphaSource alphaSource = AlphaSource::Vertex;
+		float alphaScale = 1, alphaConstant = 0;
+		if(state.fixAlpha)
+		{
+			alphaSource = AlphaSource::Constant;
+			alphaConstant = state.fixValue;
+		}
+		else if(state.textured && state.textureAlpha && !decal)
+		{
+			alphaSource = AlphaSource::TextureTimesVertex;
+			alphaScale = state.textureAlphaDoubled ? 2.0f : 4.0f;
+		}
+		else if(state.textured && state.textureAlpha)
+		{
+			alphaSource = AlphaSource::Texture;
+			alphaScale = state.textureAlphaDoubled ? 1.0f : 2.0f;
+		}
+		uint32_t key = (static_cast<uint32_t>(textureFunction) << KEY_TFX_SHIFT) | (static_cast<uint32_t>(alphaSource) << KEY_ALPHA_SHIFT) |
 		               (state.fog ? KEY_FOG : 0) | (scissorDiscard ? KEY_SCISSOR : 0);
 		if(state.alphaTest.enabled && (state.alphaTest.func != Compare::Always)) key |= (static_cast<uint32_t>(state.alphaTest.func) + 1) << KEY_TEST_SHIFT;
 		TEXTURE* texture = nullptr;
@@ -2025,9 +2096,8 @@ namespace
 			}
 			texture->lastRead = m_nextScene;
 		}
-		//Pixels relative to the viewport to NDC (y = -1 at the viewport's first row), depth 0..1 as given
-		if(!m_viewWidth || !m_viewHeight) Viewport(0, 0, m_sceneWidth, m_sceneHeight);
-		float scale[4] = {2.0f / static_cast<float>(m_viewWidth), 2.0f / static_cast<float>(m_viewHeight), -1.0f, -1.0f};
+		//Positions are in clip space already (the shader's transform kept for other conventions)
+		float scale[4] = {1.0f, 1.0f, 0.0f, 0.0f};
 		float depth[4] = {1.0f, 0.0f, state.fog ? 1.0f : 0.0f, 0.0f};
 		//Default uniform buffers are reserved again only when their values or the program change (a
 		//reservation stays for the draws after it)
@@ -2043,7 +2113,7 @@ namespace
 		}
 		if(fragment->hasUniforms)
 		{
-			float values[12] = {state.alphaScale, state.alphaConstant, state.alphaTest.reference, 0};
+			float values[12] = {alphaScale, alphaConstant, state.alphaTest.reference, 0};
 			if(fragment->fog)
 			{
 				float fog[4] = {static_cast<float>(state.fogColor & 0xFF) / 255.0f, static_cast<float>((state.fogColor >> 8) & 0xFF) / 255.0f,
