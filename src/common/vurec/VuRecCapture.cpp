@@ -452,13 +452,17 @@ bool VuRec::CaptureBlock(CVuBasicBlock& block, CFunction& function, std::string&
 	jitter.Begin();
 	block.CaptureIr(&jitter);
 	jitter.End();
+	return ConvertCaptured(jitter, block.GetBeginAddress(), block.GetEndAddress(), function, error);
+}
 
+bool VuRec::ConvertCaptured(CMipsJitter& jitter, uint32_t begin, uint32_t end, CFunction& function, std::string& error)
+{
 	auto captured = jitter.GetCapturedBlocks();
 	CONVERTER converter{function, error};
 	for(size_t i = 0; i < captured.size(); i++) converter.blockIndex[captured[i].id] = static_cast<uint32_t>(i);
 	function.blocks.resize(captured.size());
-	function.begin = block.GetBeginAddress();
-	function.end = block.GetEndAddress();
+	function.begin = begin;
+	function.end = end;
 	std::vector<ValueId> params;
 	for(size_t i = 0; i < captured.size(); i++)
 	{
