@@ -126,6 +126,12 @@ namespace
 		void SetOptions(const ARM_OPTIONS& options)
 		{
 			m_options = options;
+			m_quotaR9 = m_jitChain && options.quotaInR9;
+		}
+
+		bool IsQuota(const CInst& i) const
+		{
+			return m_quotaR9 && (i.offset == offsetof(CMIPS, m_State.cycleQuota)) && (i.type == Type::I32);
 		}
 
 		bool Compile(std::vector<uint8_t>& code, std::string& error, ARM_INFO* info)
@@ -188,6 +194,7 @@ namespace
 					info->linkSlots[s] = m_linkSlots[s];
 					info->linkSlotDefaults[s] = m_linkSlotDefaults[s];
 				}
+				info->relocs = std::move(m_relocs);
 				info->frameBytes = m_frameBytes;
 				info->gprSpilled = m_gprSpilled;
 				info->qSpilled = m_qSpilled;
@@ -589,6 +596,7 @@ namespace
 			else
 			{
 				callee = {ASM::r4, ASM::r5, ASM::r6, ASM::r7, ASM::r8, ASM::r9, ASM::r10};
+				if(m_quotaR9) callee = {ASM::r4, ASM::r5, ASM::r6, ASM::r7, ASM::r8, ASM::r10};
 				caller = {ASM::rLR};
 			}
 			std::vector<ValueId> intervals;
@@ -693,7 +701,7 @@ namespace
 		bool Rematerializable(ValueId id) const
 		{
 			const auto& i = m_f.insts[id];
-			if((i.op != Op::LoadField) || m_anyContextWrite) return false;
+			if((i.op != Op::LoadField) || m_anyContextWrite || IsQuota(i)) return false;
 			uint32_t size = (i.type == Type::V128) ? 16 : 4;
 			if(m_guestMemory && !IsGuestDataField(i.offset, size)) return false;
 			for(const auto& [lo, hi] : m_written)
@@ -781,6 +789,79 @@ namespace
 				m_asm.Movw(rd, static_cast<uint16_t>(value));
 				if(value >> 16) m_asm.Movt(rd, static_cast<uint16_t>(value >> 16));
 			}
+		}
+
+		//A pointer (always movw/movt: relocated when the code comes from the persistent cache)
+		void LoadPointer(ASM::REGISTER rd, uintptr_t pointer)
+		{
+			ARM_RELOC reloc;
+			reloc.offset = static_cast<uint32_t>(m_stream.GetSize());
+			reloc.kind = ARM_RELOC::MOVW_MOVT;
+			reloc.target = pointer;
+			m_relocs.push_back(reloc);
+			m_asm.Movw(rd, static_cast<uint16_t>(pointer));
+			m_asm.Movt(rd, static_cast<uint16_t>(static_cast<uint32_t>(pointer) >> 16));
+		}
+
+		//The indirect dispatch at an exit (nPC stored): the next block's link entry from the context's table
+		//(entries of 8 bytes: masked guest PC, link entry), falling through on a miss
+		void InlineDispatch(uint32_t pc, bool known)
+		{
+			auto miss = m_asm.CreateLabel();
+			LoadConst(ASM::r3, static_cast<uint32_t>(offsetof(CMIPS, m_indirectTable)));
+			m_asm.Ldr(ASM::r1, ASM::r11, ASM::MakeRegisterLdrAddress(ASM::r3));
+			m_asm.Cmp(ASM::r1, ASM::MakeImmediateAluOperand(0, 0));
+			m_asm.BCc(ASM::CONDITION_EQ, miss);
+			uint32_t indexMask = (1U << CMIPS::INDIRECT_TABLE_BITS) - 1;
+			if(known)
+			{
+				uint32_t masked = pc & m_options.dispatchMask;
+				AddImmScratch(ASM::r1, ((masked >> 2) & indexMask) * 8);
+				m_asm.Ldr(ASM::r2, ASM::r1, ASM::MakeImmediateLdrAddress(0));
+				LoadConst(ASM::r3, masked);
+				m_asm.Cmp(ASM::r2, ASM::r3);
+			}
+			else
+			{
+				m_asm.Ldr(ASM::r0, ASM::r11, ASM::MakeImmediateLdrAddress(offsetof(CMIPS, m_State.nPC)));
+				LoadConst(ASM::r2, m_options.dispatchMask);
+				m_asm.And(ASM::r0, ASM::r0, ASM::r2);
+				m_asm.Ubfx(ASM::r3, ASM::r0, 2, CMIPS::INDIRECT_TABLE_BITS);
+				m_asm.Add(ASM::r1, ASM::r1, ASM::MakeRegisterAluOperand(ASM::r3, ASM::MakeConstantShift(ASM::SHIFT_LSL, 3)));
+				m_asm.Ldr(ASM::r2, ASM::r1, ASM::MakeImmediateLdrAddress(0));
+				m_asm.Cmp(ASM::r2, ASM::r0);
+			}
+			m_asm.BCc(ASM::CONDITION_NE, miss);
+			m_asm.Ldr(ASM::rPC, ASM::r1, ASM::MakeImmediateLdrAddress(4));
+			m_asm.MarkLabel(miss);
+		}
+
+		//r1 += value (r3 scratch)
+		void AddImmScratch(ASM::REGISTER rd, uint32_t value)
+		{
+			ASM::ImmediateAluOperand imm;
+			if(value == 0) return;
+			if(AluImmediate(value, imm))
+			{
+				m_asm.Add(rd, rd, imm);
+				return;
+			}
+			LoadConst(ASM::r3, value);
+			m_asm.Add(rd, rd, ASM::r3);
+		}
+
+		//A jump through a code word holding the chained thunk of 'target' (its offset returned)
+		uint32_t JumpThunk(uintptr_t target)
+		{
+			m_stream.Write32(0xE51FF004); //ldr pc, [pc, #-4]
+			uint32_t offset = static_cast<uint32_t>(m_stream.GetSize());
+			ARM_RELOC reloc;
+			reloc.offset = offset;
+			reloc.kind = ARM_RELOC::THUNK;
+			reloc.target = target;
+			m_relocs.push_back(reloc);
+			m_stream.Write32(static_cast<uint32_t>(Jitter::CCodeGen_AArch32::GetChainedThunk(target)));
+			return offset;
 		}
 
 		//rd = rn + value (rd != rn when value is not an immediate)
@@ -1191,7 +1272,7 @@ namespace
 				m_asm.Sub(ASM::rSP, ASM::rSP, ASM::MakeImmediateAluOperand(0x2, 12)); //0x200
 				//Link entry: the quota from r9 into the context (the code keeps it there), the spill frame
 				m_chainEntry = static_cast<uint32_t>(m_stream.GetSize());
-				m_asm.Str(ASM::r9, ASM::r11, ASM::MakeImmediateLdrAddress(offsetof(CMIPS, m_State.cycleQuota)));
+				if(!m_quotaR9) m_asm.Str(ASM::r9, ASM::r11, ASM::MakeImmediateLdrAddress(offsetof(CMIPS, m_State.cycleQuota)));
 				if(m_frameBytes)
 				{
 					ASM::ImmediateAluOperand imm;
@@ -1272,7 +1353,7 @@ namespace
 					m_asm.Add(ASM::rSP, ASM::rSP, ASM::r12);
 				}
 			}
-			m_asm.Ldr(ASM::r9, ASM::r11, ASM::MakeImmediateLdrAddress(offsetof(CMIPS, m_State.cycleQuota)));
+			if(!m_quotaR9) m_asm.Ldr(ASM::r9, ASM::r11, ASM::MakeImmediateLdrAddress(offsetof(CMIPS, m_State.cycleQuota)));
 			m_asm.Ldr(ASM::r10, ASM::r11, ASM::MakeImmediateLdrAddress(offsetof(CMIPS, m_fastRamBase)));
 		}
 
@@ -1280,7 +1361,8 @@ namespace
 		{
 			if(m_jitChain)
 			{
-				//Back to the executor: the chained epilog (the quota is in the context already)
+				//Back to the executor: the chained epilog (the quota is in the context already, or stored from r9)
+				if(m_quotaR9) m_asm.Str(ASM::r9, ASM::r11, ASM::MakeImmediateLdrAddress(offsetof(CMIPS, m_State.cycleQuota)));
 				LeaveJitFrame();
 				m_asm.Add(ASM::rSP, ASM::rSP, ASM::MakeImmediateAluOperand(0x2, 12)); //0x200
 				m_asm.Ldmia(ASM::rSP, 1 << ASM::r3);
@@ -1761,7 +1843,7 @@ namespace
 						m_asm.Mov(ASM::r1, address);
 					}
 					m_asm.Mov(ASM::r0, ASM::r11);
-					LoadConst(ASM::r12, handler);
+					LoadPointer(ASM::r12, handler);
 					m_asm.Blx(ASM::r12);
 					if(!store)
 					{
@@ -1781,7 +1863,7 @@ namespace
 					if(address != ASM::r1) m_asm.Mov(ASM::r1, address);
 					m_asm.Mov(ASM::r0, ASM::r11);
 					m_asm.Mov(ASM::r2, ASM::rSP);
-					LoadConst(ASM::r12, handler);
+					LoadPointer(ASM::r12, handler);
 					m_asm.Blx(ASM::r12);
 					if(!store)
 					{
@@ -1798,9 +1880,16 @@ namespace
 					m_asm.Ldr(ASM::r12, ASM::r11, ASM::MakeImmediateLdrAddress(offsetof(CMIPS, m_State.nHasException)));
 					m_asm.Cmp(ASM::r12, ASM::MakeImmediateAluOperand(0, 0));
 					m_asm.BCc(ASM::CONDITION_EQ, skip);
-					m_asm.Ldr(ASM::r12, ASM::r11, ASM::MakeImmediateLdrAddress(offsetof(CMIPS, m_State.cycleQuota)));
-					m_asm.Or(ASM::r12, ASM::r12, ASM::MakeImmediateAluOperand(3, 1));
-					m_asm.Str(ASM::r12, ASM::r11, ASM::MakeImmediateLdrAddress(offsetof(CMIPS, m_State.cycleQuota)));
+					if(m_quotaR9)
+					{
+						m_asm.Or(ASM::r9, ASM::r9, ASM::MakeImmediateAluOperand(3, 1));
+					}
+					else
+					{
+						m_asm.Ldr(ASM::r12, ASM::r11, ASM::MakeImmediateLdrAddress(offsetof(CMIPS, m_State.cycleQuota)));
+						m_asm.Or(ASM::r12, ASM::r12, ASM::MakeImmediateAluOperand(3, 1));
+						m_asm.Str(ASM::r12, ASM::r11, ASM::MakeImmediateLdrAddress(offsetof(CMIPS, m_State.cycleQuota)));
+					}
 					m_asm.MarkLabel(skip);
 				}
 				m_asm.BCc(ASM::CONDITION_AL, done);
@@ -1837,6 +1926,12 @@ namespace
 					else m_asm.Vld1_32x4(d, ASM::r12);
 					CommitQ(id, d);
 				}
+				else if(IsQuota(i))
+				{
+					auto d = DefR(id);
+					m_asm.Mov(d, ASM::r9);
+					CommitR(id, d);
+				}
 				else
 				{
 					auto d = DefR(id);
@@ -1851,6 +1946,11 @@ namespace
 					AddImm(ASM::r12, ASM::r11, i.offset);
 					if(i.offset & 15) Vst1Unaligned(a, ASM::r12);
 					else m_asm.Vst1_32x4(a, ASM::r12);
+				}
+				else if(IsQuota(i))
+				{
+					auto a = UseR(i.a, ASM::r0);
+					m_asm.Mov(ASM::r9, a);
 				}
 				else
 				{
@@ -2233,8 +2333,10 @@ namespace
 			case Op::Call:
 			{
 				for(size_t n = 0; n < i.args.size(); n++) UseRInto(i.args[n], static_cast<ASM::REGISTER>(n));
-				LoadConst(ASM::r12, i.cst[0]);
+				if(m_quotaR9) m_asm.Str(ASM::r9, ASM::r11, ASM::MakeImmediateLdrAddress(offsetof(CMIPS, m_State.cycleQuota))); //a call may read or write it
+				LoadPointer(ASM::r12, static_cast<uintptr_t>(i.cst[0]));
 				m_asm.Blx(ASM::r12);
+				if(m_quotaR9) m_asm.Ldr(ASM::r9, ASM::r11, ASM::MakeImmediateLdrAddress(offsetof(CMIPS, m_State.cycleQuota)));
 				if(m_clamp) LoadClampMasks();
 				if(Defines(i))
 				{
@@ -2311,7 +2413,6 @@ namespace
 				if(m_jitChain)
 				{
 					LeaveJitFrame();
-					uint32_t thunk = static_cast<uint32_t>(Jitter::CCodeGen_AArch32::GetChainedThunk(static_cast<uintptr_t>(i.cst[0])));
 					//The constant nPC this exit leaves to, if any
 					uint32_t exitPc = 0;
 					bool exitPcKnown = false;
@@ -2332,20 +2433,17 @@ namespace
 						if(m_options.linkPcs[s] && (!exitPcKnown || (exitPc != m_options.linkPcs[s]))) continue;
 						slot = s;
 					}
-					if((slot < 0) && m_options.dispatch)
-						thunk = static_cast<uint32_t>(Jitter::CCodeGen_AArch32::GetChainedThunk(m_options.dispatch));
+					uintptr_t target = static_cast<uintptr_t>(i.cst[0]);
+					if((slot < 0) && m_options.dispatch) target = m_options.dispatch;
+					if((slot < 0) && m_options.dispatch && m_options.inlineDispatch) InlineDispatch(exitPc, exitPcKnown);
+					//A link slot (the executor patches its word to the next block), or the next block through the
+					//JIT's chained thunk of the exit's target (the indirect dispatch)
+					uint32_t word = JumpThunk(target);
 					if(slot >= 0)
 					{
-						//A link slot: ldr pc, [pc, #-4] and the word (the executor patches it to the next block)
-						m_stream.Write32(0xE51FF004);
-						m_linkSlots[slot] = static_cast<int32_t>(m_stream.GetSize());
-						m_linkSlotDefaults[slot] = thunk;
-						m_stream.Write32(thunk);
-						break;
+						m_linkSlots[slot] = static_cast<int32_t>(word);
+						m_linkSlotDefaults[slot] = static_cast<uint32_t>(Jitter::CCodeGen_AArch32::GetChainedThunk(target));
 					}
-					//The next block through the JIT's chained thunk of the exit's target (the indirect dispatch)
-					LoadConst(ASM::r12, thunk);
-					m_asm.Bx(ASM::r12);
 					break;
 				}
 				if(m_chainTable)
@@ -2376,9 +2474,11 @@ namespace
 		const CFunction& m_f;
 		const uint32_t* m_chainTable = nullptr;
 		bool m_jitChain = false;
+		bool m_quotaR9 = false;
 		ARM_OPTIONS m_options;
 		int32_t m_linkSlots[2] = {-1, -1};
 		uint32_t m_linkSlotDefaults[2] = {};
+		std::vector<ARM_RELOC> m_relocs;
 		uint32_t m_chainEntry = 0;
 		std::vector<VALUE> m_values;
 		std::vector<uint16_t> m_valueInstructions;

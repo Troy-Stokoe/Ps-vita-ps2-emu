@@ -152,6 +152,27 @@ halves included; VU0 flag rings updated per FMAC). The gains come from regions:
   no thread has spare. A gain needs both faster code (the VU0 flag rings per FMAC, upper-half stores,
   quota/nPC per member) and compilation paid once (a persistent cache like the JIT's).
 
+## Cache and code (1 Dec 2026, later)
+
+- **Persistent cache**: traces go to the JIT cache file (category EERC, key: start, first block's
+  code, settings); the record holds the members' ranges and guest code, checked before use, then the
+  ARM code with relocations (handler and call pointers as movw/movt, exits as code words holding
+  chained thunks). Warm runs load ~90% of traces (168 of 188); compiling then costs ~5 ms a frame.
+- **Optimizer**: dead stores as a greatest fixed point (loops no longer stop them); stores dead on the
+  hot way out of a block moved to its cold exit path (SinkStores); the EE's delayed branch
+  (`nDelayedJumpAddr = c ? target : 1`, compared with 1) folded to a branch on c;
+  nDelayedJumpAddr survives memory handlers. The quota does not: VuRec's exception poison after a
+  handler sets its top bits.
+- **Back end**: exits look the next block up in the indirect table inline (constant nPC: the entry
+  found at compile time), so each exit's jump is predicted on its own; the quota in r9 as in the JIT.
+- **RE4 (warm, steady fps)**: cache + optimizer + inline dispatch 5.14 against 5.10 (EE 87 / 88);
+  plus quota in r9: 5.16 against 5.08 (EE 86 / 89). Promotion on again (exits out of line, cached):
+  4.85-4.90, EE 102-104: still worse. Vita verify: 129,652 trace executions, 0 mismatches.
+- **Why the gain is small**: EeRec runs ~40% fewer ARM instructions than the JIT on the same code,
+  and EE time moves 2-3 ms. RE4's EE profile is flat (100 hottest 32-byte buckets: 50% of samples;
+  400: 82%) and the traces cover about that much code, so the time is not instruction count:
+  likely memory stalls (guest loads) and VU0 float latency chains. EeRec stays off by default.
+
 ## The other threads (to halve RE4, not covered by EeRec)
 
 - VU1 worker: RE4's native skinning and world handler (116 ms) are RE4-only code: faster versions

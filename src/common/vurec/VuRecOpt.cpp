@@ -82,6 +82,7 @@ namespace
 				}
 			}
 			DeadStoresGlobal(stats);
+			if(SinkStores(stats)) DeadStoresGlobal(stats);
 			DeadCode(stats);
 			if(m_guardOffset) stats.guards++;
 			InsertGuard();
@@ -1003,6 +1004,31 @@ namespace
 						inst.target = taken ? inst.target : inst.next;
 						inst.a = inst.b = 0;
 						stats.branchesFolded++;
+						break;
+					}
+					//(c ? X : Y) ==/!= K with exactly one of X, Y equal to K: a branch on c's compare (the EE's
+					//delayed branch: nDelayedJumpAddr = cond ? target : 1, then compared with 1)
+					if(kb && ((inst.cond == Cond::EQ) || (inst.cond == Cond::NE)) && (m_f.insts[inst.a].op == Op::Select))
+					{
+						const auto& select = m_f.insts[inst.a];
+						uint32_t x = 0, y = 0;
+						if(!IsConst(select.b, x) || !IsConst(select.c, y) || (x == y) || ((x != cb) && (y != cb))) break;
+						const auto& test = m_f.insts[select.a];
+						if((test.op != Op::Cmp) || (test.type != Type::I32)) break;
+						//Taken when the select picks K (== K) or does not (!= K); it picks X when test holds
+						bool whenTest = (x == cb) == (inst.cond == Cond::EQ);
+						Cond cond = test.cond;
+						ValueId a = test.a, b = test.b;
+						if(!whenTest)
+						{
+							static const Cond inverse[] = {Cond::Never, Cond::NE, Cond::EQ, Cond::AE, Cond::AB, Cond::BE, Cond::BL, Cond::GE, Cond::GT, Cond::LE, Cond::LT};
+							if(cond == Cond::Never) break;
+							cond = inverse[static_cast<int>(cond)];
+						}
+						inst.cond = cond;
+						inst.a = a;
+						inst.b = b;
+						stats.folded++;
 					}
 					break;
 				}
@@ -1554,25 +1580,29 @@ namespace
 			}
 		}
 
-		//Across blocks: a block's end is covered where all of its successors' entries are (a
-		//successor not done yet, a back edge, covers nothing; leaving the function covers nothing)
+		//Across blocks: a block's end is covered where all of its successors' entries are (leaving the
+		//function covers nothing). Loops: the greatest fixed point (a word is dead where every path
+		//overwrites it before anything reads it or the function leaves), from 'every word stored
+		//somewhere' down; the stores are removed once it is reached
 		void DeadStoresGlobal(OPT_STATS& stats)
 		{
 			auto order = ReversePostOrder();
-			std::vector<std::set<uint32_t>> entries(m_f.blocks.size());
+			std::set<uint32_t> all;
+			for(const auto& block : m_f.blocks)
+				for(ValueId id : block.insts)
+				{
+					const auto& inst = m_f.insts[id];
+					if(inst.op != Op::StoreField) continue;
+					uint32_t size = (inst.type == Type::V128) ? 16 : 4;
+					for(uint32_t w = inst.offset; w < inst.offset + size; w += 4) all.insert(w);
+				}
+			std::vector<std::set<uint32_t>> entries(m_f.blocks.size(), all);
 			std::vector<uint8_t> done(m_f.blocks.size(), 0);
-			for(size_t n = order.size(); n-- > 0;)
-			{
-				uint32_t b = order[n];
+			auto exitOf = [&](uint32_t b) {
 				std::set<uint32_t> exit;
 				bool first = true;
 				for(uint32_t s : Successors(m_f.blocks[b]))
 				{
-					if(!done[s])
-					{
-						exit.clear();
-						break;
-					}
 					if(first)
 					{
 						exit = entries[s];
@@ -1584,13 +1614,177 @@ namespace
 						if(entries[s].count(w)) both.insert(w);
 					exit.swap(both);
 				}
-				entries[b] = DeadStores(m_f.blocks[b], stats, std::move(exit));
+				return exit;
+			};
+			bool changed = !all.empty();
+			for(int pass = 0; changed && (pass < 16); pass++)
+			{
+				changed = false;
+				for(size_t n = order.size(); n-- > 0;)
+				{
+					uint32_t b = order[n];
+					auto entry = DeadStores(m_f.blocks[b], stats, exitOf(b), false);
+					if(entry != entries[b])
+					{
+						entries[b] = std::move(entry);
+						changed = true;
+					}
+				}
+			}
+			if(changed)
+			{
+				//No fixed point (not seen): what a single pass without loops gives (nothing across back edges)
+				for(auto& e : entries) e.clear();
+				for(size_t n = order.size(); n-- > 0;)
+				{
+					uint32_t b = order[n];
+					std::set<uint32_t> exit;
+					bool first = true, back = false;
+					for(uint32_t s : Successors(m_f.blocks[b]))
+					{
+						if(!done[s]) back = true;
+						if(first)
+						{
+							exit = entries[s];
+							first = false;
+							continue;
+						}
+						std::set<uint32_t> both;
+						for(uint32_t w : exit)
+							if(entries[s].count(w)) both.insert(w);
+						exit.swap(both);
+					}
+					if(back) exit.clear();
+					entries[b] = DeadStores(m_f.blocks[b], stats, std::move(exit), false);
+					done[b] = 1;
+				}
+			}
+			for(uint32_t b : order)
+			{
+				DeadStores(m_f.blocks[b], stats, exitOf(b), true);
 				done[b] = 1;
 			}
+			m_deadAtEntry = std::move(entries);
+			m_deadAtEntryDone = std::move(done);
+		}
+
+		//Stores dead on one way out of a block (overwritten there before anything reads them) but not on
+		//the other, when that other way only leaves the function (an exit path: no way back) and is
+		//entered from this block only: moved to the start of that exit path. Traces check the quota in
+		//every member and leave when it is spent; the registers, nPC and quota written before such a
+		//check are then stored on that (cold) exit only
+		bool SinkStores(OPT_STATS& stats)
+		{
+			size_t count = m_f.blocks.size();
+			std::vector<uint32_t> preds(count, 0);
+			for(const auto& block : m_f.blocks)
+				for(uint32_t t : Successors(block)) preds[t]++;
+			//Exit paths: blocks from which every path leaves without coming back (no cycles)
+			std::vector<uint8_t> exitOnly(count, 0);
+			auto order = ReversePostOrder();
+			for(size_t n = order.size(); n-- > 0;)
+			{
+				uint32_t b = order[n];
+				const auto& insts = m_f.blocks[b].insts;
+				if(insts.empty()) continue;
+				const auto& last = m_f.insts[insts.back()];
+				if((last.op == Op::Return) || (last.op == Op::ExitDyn))
+				{
+					exitOnly[b] = 1;
+					continue;
+				}
+				auto succ = Successors(m_f.blocks[b]);
+				bool all = !succ.empty();
+				for(uint32_t t : succ) all = all && exitOnly[t] && (t != b);
+				exitOnly[b] = all;
+			}
+			bool moved = false;
+			for(uint32_t b = 0; b < count; b++)
+			{
+				auto& block = m_f.blocks[b];
+				if(block.insts.empty()) continue;
+				const auto& last = m_f.insts[block.insts.back()];
+				if(last.op != Op::CondJmp) continue;
+				uint32_t ways[2] = {last.target, last.next};
+				if(ways[0] == ways[1]) continue;
+				for(int side = 0; side < 2; side++)
+				{
+					uint32_t cold = ways[side], hot = ways[side ^ 1];
+					if(!exitOnly[cold] || (preds[cold] != 1) || exitOnly[hot] || !m_deadAtEntryDone[hot]) continue;
+					std::set<uint32_t> sinkable;
+					for(uint32_t w : m_deadAtEntry[hot])
+						if(!m_deadAtEntry[cold].count(w)) sinkable.insert(w);
+					if(sinkable.empty()) continue;
+					std::vector<ValueId> sunk;
+					auto read = [&](uint32_t offset, uint32_t size) {
+						for(uint32_t w = offset; w < offset + size; w += 4) sinkable.erase(w);
+					};
+					for(size_t n = block.insts.size(); n-- > 0 && !sinkable.empty();)
+					{
+						ValueId id = block.insts[n];
+						const auto& inst = m_f.insts[id];
+						switch(inst.op)
+						{
+						case Op::StoreField:
+						{
+							uint32_t size = (inst.type == Type::V128) ? 16 : 4;
+							bool all = true;
+							for(uint32_t w = inst.offset; w < inst.offset + size; w += 4) all = all && sinkable.count(w);
+							if(all)
+							{
+								sunk.push_back(id);
+								block.insts.erase(block.insts.begin() + n);
+							}
+							else
+							{
+								read(inst.offset, size); //partly needed both ways: what it covers stays
+							}
+							break;
+						}
+						case Op::LoadField:
+							read(inst.offset, (inst.type == Type::V128) ? 16 : 4);
+							break;
+						case Op::LoadRef:
+						case Op::LoadRefMasked:
+						case Op::StoreRef:
+						case Op::StoreRefMasked:
+						{
+							auto ref = RefOf(inst.a);
+							if(ref.kind == RefKind::Other) break;
+							uint32_t lo = 0, hi = 0;
+							if(ContextRange(inst, lo, hi)) read(lo, hi - lo);
+							else sinkable.clear();
+							break;
+						}
+						case Op::Call:
+						case Op::ExitDyn:
+						case Op::Return:
+						case Op::Bail:
+							sinkable.clear();
+							break;
+						case Op::GuestLoad:
+						case Op::GuestStore:
+							for(auto it = sinkable.begin(); it != sinkable.end();)
+								it = IsGuestDataField(*it, 4) ? std::next(it) : sinkable.erase(it);
+							break;
+						default:
+							break;
+						}
+					}
+					if(sunk.empty()) continue;
+					//In their order, at the exit path's start
+					auto& target = m_f.blocks[cold].insts;
+					target.insert(target.begin(), sunk.rbegin(), sunk.rend());
+					stats.storesSunk += static_cast<uint32_t>(sunk.size());
+					moved = true;
+					break; //this block's stores went one way
+				}
+			}
+			return moved;
 		}
 
 		//Walking backwards: 4-byte words of the context overwritten later (and not read in between)
-		std::set<uint32_t> DeadStores(CBlock& block, OPT_STATS& stats, std::set<uint32_t> covered)
+		std::set<uint32_t> DeadStores(CBlock& block, OPT_STATS& stats, std::set<uint32_t> covered, bool apply = true)
 		{
 			//Flag ring slots written later in this block, not read in between
 			std::set<RING_KEY> ringCovered;
@@ -1618,8 +1812,11 @@ namespace
 					{
 						if(ringCovered.count(key))
 						{
-							inst.op = Op::Nop;
-							stats.storesRemoved++;
+							if(apply)
+							{
+								inst.op = Op::Nop;
+								stats.storesRemoved++;
+							}
 							continue;
 						}
 						for(uint32_t w = base; w < base + RING_BYTES; w += 4) covered.erase(w);
@@ -1645,8 +1842,11 @@ namespace
 					for(uint32_t w = inst.offset; w < inst.offset + size; w += 4) dead = dead && covered.count(w);
 					if(dead)
 					{
-						inst.op = Op::Nop;
-						stats.storesRemoved++;
+						if(apply)
+						{
+							inst.op = Op::Nop;
+							stats.storesRemoved++;
+						}
 						break;
 					}
 					for(uint32_t w = inst.offset; w < inst.offset + size; w += 4) covered.insert(w);
@@ -1738,6 +1938,8 @@ namespace
 
 		CFunction& m_f;
 		std::vector<ValueId> m_replace;
+		std::vector<std::set<uint32_t>> m_deadAtEntry; //DeadStoresGlobal: context words dead at each block's start
+		std::vector<uint8_t> m_deadAtEntryDone;
 		uint32_t m_guardOffset = 0; //ordered pipeTime compares folded: the entry guard's K
 		bool m_driftKnown = false, m_driftOk = false;
 		uint32_t m_drift = 0;

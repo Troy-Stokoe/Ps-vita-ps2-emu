@@ -12,6 +12,7 @@ namespace VuRec
 		uint64_t lanesExtracted = 0;
 		uint64_t lanesInserted = 0;
 		uint64_t storesRemoved = 0;
+		uint64_t storesSunk = 0; //moved onto exit paths (SinkStores)
 		uint64_t folded = 0;
 		uint64_t branchesFolded = 0;
 		uint64_t removed = 0;

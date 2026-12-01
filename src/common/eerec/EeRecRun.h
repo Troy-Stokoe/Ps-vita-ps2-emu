@@ -35,4 +35,8 @@ namespace EeRec
 	extern uint32_t g_maxMembers;
 	//Traces: guest registers as values stored only at the exits (off: loads forwarded, stores where they are)
 	extern bool g_promote;
+	//Trace exits look the next block up themselves (the indirect table, inline) before the shared thunk (on)
+	extern bool g_inlineDispatch;
+	//Trace code keeps the cycle quota in r9 like the JIT (on)
+	extern bool g_quotaR9;
 }

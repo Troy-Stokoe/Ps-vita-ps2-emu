@@ -14,6 +14,7 @@
 #include <sstream>
 #include <vector>
 #include "BasicBlock.h"
+#include "JitCache.h"
 #include "MIPS.h"
 #include "MipsJitter.h"
 #include "MemoryFunction.h"
@@ -33,6 +34,8 @@ bool EeRec::g_regions = true;
 bool EeRec::g_singles = true;
 uint32_t EeRec::g_maxMembers = 8;
 bool EeRec::g_promote = false;
+bool EeRec::g_inlineDispatch = true;
+bool EeRec::g_quotaR9 = true;
 
 namespace
 {
@@ -44,6 +47,7 @@ namespace
 		uint32_t built = 0, regions = 0, singles = 0, linkSlots = 0, loops = 0, members = 0;
 		uint64_t guestInstructions = 0, armBytes = 0, irCaptured = 0, irOptimized = 0, armInstructions = 0;
 		std::map<std::string, uint32_t> failed; //reason -> starts
+		uint32_t cacheHits = 0, cacheStored = 0, cacheStale = 0, cacheUncacheable = 0;
 		uint64_t executions = 0, verified = 0, slowPath = 0, mismatches = 0, ulpMismatches = 0, logged = 0;
 		VuRec::OPT_STATS optStats;
 	} g_run;
@@ -420,6 +424,8 @@ namespace
 		std::vector<VuRec::CFunction> members;
 		std::vector<Tier2::RANGE> ranges;
 		std::vector<uint32> code; //the members' guest code when captured (installed only if unchanged)
+		CJitCache::KEY cacheKey;  //where the code goes in the persistent cache
+		uint32 dispatchMask = 0;
 		bool ok = false;
 		std::string error;
 		std::vector<uint8_t> arm;
@@ -447,6 +453,73 @@ namespace
 		return code;
 	}
 
+	//Persistent cache (Play's JIT cache file, its own category): a trace is found by its start and the
+	//code of its first block; the record holds the members' ranges and guest code (checked before the
+	//code is used: the trace may have been gathered over other code) then the ARM code, relocated
+	constexpr uint32 CACHE_CATEGORY = 0x45455243; //EERC
+	constexpr uint32 CACHE_VERSION = 1;
+
+	CJitCache::KEY CacheKey(CMIPS& context, uint32 address)
+	{
+		uint32 branch = MIPS_INVALID_PC;
+		uint32 end = BlockEnd(context, address, branch);
+		uint64 h0 = 0xCBF29CE484222325ULL, h1 = 0x84222325CBF29CE4ULL;
+		for(uint32 a = address; a <= end; a += 4)
+		{
+			uint32 word = context.m_pMemoryMap->GetInstruction(a);
+			h0 = (h0 ^ word) * 0x100000001B3ULL;
+			h1 = (h1 ^ (word + a)) * 0x100000001B3ULL;
+		}
+		CJitCache::KEY key;
+		key.category = CACHE_CATEGORY;
+		key.begin = address;
+		key.size = (end - address) / 4 + 1;
+		key.hints = CACHE_VERSION | (EeRec::g_maxMembers << 8) | (EeRec::g_promote << 16) | (EeRec::g_regions << 17) | (EeRec::g_singles << 18) |
+		            (EeRec::g_inlineDispatch << 19) | (EeRec::g_quotaR9 << 20);
+		key.hash.nD0 = h0;
+		key.hash.nD1 = h1;
+		return key;
+	}
+
+	void CacheStore(const JOB& job)
+	{
+		auto& cache = CJitCache::GetInstance();
+		if(!cache.IsOpen()) return;
+		std::vector<uint32> meta;
+		meta.push_back(job.firstEnd);
+		meta.push_back(job.instructions);
+		meta.push_back(static_cast<uint32>(job.ranges.size()));
+		for(const auto& r : job.ranges)
+		{
+			meta.push_back(r.begin);
+			meta.push_back(r.end);
+		}
+		meta.insert(meta.end(), job.code.begin(), job.code.end());
+		uint32 metaBytes = static_cast<uint32>((meta.size() + 1) * 4);
+		CJitCache::ENTRY entry;
+		entry.code.resize(metaBytes);
+		uint32 words = static_cast<uint32>(meta.size());
+		std::memcpy(entry.code.data(), &words, 4);
+		std::memcpy(entry.code.data() + 4, meta.data(), meta.size() * 4);
+		entry.code.insert(entry.code.end(), job.arm.begin(), job.arm.end());
+		for(const auto& r : job.info.relocs)
+		{
+			CJitCache::RELOC reloc;
+			reloc.offset = metaBytes + r.offset;
+			reloc.type = (r.kind == VuRec::ARM_RELOC::THUNK) ? CJitCache::RELOC_THUNK : CJitCache::RELOC_MOVW_MOVT;
+			if(!cache.Classify(r.target, reloc.range, reloc.rangeOffset))
+			{
+				g_run.cacheUncacheable++;
+				return;
+			}
+			entry.relocs.push_back(reloc);
+		}
+		entry.linkEntryOffset = metaBytes + job.info.chainEntry;
+		for(int s = 0; s < 2; s++) entry.trampolineOffset[s] = (job.info.linkSlots[s] >= 0) ? metaBytes + job.info.linkSlots[s] : ~0U;
+		cache.Store(job.cacheKey, std::move(entry));
+		g_run.cacheStored++;
+	}
+
 	void CompileJob(JOB& job)
 	{
 		std::vector<const VuRec::CFunction*> pointers;
@@ -466,7 +539,82 @@ namespace
 		options.linkPcs[0] = job.linkNext;
 		options.linkPcs[1] = job.linkBranch;
 		options.dispatch = reinterpret_cast<uintptr_t>(&RegionExitTrampoline);
+		options.inlineDispatch = EeRec::g_inlineDispatch;
+		options.quotaInR9 = EeRec::g_quotaR9;
+		options.dispatchMask = job.dispatchMask;
 		job.ok = VuRec::CompileArm(f, job.arm, job.error, &job.info, nullptr, &options);
+		if(job.ok) CacheStore(job);
+	}
+
+	std::shared_ptr<CBasicBlock> CacheFind(CMIPS& context, uint32 address, const CJitCache::KEY& key, const std::function<bool(uint32)>& excluded,
+	                                       std::vector<Tier2::RANGE>& ranges)
+	{
+		auto& cache = CJitCache::GetInstance();
+		CJitCache::ENTRY entry;
+		if(!cache.IsOpen() || !cache.Find(key, entry)) return nullptr;
+		auto stale = [&]() -> std::shared_ptr<CBasicBlock> {
+			g_run.cacheStale++;
+			return nullptr;
+		};
+		const uint8* data = entry.code.data();
+		auto word = [&](size_t n) {
+			uint32 w = 0;
+			std::memcpy(&w, data + n * 4, 4);
+			return w;
+		};
+		if(entry.code.size() < 16) return stale();
+		uint32 words = word(0);
+		size_t metaBytes = (static_cast<size_t>(words) + 1) * 4;
+		if((words < 3) || (metaBytes > entry.code.size())) return stale();
+		uint32 firstEnd = word(1), instructions = word(2), count = word(3);
+		if(4 + static_cast<size_t>(count) * 2 > static_cast<size_t>(words) + 1) return stale();
+		std::vector<Tier2::RANGE> cachedRanges;
+		size_t n = 4;
+		for(uint32 r = 0; r < count; r++, n += 2)
+		{
+			Tier2::RANGE range;
+			range.begin = word(n);
+			range.end = word(n + 1);
+			if((range.end < range.begin) || (range.end - range.begin > 0x1000)) return stale();
+			if((range.begin != address) && excluded(range.begin)) return stale();
+			cachedRanges.push_back(range);
+		}
+		//The guest code the trace was compiled from
+		for(const auto& r : cachedRanges)
+			for(uint32 a = r.begin; a <= r.end; a += 4, n++)
+				if((n > words) || (context.m_pMemoryMap->GetInstruction(a) != word(n))) return stale();
+		if(n != static_cast<size_t>(words) + 1) return stale();
+		//The ARM code, relocated (pointers into this executable, chained thunks made here)
+		std::vector<uint8_t> arm(entry.code.begin() + metaBytes, entry.code.end());
+		for(const auto& reloc : entry.relocs)
+		{
+			if((reloc.offset < metaBytes) || (reloc.offset + 4 > entry.code.size())) return stale();
+			uintptr_t value = cache.Resolve(reloc.range, reloc.rangeOffset);
+			if(!value) return stale();
+			if(reloc.type == CJitCache::RELOC_THUNK) value = Jitter::CCodeGen_AArch32::GetChainedThunk(value);
+			CJitCache::ApplyReloc(arm.data(), reloc.type, reloc.offset - static_cast<uint32>(metaBytes), value);
+		}
+		VuRec::ARM_INFO info;
+		info.chainEntry = entry.linkEntryOffset - static_cast<uint32>(metaBytes);
+		for(int s = 0; s < 2; s++)
+		{
+			if(entry.trampolineOffset[s] == ~0U) continue;
+			info.linkSlots[s] = static_cast<int32_t>(entry.trampolineOffset[s] - metaBytes);
+			std::memcpy(&info.linkSlotDefaults[s], arm.data() + info.linkSlots[s], 4);
+		}
+		auto block = std::make_shared<CEeRecBlock>(context, address, firstEnd);
+		block->Install(arm, info);
+		ranges = cachedRanges;
+		g_run.cacheHits++;
+		g_run.built++;
+		if(cachedRanges.size() > 1) g_run.regions++;
+		else g_run.singles++;
+		g_run.members += count;
+		g_run.guestInstructions += instructions;
+		g_run.armBytes += arm.size();
+		g_run.linkSlots += (info.linkSlots[0] >= 0) + (info.linkSlots[1] >= 0);
+		if((g_run.built & 63) == 0) EeRec::WriteRunSummary();
+		return block;
 	}
 
 	void CompilerThread()
@@ -542,9 +690,13 @@ namespace
 			if((g_run.built & 63) == 0) EeRec::WriteRunSummary();
 			return block;
 		}
-		//Captured now (the EE thread), compiled by the worker
+		//From the persistent cache, else captured now (the EE thread) and compiled by the worker
+		CJitCache::KEY key = CacheKey(context, address);
+		if(auto cached = CacheFind(context, address, key, excluded, ranges)) return cached;
 		auto job = std::make_unique<JOB>();
 		job->address = address;
+		job->cacheKey = key;
+		job->dispatchMask = context.m_indirectAddressMask;
 		uint32 firstBranch = MIPS_INVALID_PC;
 		if(!GatherMembers(context, address, excluded, job->members, job->ranges, job->firstEnd, firstBranch, job->instructions)) return nullptr;
 		if((job->members.size() == 1) && !EeRec::g_singles)
@@ -665,6 +817,8 @@ std::string EeRec::RunSummary()
 	    << " single blocks), " << r.guestInstructions << " EE instructions, " << r.armBytes / 1024 << " KB of code; IR " << r.irCaptured << " captured, "
 	    << r.irOptimized << " optimized; " << r.linkSlots << " link slots, " << r.loops << " looping on their start; inline ARM instructions per EE instruction "
 	    << (r.guestInstructions ? static_cast<double>(r.armInstructions) / r.guestInstructions : 0.0) << "\n";
+	out << "  persistent cache: " << r.cacheHits << " traces loaded, " << r.cacheStored << " stored, " << r.cacheStale << " stale (other code), "
+	    << r.cacheUncacheable << " not storable\n";
 	for(const auto& [why, n] : r.failed) out << "  not built (" << n << "): " << why << "\n";
 	if(r.mode == RUN_MODE::VERIFY)
 		out << "  verify: " << r.executions << " executions, " << r.verified << " compared, " << r.slowPath << " reached a memory handler, " << r.mismatches
