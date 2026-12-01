@@ -23,6 +23,8 @@ set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d ATTRIBUTE2=12")
 
 add_executable(vitaps2
 	src/vita/main_vita.cpp
+	src/gpu/GxmCore.cpp
+	src/gpu/GxmCore.h
 	src/vita/CpuScreen.cpp
 	src/vita/CpuScreen.h
 	src/vita/FastNew.cpp
@@ -34,7 +36,7 @@ add_executable(vitaps2
 	src/vita/SH_Vita.cpp
 	src/vita/SH_Vita.h
 )
-target_include_directories(vitaps2 PRIVATE src/vita src/common)
+target_include_directories(vitaps2 PRIVATE src/vita src/common src/gpu)
 target_compile_options(vitaps2 PRIVATE -Wall)
 target_compile_definitions(vitaps2 PRIVATE VITAPS2_DATA_DIR="${VITAPS2_DATA_DIR}")
 # vita-elf-create appends the SCE module info and import tables (a few KB,

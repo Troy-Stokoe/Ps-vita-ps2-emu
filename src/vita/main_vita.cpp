@@ -72,6 +72,7 @@
 #include "Log.h"
 #include "GameProfiles.h"
 #include "JitCacheSetup.h"
+#include "GxmCore.h"
 #include "ee/PS2OS.h"
 #include "iop/IopBios.h"
 #include "Theme.h"
@@ -2223,6 +2224,72 @@ namespace
 	}
 }
 
+//The GXM self test's draws through vitaGL (2000 batches of 64 vertices into a 512x512 FBO, uniforms per draw)
+static std::string GlDrawCostTest()
+{
+	std::string report;
+	char line[256];
+	const char* vs = "attribute vec2 aPosition;\nattribute vec4 aColor;\nuniform vec4 uScale;\nvarying vec4 vColor;\nvoid main()\n{\n	gl_Position = vec4(aPosition * uScale.xy + uScale.zw, 0.5, 1.0);\n	vColor = aColor;\n}\n";
+	const char* fs = "varying vec4 vColor;\nvoid main()\n{\n	gl_FragColor = vColor;\n}\n";
+	auto compile = [](GLenum type, const char* source) {
+		GLuint shader = glCreateShader(type);
+		glShaderSource(shader, 1, &source, nullptr);
+		glCompileShader(shader);
+		return shader;
+	};
+	GLuint program = glCreateProgram();
+	glAttachShader(program, compile(GL_VERTEX_SHADER, vs));
+	glAttachShader(program, compile(GL_FRAGMENT_SHADER, fs));
+	glBindAttribLocation(program, 0, "aPosition");
+	glBindAttribLocation(program, 1, "aColor");
+	glLinkProgram(program);
+	GLint scale = glGetUniformLocation(program, "uScale");
+	GLuint texture = 0, framebuffer = 0;
+	glGenTextures(1, &texture);
+	glBindTexture(GL_TEXTURE_2D, texture);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 512, 512, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+	glGenFramebuffers(1, &framebuffer);
+	glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+	glViewport(0, 0, 512, 512);
+	glDisable(GL_DEPTH_TEST);
+	glDisable(GL_BLEND);
+	glUseProgram(program);
+	struct VERTEX
+	{
+		float x, y;
+		uint32_t color;
+	};
+	const uint32_t batches = 2000, perBatch = 64;
+	std::vector<VERTEX> vertices(batches * perBatch);
+	for(uint32_t b = 0; b < batches; b++)
+		for(uint32_t n = 0; n < perBatch; n++)
+			vertices[b * perBatch + n] = {static_cast<float>((b * 7 + n * 13) % 512), static_cast<float>((b * 11 + n * 5) % 512), 0xFF000000u | (b * 2654435761u)};
+	glEnableVertexAttribArray(0);
+	glEnableVertexAttribArray(1);
+	glFinish();
+	uint64_t begin = sceKernelGetProcessTimeWide();
+	for(uint32_t b = 0; b < batches; b++)
+	{
+		glUniform4f(scale, 2.0f / 512.0f, -2.0f / 512.0f, -1.0f, 1.0f);
+		glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(VERTEX), &vertices[b * perBatch].x);
+		glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(VERTEX), &vertices[b * perBatch].color);
+		glDrawArrays(GL_TRIANGLES, 0, 63);
+	}
+	uint64_t submitted = sceKernelGetProcessTimeWide();
+	glFinish();
+	uint64_t finished = sceKernelGetProcessTimeWide();
+	std::snprintf(line, sizeof(line), "vitaGL draws: %u batches of %u vertices: CPU %.2f us a draw (%llu us), GPU done %llu us later\n", batches, perBatch,
+	              static_cast<double>(submitted - begin) / batches, static_cast<unsigned long long>(submitted - begin),
+	              static_cast<unsigned long long>(finished - submitted));
+	report += line;
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	glDeleteFramebuffers(1, &framebuffer);
+	glDeleteTextures(1, &texture);
+	glDeleteProgram(program);
+	return report;
+}
+
 int main()
 {
 	sceIoMkdir(DATA_PATH, 0777);
@@ -2304,6 +2371,34 @@ int main()
 	sceKernelGetFreeMemorySize(&memInfo);
 	std::printf("free memory before vitaGL: user %u KB, cdram %u KB, phycont %u KB\n", memInfo.size_user / 1024,
 	            memInfo.size_cdram / 1024, memInfo.size_phycont / 1024);
+	//Native GXM self test (docs/GXM_RENDERER.md stage 0): ux0:data/VitaPS2/gxm_selftest.txt present. Runs
+	//before vitaGL owns GXM, writes gxm_selftest_result.txt; the same draws through vitaGL follow below
+	bool gxmSelfTest = false;
+	{
+		SceIoStat stat;
+		if(sceIoGetstat(VITAPS2_DATA_DIR "/gxm_selftest.txt", &stat) >= 0)
+		{
+			//The file says which: "gl" the vitaGL draws (GXM can only be initialised once per process), else GXM
+			char kind[8] = {};
+			if(FILE* file = std::fopen(VITAPS2_DATA_DIR "/gxm_selftest.txt", "r"))
+			{
+				std::fread(kind, 1, sizeof(kind) - 1, file);
+				std::fclose(file);
+			}
+			gxmSelfTest = true;
+			if(std::strncmp(kind, "gl", 2) != 0)
+			{
+				std::string report = Gxm::SelfTest();
+				if(FILE* file = std::fopen(VITAPS2_DATA_DIR "/gxm_selftest_result.txt", "w"))
+				{
+					std::fputs(report.c_str(), file);
+					std::fclose(file);
+				}
+				sceIoRemove(VITAPS2_DATA_DIR "/gxm_selftest.txt");
+				sceKernelExitProcess(0);
+			}
+		}
+	}
 	// Compiled fixed-function shaders are cached so they are only built once.
 	sceIoMkdir(VITAPS2_DATA_DIR "/shaders", 0777);
 	vglSetShaderCachePath(VITAPS2_DATA_DIR "/shaders/");
@@ -2317,6 +2412,17 @@ int main()
 		return 0;
 	}
 	Theme::Init();
+	if(gxmSelfTest)
+	{
+		std::string report = GlDrawCostTest();
+		if(FILE* file = std::fopen(VITAPS2_DATA_DIR "/gxm_selftest_result.txt", "a"))
+		{
+			std::fputs(report.c_str(), file);
+			std::fclose(file);
+		}
+		sceIoRemove(VITAPS2_DATA_DIR "/gxm_selftest.txt");
+		sceKernelExitProcess(0);
+	}
 	//Read-back self test (glReadPixels against the texture's memory): ux0:data/VitaPS2/readback_test.txt present
 	{
 		SceIoStat stat;
