@@ -1,0 +1,46 @@
+diff -ruN a/Source/GenericMipsExecutor.h b/Source/GenericMipsExecutor.h
+--- a/Source/GenericMipsExecutor.h	2026-12-01 02:09:25.572103600 +0000
++++ b/Source/GenericMipsExecutor.h	2026-12-01 02:09:25.571102700 +0000
+@@ -71,7 +71,7 @@
+ 		EmuProfile::g_executeCalls[profileIndex]++;
+ 		//EE and IOP code: compiled blocks find each other through the table
+ 		//(CBasicBlock::EnableIndirectDispatch), filled here as blocks are dispatched.
+-		const bool indirectDispatch = CBasicBlock::IsIndirectDispatchEnabled() &&
++		const bool indirectDispatch = CBasicBlock::IsIndirectDispatchEnabled() && !g_eeBlockHook &&
+ 		                              ((m_blockCategory == BLOCK_CATEGORY_PS2_EE) || (m_blockCategory == BLOCK_CATEGORY_PS2_IOP));
+ 		if(indirectDispatch && m_indirectTable.empty()) m_indirectTable.resize(CMIPS::INDIRECT_TABLE_SIZE, CMIPS::INDIRECT_ENTRY{MIPS_INVALID_PC, 0});
+ 		m_context.m_indirectTable = indirectDispatch ? m_indirectTable.data() : nullptr;
+@@ -91,6 +91,11 @@
+ 				EmuProfile::g_dispatches[profileIndex]++;
+ 				continue;
+ 			}
++			if(g_eeBlockHook && (m_blockCategory == BLOCK_CATEGORY_PS2_EE) && !block->IsEmpty() && g_eeBlockHook(m_context, block))
++			{
++				EmuProfile::g_dispatches[profileIndex]++;
++				continue;
++			}
+ 			if(g_vuBlockCounts && (m_blockCategory == BLOCK_CATEGORY_PS2_VU) && !block->IsEmpty())
+ 			{
+ 				auto& count = (*g_vuBlockCounts)[block];
+@@ -212,7 +217,8 @@
+ 	{
+ 		auto block = m_blockLookup.FindBlockAt(startAddress);
+ 
+-		if((g_vuBlockCounts || g_vuBlockHook) && (m_blockCategory == BLOCK_CATEGORY_PS2_VU))
++		if(((g_vuBlockCounts || g_vuBlockHook) && (m_blockCategory == BLOCK_CATEGORY_PS2_VU)) ||
++		   (g_eeBlockHook && (m_blockCategory == BLOCK_CATEGORY_PS2_EE)))
+ 		{
+ 			//Diagnostics: every VU block goes back to the executor, where it is counted
+ 			block->SetOutLink(LINK_SLOT_NEXT, std::end(m_blockOutLinks));
+diff -ruN a/Source/MipsExecutor.h b/Source/MipsExecutor.h
+--- a/Source/MipsExecutor.h	2026-12-01 02:09:25.569102100 +0000
++++ b/Source/MipsExecutor.h	2026-12-01 02:09:25.568098000 +0000
+@@ -32,6 +32,8 @@
+ 	static inline bool (*g_vuBlockHook)(CMIPS&, CBasicBlock*) = nullptr;
+ 	//VuRec: VU blocks in [start, end) cleared (microcode changed); reset: executor reset, cached blocks freed
+ 	static inline void (*g_vuBlocksCleared)(CMIPS&, uint32 start, uint32 end, bool reset) = nullptr;
++	//EeRec (src/common/eerec): the same for EE blocks (verification: no links, no indirect dispatch)
++	static inline bool (*g_eeBlockHook)(CMIPS&, CBasicBlock*) = nullptr;
+ 
+ #ifdef DEBUGGER_INCLUDED
+ 	virtual bool MustBreak() const = 0;

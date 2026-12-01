@@ -51,6 +51,8 @@ namespace VuRec
 		Sra,
 		Mul,  //low 32 bits, unsigned
 		Muls, //low 32 bits, signed
+		MulHi,  //high 32 bits of the 64-bit product, unsigned (EeRec)
+		MulsHi, //high 32 bits of the 64-bit product, signed (EeRec)
 		Lzc,
 		Cmp,    //(a cond b) ? 1 : 0
 		Select, //a ? b : c
@@ -89,6 +91,8 @@ namespace VuRec
 		MdMakeSzSplit, //I32: MdMakeSzAcc of an accumulator kept as S = a (sign: bit 31) and Z = b (zero: bit 31)
 		MdToInt32TruncS,
 		MdToSingleI32,
+		MdUnpackLoWD, //V128: {b.x, a.x, b.y, a.y} (Jitter OP_MD_UNPACK_LOWER_WD, src1 = a)
+		MdUnpackHiWD, //V128: {b.z, a.z, b.w, a.w}
 		MdExtract, //I32: lane 'imm' of a (V128)
 		MdInsert,  //V128: a with lane 'imm' replaced by b (I32)
 		//Scalar float (bits in I32)
@@ -107,6 +111,14 @@ namespace VuRec
 		FpClampS,
 		FpToInt32Trunc,
 		FpFromInt32,
+		//Guest memory (EeRec: Jitter OP_GUESTLOAD/OP_GUESTSTORE, the EE's page table access). cst[0]:
+		//GUEST_MEMOP_INFO, cst[1..2]: the handler; b (fast RAM only): the RAM base (LoadPtrField of the field
+		//after the page table pointer, shared by every access). GuestLoad: a = address; I32 for 1/2/4 bytes (zero or
+		//sign extended), V128 for 8 (lanes 0-1) and 16. GuestStore: a = address, c = value (I32 or V128)
+		//The handler (unmapped pages) may change system state (COP0, exceptions, the cycle quota) but
+		//never guest registers (GPR, HI/LO, SA, FPU, COP2): see IsGuestDataField
+		GuestLoad,
+		GuestStore,
 		//Calls: args in 'args' (values), function pointer in cst
 		Call,
 		//Terminators
@@ -175,5 +187,8 @@ namespace VuRec
 	};
 
 	std::string Dump(const CFunction&);
+	//EeRec: context fields of the EE's guest data (GPR, HI/LO/HI1/LO1, SA, FPU registers and FCSR,
+	//COP2 registers and flags), which guest memory handlers never touch
+	bool IsGuestDataField(uint32_t offset, uint32_t size);
 	const char* OpName(Op);
 }

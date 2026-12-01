@@ -1,4 +1,7 @@
 #include "VuRecIr.h"
+#include <cstddef>
+#include "MIPS.h"
+#include "offsetof_def.h"
 #include <sstream>
 
 using namespace VuRec;
@@ -31,6 +34,10 @@ const char* VuRec::OpName(Op op)
 	case Op::Sra: return "sra";
 	case Op::Mul: return "mul";
 	case Op::Muls: return "muls";
+	case Op::MulHi: return "mulhi";
+	case Op::MulsHi: return "mulshi";
+	case Op::GuestLoad: return "guestload";
+	case Op::GuestStore: return "gueststore";
 	case Op::Lzc: return "lzc";
 	case Op::Cmp: return "cmp";
 	case Op::Select: return "select";
@@ -67,6 +74,8 @@ const char* VuRec::OpName(Op op)
 	case Op::MdToInt32TruncS: return "md.toint32";
 	case Op::MdToSingleI32: return "md.tosingle";
 	case Op::MdExtract: return "md.extract";
+	case Op::MdUnpackLoWD: return "md.unpacklowd";
+	case Op::MdUnpackHiWD: return "md.unpackhiwd";
 	case Op::MdCmpEqZS: return "md.cmpeqzs";
 	case Op::MdMakeSzSplit: return "md.makeszsplit";
 	case Op::MdInsert: return "md.insert";
@@ -124,4 +133,31 @@ std::string VuRec::Dump(const CFunction& f)
 		}
 	}
 	return out.str();
+}
+
+bool VuRec::IsGuestDataField(uint32_t offset, uint32_t size)
+{
+	struct RANGE
+	{
+		size_t begin, end;
+	};
+	static const RANGE ranges[] = {
+	    {offsetof(CMIPS, m_State.nGPR), offsetof(CMIPS, m_State.nGPR) + sizeof(MIPSSTATE::nGPR)},
+	    {offsetof(CMIPS, m_State.nHI), offsetof(CMIPS, m_State.nHI) + sizeof(MIPSSTATE::nHI)},
+	    {offsetof(CMIPS, m_State.nLO), offsetof(CMIPS, m_State.nLO) + sizeof(MIPSSTATE::nLO)},
+	    {offsetof(CMIPS, m_State.nHI1), offsetof(CMIPS, m_State.nHI1) + sizeof(MIPSSTATE::nHI1)},
+	    {offsetof(CMIPS, m_State.nLO1), offsetof(CMIPS, m_State.nLO1) + sizeof(MIPSSTATE::nLO1)},
+	    {offsetof(CMIPS, m_State.nSA), offsetof(CMIPS, m_State.nSA) + sizeof(MIPSSTATE::nSA)},
+	    {offsetof(CMIPS, m_State.nCOP1), offsetof(CMIPS, m_State.nCOP1) + sizeof(MIPSSTATE::nCOP1)},
+	    {offsetof(CMIPS, m_State.nCOP1A), offsetof(CMIPS, m_State.nCOP1A) + sizeof(MIPSSTATE::nCOP1A)},
+	    {offsetof(CMIPS, m_State.nFCSR), offsetof(CMIPS, m_State.nFCSR) + sizeof(MIPSSTATE::nFCSR)},
+	    {offsetof(CMIPS, m_State.nCOP2), offsetof(CMIPS, m_State.nCOP2) + sizeof(MIPSSTATE::nCOP2)},
+	    {offsetof(CMIPS, m_State.nCOP2A), offsetof(CMIPS, m_State.nCOP2A) + sizeof(MIPSSTATE::nCOP2A)},
+	    {offsetof(CMIPS, m_State.nCOP2VI), offsetof(CMIPS, m_State.nCOP2VI) + sizeof(MIPSSTATE::nCOP2VI)},
+	};
+	for(const auto& range : ranges)
+	{
+		if((offset >= range.begin) && (offset + size <= range.end)) return true;
+	}
+	return false;
 }

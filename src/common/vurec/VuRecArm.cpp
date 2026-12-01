@@ -23,11 +23,15 @@
 #include "VuRecArm.h"
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <cstddef>
 #include "AArch32Assembler.h"
 #include "MIPS.h"
 #include "MemStream.h"
+#include "Jitter_CodeGen_AArch32.h"
+#include "Jitter_Statement.h"
+#include "offsetof_def.h"
 
 using namespace VuRec;
 
@@ -159,6 +163,9 @@ namespace
 				}
 				blockInstructions[b] = static_cast<uint32_t>((m_stream.GetSize() - start) / 4);
 			}
+			//Out of line code (guest memory page lookups and handler calls), after every block
+			for(size_t n = 0; n < m_cold.size(); n++) m_cold[n]();
+			m_cold.clear();
 			m_asm.ResolveLabelReferences();
 			uint32_t instructions = static_cast<uint32_t>(m_stream.GetSize() / 4);
 			m_asm.ResolveLiteralReferences();
@@ -264,11 +271,23 @@ namespace
 					const auto& i = m_f.insts[id];
 					switch(i.op)
 					{
-					case Op::Lzc:
-					case Op::Mul:
-					case Op::Muls:
-						error = std::string("op ") + OpName(i.op);
-						return false;
+					case Op::GuestLoad:
+					case Op::GuestStore:
+					{
+						typedef Jitter::GUEST_MEMOP_INFO INFO;
+						uint32_t info = i.cst[0];
+						if(INFO::GetFastRam(info) == INFO::FAST_RAM_IOP)
+						{
+							error = "guest memory: IOP fast RAM";
+							return false;
+						}
+						if(INFO::GetPageTableOffset(info) + 2 * sizeof(void*) > 0x1000)
+						{
+							error = "guest memory: page table field out of reach";
+							return false;
+						}
+						break;
+					}
 					case Op::FpCmp:
 						if((i.cond != Cond::AB) && (i.cond != Cond::BE) && (i.cond != Cond::BL) && (i.cond != Cond::EQ))
 						{
@@ -331,6 +350,7 @@ namespace
 			case Op::StoreField:
 			case Op::StoreRef:
 			case Op::StoreRefMasked:
+			case Op::GuestStore:
 			case Op::Jmp:
 			case Op::CondJmp:
 			case Op::ExitDyn:
@@ -454,7 +474,7 @@ namespace
 						auto& value = m_values[v];
 						if(pos > value.end) value.end = pos;
 					});
-					if(i.op == Op::Call) m_calls.push_back(pos);
+					if((i.op == Op::Call) || (i.op == Op::GuestLoad) || (i.op == Op::GuestStore)) m_calls.push_back(pos);
 					auto& v = m_values[id];
 					if(Defines(i))
 					{
@@ -655,6 +675,7 @@ namespace
 			const auto& i = m_f.insts[id];
 			if((i.op != Op::LoadField) || m_anyContextWrite) return false;
 			uint32_t size = (i.type == Type::V128) ? 16 : 4;
+			if(m_guestMemory && !IsGuestDataField(i.offset, size)) return false;
 			for(const auto& [lo, hi] : m_written)
 				if((i.offset < hi) && (lo < i.offset + size)) return false;
 			return true;
@@ -667,6 +688,7 @@ namespace
 				{
 					const auto& i = m_f.insts[id];
 					if(i.op == Op::Call) m_anyContextWrite = true;
+					else if((i.op == Op::GuestLoad) || (i.op == Op::GuestStore)) m_guestMemory = true;
 					else if(i.op == Op::StoreField) m_written.push_back({i.offset, i.offset + ((i.type == Type::V128) ? 16U : 4U)});
 					else if((i.op == Op::StoreRef) || (i.op == Op::StoreRefMasked))
 					{
@@ -1454,6 +1476,258 @@ namespace
 			CommitR(id, d);
 		}
 
+		//EeRec: a guest memory access as Play's AArch32 JIT makes it (Emit_GuestLoad/Store and their 64 and
+		//128-bit forms): RAM inline (fast RAM: base + address), the page lookup and the handler call out
+		//of line, the exception poison after the handler
+		void EmitGuestAccess(ValueId id, const CInst& i)
+		{
+			typedef Jitter::GUEST_MEMOP_INFO INFO;
+			uint32_t info = i.cst[0];
+			uint32_t size = INFO::GetSize(info);
+			bool sign = INFO::IsSignExtend(info);
+			bool store = (i.op == Op::GuestStore);
+			bool fast = (INFO::GetFastRam(info) == INFO::FAST_RAM_EE);
+			uint32_t tableOffset = INFO::GetPageTableOffset(info);
+			uint32_t handler = i.cst[1];
+			auto address = UseR(i.a, ASM::r0);
+			//Operands and result: core registers for 1-4 bytes, NEON for 8 and 16
+			ASM::REGISTER valueR = ASM::r2, resultR = ASM::r3;
+			ASM::QUAD_REGISTER valueQ = ASM::q14, resultQ = ASM::q14;
+			if(store)
+			{
+				if(size <= 4) valueR = UseR(i.c, ASM::r2);
+				else valueQ = UseQ(i.c, ASM::q14);
+			}
+			else
+			{
+				if(size <= 4) resultR = DefR(id);
+				else resultQ = DefQ(id);
+			}
+			//An access at host address r3 (wide) or [r12 + offset register] (narrow)
+			auto access = [this, size, sign, store, valueR, resultR, valueQ, resultQ](ASM::REGISTER base, ASM::REGISTER offset, bool wide) {
+				if(size <= 4)
+				{
+					auto addr = ASM::MakeRegisterLdrAddress(offset);
+					switch(size)
+					{
+					case 4:
+						if(store) m_asm.Str(valueR, base, addr);
+						else m_asm.Ldr(resultR, base, addr);
+						break;
+					case 2:
+						if(store) m_asm.Strh(valueR, base, addr);
+						else if(sign) m_asm.Ldrsh(resultR, base, offset);
+						else m_asm.Ldrh(resultR, base, addr);
+						break;
+					default:
+						if(store) m_asm.Strb(valueR, base, addr);
+						else if(sign) m_asm.Ldrsb(resultR, base, offset);
+						else m_asm.Ldrb(resultR, base, addr);
+						break;
+					}
+					return;
+				}
+				(void)base;
+				(void)offset;
+				(void)wide;
+				//r3: the host address
+				if(size == 16)
+				{
+					if(store) m_asm.Vst1_32x4(valueQ, ASM::r3);
+					else m_asm.Vld1_32x4(resultQ, ASM::r3);
+				}
+				else if(store)
+				{
+					m_asm.Vmov(ASM::r0, Lo(valueQ), 0);
+					m_asm.Vmov(ASM::r1, Lo(valueQ), 1);
+					m_asm.Strd(ASM::r0, ASM::r3, ASM::MakeImmediateLdrAddress(0));
+				}
+				else
+				{
+					m_asm.Vld1_32x2(Lo(resultQ), ASM::r3);
+					m_asm.Vmov_I64(Hi(resultQ), 0);
+				}
+			};
+			auto done = m_asm.CreateLabel();
+			auto cold = m_asm.CreateLabel();
+			uint32_t constant = 0;
+			bool known = IsConstI(i.a, constant);
+			if(known && fast && ((constant & 0xFE000000) == 0))
+			{
+				//A constant RAM address: base + constant, no check
+				auto base = i.b ? UseR(i.b, ASM::r12) : ASM::r12;
+				if(!i.b) m_asm.Ldr(ASM::r12, ASM::r11, ASM::MakeImmediateLdrAddress(tableOffset + sizeof(void*)));
+				uint32_t aligned = (size > 4) ? (constant & ~(size - 1)) : constant;
+				LoadConst(ASM::r3, aligned);
+				if(size <= 4)
+				{
+					access(base, ASM::r3, false);
+				}
+				else
+				{
+					m_asm.Add(ASM::r3, base, ASM::r3);
+					access(ASM::r3, ASM::r3, true);
+				}
+				if(!store)
+				{
+					if(size <= 4) CommitR(id, resultR);
+					else CommitQ(id, resultQ);
+				}
+				return;
+			}
+			if(known)
+			{
+				//A constant address outside RAM (scratchpad, ...): its page entry at a known index, inline;
+				//the handler out of line when the page is unmapped
+				m_asm.Ldr(ASM::r12, ASM::r11, ASM::MakeImmediateLdrAddress(tableOffset));
+				uint32_t index = (constant >> 12) * 4;
+				if(index < 0x1000)
+				{
+					m_asm.Ldr(ASM::r12, ASM::r12, ASM::MakeImmediateLdrAddress(index));
+				}
+				else
+				{
+					LoadConst(ASM::r3, index);
+					m_asm.Ldr(ASM::r12, ASM::r12, ASM::MakeRegisterLdrAddress(ASM::r3));
+				}
+				m_asm.Cmp(ASM::r12, ASM::MakeImmediateAluOperand(0, 0));
+				m_asm.BCc(ASM::CONDITION_EQ, cold);
+				uint32_t offset = constant & 0xFFF;
+				if(size == 4) offset &= ~3U;
+				else if(size == 2) offset &= ~1U;
+				else if(size > 4) offset &= ~(size - 1);
+				if(size <= 4)
+				{
+					LoadConst(ASM::r3, offset);
+					access(ASM::r12, ASM::r3, false);
+				}
+				else
+				{
+					AddImm(ASM::r3, ASM::r12, offset);
+					access(ASM::r3, ASM::r3, true);
+				}
+			}
+			else if(fast)
+			{
+				//RAM (0 to 32 MB): base + address
+				auto base = i.b ? UseR(i.b, ASM::r12) : ASM::r12;
+				if(!i.b) m_asm.Ldr(ASM::r12, ASM::r11, ASM::MakeImmediateLdrAddress(tableOffset + sizeof(void*)));
+				m_asm.Tst(address, ASM::MakeImmediateAluOperand(0xFE, 4));
+				m_asm.BCc(ASM::CONDITION_NE, cold);
+				if(size <= 4)
+				{
+					access(base, address, false);
+				}
+				else
+				{
+					m_asm.Bic(ASM::r3, address, ASM::MakeImmediateAluOperand(static_cast<uint8_t>(size - 1), 0));
+					m_asm.Add(ASM::r3, base, ASM::r3);
+					access(ASM::r3, ASM::r3, true);
+				}
+			}
+			else
+			{
+				m_asm.BCc(ASM::CONDITION_AL, cold);
+			}
+			m_asm.MarkLabel(done);
+			if(!store)
+			{
+				if(size <= 4) CommitR(id, resultR);
+				else CommitQ(id, resultQ);
+			}
+			bool poison = Jitter::CCodeGen_AArch32::GetExceptionPoison();
+			m_cold.push_back([=]() {
+				auto slow = m_asm.CreateLabel();
+				m_asm.MarkLabel(cold);
+				//The page: table[address >> 12], 0 when unmapped
+				m_asm.Ldr(ASM::r12, ASM::r11, ASM::MakeImmediateLdrAddress(tableOffset));
+				m_asm.Mov(ASM::r3, ASM::MakeRegisterAluOperand(address, ASM::MakeConstantShift(ASM::SHIFT_LSR, 12)));
+				m_asm.Ldr(ASM::r12, ASM::r12, ASM::MakeRegisterLdrAddress(ASM::r3, ASM::SHIFT_LSL, 2));
+				m_asm.Cmp(ASM::r12, ASM::MakeImmediateAluOperand(0, 0));
+				m_asm.BCc(ASM::CONDITION_EQ, slow);
+				if(size <= 4)
+				{
+					if(size == 4)
+					{
+						m_asm.Ubfx(ASM::r3, address, 2, 10);
+						m_asm.Mov(ASM::r3, ASM::MakeRegisterAluOperand(ASM::r3, ASM::MakeConstantShift(ASM::SHIFT_LSL, 2)));
+					}
+					else
+					{
+						m_asm.Ubfx(ASM::r3, address, 0, 12);
+						if(size == 2) m_asm.Bic(ASM::r3, ASM::r3, ASM::MakeImmediateAluOperand(1, 0));
+					}
+					access(ASM::r12, ASM::r3, false);
+				}
+				else
+				{
+					uint8_t shift = (size == 16) ? 4 : 3;
+					m_asm.Ubfx(ASM::r3, address, shift, 12 - shift);
+					m_asm.Add(ASM::r3, ASM::r12, ASM::MakeRegisterAluOperand(ASM::r3, ASM::MakeConstantShift(ASM::SHIFT_LSL, shift)));
+					access(ASM::r3, ASM::r3, true);
+				}
+				m_asm.BCc(ASM::CONDITION_AL, done);
+				//The handler: (context, address) -> value, (context, value, address), or with a value pointer
+				m_asm.MarkLabel(slow);
+				if(size <= 4)
+				{
+					if(store)
+					{
+						m_asm.Mov(ASM::r12, address);
+						if(valueR != ASM::r1) m_asm.Mov(ASM::r1, valueR);
+						m_asm.Mov(ASM::r2, ASM::r12);
+					}
+					else if(address != ASM::r1)
+					{
+						m_asm.Mov(ASM::r1, address);
+					}
+					m_asm.Mov(ASM::r0, ASM::r11);
+					LoadConst(ASM::r12, handler);
+					m_asm.Blx(ASM::r12);
+					if(!store)
+					{
+						if(sign && (size == 1)) m_asm.Sxtb(resultR, ASM::r0);
+						else if(sign && (size == 2)) m_asm.Sxth(resultR, ASM::r0);
+						else if(resultR != ASM::r0) m_asm.Mov(resultR, ASM::r0);
+					}
+				}
+				else
+				{
+					//A 16-byte buffer on the stack for the value
+					m_asm.Sub(ASM::rSP, ASM::rSP, ASM::MakeImmediateAluOperand(16, 0));
+					if(store)
+					{
+						Vst1Unaligned(valueQ, ASM::rSP);
+					}
+					if(address != ASM::r1) m_asm.Mov(ASM::r1, address);
+					m_asm.Mov(ASM::r0, ASM::r11);
+					m_asm.Mov(ASM::r2, ASM::rSP);
+					LoadConst(ASM::r12, handler);
+					m_asm.Blx(ASM::r12);
+					if(!store)
+					{
+						m_asm.Vld1_32x4_u(resultQ, ASM::rSP);
+						if(size == 8) m_asm.Vmov_I64(Hi(resultQ), 0);
+					}
+					m_asm.Add(ASM::rSP, ASM::rSP, ASM::MakeImmediateAluOperand(16, 0));
+				}
+				if(m_clamp) LoadClampMasks();
+				if(poison)
+				{
+					//An exception raised by the handler: the quota's top two bits set, as the JIT does
+					auto skip = m_asm.CreateLabel();
+					m_asm.Ldr(ASM::r12, ASM::r11, ASM::MakeImmediateLdrAddress(offsetof(CMIPS, m_State.nHasException)));
+					m_asm.Cmp(ASM::r12, ASM::MakeImmediateAluOperand(0, 0));
+					m_asm.BCc(ASM::CONDITION_EQ, skip);
+					m_asm.Ldr(ASM::r12, ASM::r11, ASM::MakeImmediateLdrAddress(offsetof(CMIPS, m_State.cycleQuota)));
+					m_asm.Or(ASM::r12, ASM::r12, ASM::MakeImmediateAluOperand(3, 1));
+					m_asm.Str(ASM::r12, ASM::r11, ASM::MakeImmediateLdrAddress(offsetof(CMIPS, m_State.cycleQuota)));
+					m_asm.MarkLabel(skip);
+				}
+				m_asm.BCc(ASM::CONDITION_AL, done);
+			});
+		}
+
 		bool Emit(ValueId id, std::string& error)
 		{
 			const auto& i = m_f.insts[id];
@@ -1891,6 +2165,53 @@ namespace
 				}
 				break;
 			}
+			case Op::Mul:
+			case Op::Muls:
+			{
+				auto a = UseR(i.a, ASM::r0);
+				auto b = UseR(i.b, ASM::r1);
+				auto d = DefR(id);
+				m_asm.Umull(d, ASM::r12, a, b); //the low half is the same signed or not
+				CommitR(id, d);
+				break;
+			}
+			case Op::MulHi:
+			case Op::MulsHi:
+			{
+				auto a = UseR(i.a, ASM::r0);
+				auto b = UseR(i.b, ASM::r1);
+				auto d = DefR(id);
+				if(i.op == Op::MulHi) m_asm.Umull(ASM::r12, d, a, b);
+				else m_asm.Smull(ASM::r12, d, a, b);
+				CommitR(id, d);
+				break;
+			}
+			case Op::Lzc:
+			{
+				auto d = DefR(id);
+				m_asm.Clz(d, UseR(i.a, ASM::r0));
+				CommitR(id, d);
+				break;
+			}
+			case Op::MdUnpackLoWD:
+			case Op::MdUnpackHiWD:
+			{
+				//{b.x, a.x, b.y, a.y}: VZIP.32 of (b, a) leaves it in the first register
+				auto a = UseQ(i.a, ASM::q14);
+				auto b = UseQ(i.b, ASM::q15);
+				bool hi = (i.op == Op::MdUnpackHiWD);
+				m_asm.Vorr(Lo(ASM::q0), hi ? Hi(b) : Lo(b), hi ? Hi(b) : Lo(b));
+				m_asm.Vorr(Lo(ASM::q1), hi ? Hi(a) : Lo(a), hi ? Hi(a) : Lo(a));
+				m_asm.Vzip_I32(ASM::q0, ASM::q1);
+				auto d = DefQ(id);
+				MoveQ(d, ASM::q0);
+				CommitQ(id, d);
+				break;
+			}
+			case Op::GuestLoad:
+			case Op::GuestStore:
+				EmitGuestAccess(id, i);
+				break;
 			case Op::Phi:
 				break; //its value is moved in by the jumps into the block
 			case Op::Jmp:
@@ -1955,6 +2276,8 @@ namespace
 		uint32_t m_gprSpilled = 0, m_qSpilled = 0, m_rematerialized = 0;
 		std::vector<std::pair<uint32_t, uint32_t>> m_written;
 		bool m_anyContextWrite = false;
+		bool m_guestMemory = false; //guest memory accesses: their handlers may write system fields
+		std::vector<std::function<void()>> m_cold;
 		ASM m_asm;
 		Framework::CMemStream m_stream;
 	};

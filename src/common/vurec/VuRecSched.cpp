@@ -117,6 +117,10 @@ namespace
 			return {Unit::Neon, 4, 12};
 		case Op::Call:
 			return {Unit::Core, 30, 30};
+		case Op::GuestLoad:
+			return vector ? COST{Unit::Neon, 6, 6} : COST{Unit::Core, 4, 5};
+		case Op::GuestStore:
+			return {Unit::Core, 4, 1};
 		default:
 			return vector ? COST{Unit::Neon, 1, 3} : COST{Unit::Core, 1, 1}; //NEON integer and the rest
 		}
@@ -219,6 +223,9 @@ namespace
 			return m;
 		}
 		case Op::Call:
+		case Op::GuestLoad:
+		case Op::GuestStore:
+			//Guest memory: kept in order with every other memory operation (EeRec, for now)
 			m.kind = MEMORY::Barrier;
 			m.write = true;
 			return m;

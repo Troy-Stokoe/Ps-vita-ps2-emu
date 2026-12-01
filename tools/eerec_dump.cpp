@@ -25,6 +25,8 @@
 #include "offsetof_def.h"
 #include "Ps2Const.h"
 #include "vurec/VuRecCapture.h"
+#include "vurec/VuRecOpt.h"
+#include "vurec/VuRecArm.h"
 
 namespace
 {
@@ -47,11 +49,17 @@ int main(int argc, char** argv)
 		return 2;
 	}
 	unsigned int print = 0;
+	bool verbose = false;
+	bool dumpIr = false;
+	std::string armDir;
 	std::vector<std::pair<uint32, double>> addresses;
 	for(int i = 2; i < argc; i++)
 	{
 		if(!std::strcmp(argv[i], "--print") && (i + 1 < argc)) print = std::atoi(argv[++i]);
 		else if(!std::strcmp(argv[i], "--vu0-macro-flags")) CCOP_VU::g_macroFlagRuns = true;
+		else if(!std::strcmp(argv[i], "--verbose")) verbose = true;
+		else if(!std::strcmp(argv[i], "--ir")) dumpIr = true;
+		else if(!std::strcmp(argv[i], "--arm-out") && (i + 1 < argc)) armDir = argv[++i];
 		else if(!std::strcmp(argv[i], "--no-vu0-macro-flags")) CCOP_VU::g_macroFlagRuns = false;
 		else
 		{
@@ -100,7 +108,9 @@ int main(int argc, char** argv)
 	Jitter::CCodeGen_AArch32::SetExceptionPoison(offsetof(CMIPS, m_State.nHasException));
 	CBasicBlock::EnableMemoryExceptionPoison(true);
 
-	std::map<std::string, double> ops, symbols, failures;
+	std::map<std::string, double> ops, symbols, failures, armRefused;
+	double armWeighted = 0, armGuestWeighted = 0, armWeight = 0;
+	VuRec::OPT_STATS optStats;
 	double weightTotal = 0, weightConverted = 0, statementsWeighted = 0, guestWeighted = 0;
 	unsigned int printed = 0;
 	for(auto [start, weight] : addresses)
@@ -150,6 +160,37 @@ int main(int argc, char** argv)
 		bool converted = VuRec::ConvertCaptured(jitter, start, end, function, error);
 		if(converted) weightConverted += weight;
 		else failures[error] += weight;
+		uint32_t armInstructions = 0;
+		if(converted)
+		{
+			VuRec::Optimize(function, optStats);
+			if(dumpIr) std::printf("%s", VuRec::Dump(function).c_str());
+			std::vector<uint8_t> code;
+			std::string armError;
+			VuRec::ARM_INFO info;
+			if(VuRec::CompileArm(function, code, armError, &info))
+			{
+				//Without the prologue: the code a chain of blocks runs per block
+				for(uint32_t n : info.blockInstructions) armInstructions += n; //inline code only (out of line slow paths excluded)
+				armWeighted += armInstructions * weight;
+				armGuestWeighted += guest * weight;
+				armWeight += weight;
+				if(!armDir.empty())
+				{
+					char path[1024];
+					std::snprintf(path, sizeof(path), "%s/%08X.bin", armDir.c_str(), start);
+					if(FILE* out = std::fopen(path, "wb"))
+					{
+						std::fwrite(code.data(), 1, code.size(), out);
+						std::fclose(out);
+					}
+				}
+			}
+			else
+			{
+				armRefused[armError] += weight;
+			}
+		}
 		std::printf("%08X %08X %u guest, %llu statements, %zu basic blocks, weight %.2f: %s\n", start, end, guest,
 		            static_cast<unsigned long long>(count), captured.size(), weight, converted ? "converted" : error.c_str());
 		if(printed < print)
@@ -180,5 +221,8 @@ int main(int argc, char** argv)
 	for(const auto& [k, v] : symbols) symTotal += v;
 	printSorted("symbol types (weighted):", symbols, symTotal);
 	printSorted("not converted (share of weight):", failures, weightTotal);
+	std::printf("EeRec ARM code (optimized, VuRec back end, no prologue): %.2f instructions per EE instruction over %.1f%% of the weight\n",
+	            armGuestWeighted ? armWeighted / armGuestWeighted : 0.0, weightTotal ? 100.0 * armWeight / weightTotal : 0.0);
+	printSorted("ARM back end refused (share of weight):", armRefused, weightTotal);
 	return 0;
 }

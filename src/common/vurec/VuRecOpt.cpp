@@ -25,6 +25,8 @@ namespace
 		case Op::StoreRef:
 		case Op::StoreRefMasked:
 		case Op::Call:
+		case Op::GuestLoad:
+		case Op::GuestStore:
 		case Op::Jmp:
 		case Op::CondJmp:
 		case Op::ExitDyn:
@@ -533,6 +535,13 @@ namespace
 					known.clear();
 					ring.clear();
 					break;
+				case Op::GuestLoad:
+				case Op::GuestStore:
+					//A memory handler may change system fields, never guest data
+					for(auto it = known.begin(); it != known.end();)
+						it = IsGuestDataField(it->first, it->second.size) ? std::next(it) : known.erase(it);
+					ring.clear();
+					break;
 				default:
 					break;
 				}
@@ -567,6 +576,8 @@ namespace
 					switch(inst.op)
 					{
 					case Op::Call:
+					case Op::GuestLoad:
+					case Op::GuestStore:
 						return false;
 					case Op::StoreRef:
 					case Op::StoreRefMasked:
@@ -1052,6 +1063,7 @@ namespace
 			std::map<uint32_t, uint32_t> fields; //offset -> size
 			std::set<uint32_t> excluded;
 			std::vector<std::pair<uint32_t, uint32_t>> indirect;
+			bool guestMemory = false;
 			for(uint32_t b : order)
 			{
 				for(ValueId id : m_f.blocks[b].insts)
@@ -1061,6 +1073,10 @@ namespace
 					{
 					case Op::Call:
 						return;
+					case Op::GuestLoad:
+					case Op::GuestStore:
+						guestMemory = true;
+						break;
 					case Op::LoadField:
 					case Op::StoreField:
 					{
@@ -1101,6 +1117,10 @@ namespace
 				for(const auto& [lo, hi] : indirect)
 					if((it->first < hi) && (lo < it->first + it->second)) excluded.insert(it->first);
 			}
+			//Memory handlers may read or write system fields: only guest data stays promoted across them
+			if(guestMemory)
+				for(const auto& [offset, size] : fields)
+					if(!IsGuestDataField(offset, size)) excluded.insert(offset);
 			for(uint32_t offset : excluded) fields.erase(offset);
 			if(std::getenv("VUREC_PROMOTE_NOSTOREONLY"))
 			{
@@ -1482,7 +1502,7 @@ namespace
 				for(ValueId id : m_f.blocks[b].insts)
 				{
 					const auto& inst = m_f.insts[id];
-					if(inst.op == Op::Call) anyContextWrite = true;
+					if(inst.op == Op::Call) anyContextWrite = true; //memory handlers never change pointer fields (RAM base, page table)
 					else if(inst.op == Op::StoreField)
 						written.push_back({inst.offset, inst.offset + ((inst.type == Type::V128) ? 16 : 4)});
 					else if((inst.op == Op::StoreRef) || (inst.op == Op::StoreRefMasked))
@@ -1656,6 +1676,13 @@ namespace
 				case Op::Return:
 				case Op::Bail:
 					covered.clear();
+					ringCovered.clear();
+					break;
+				case Op::GuestLoad:
+				case Op::GuestStore:
+					//A memory handler may read system fields: stores to them before it are kept
+					for(auto it = covered.begin(); it != covered.end();)
+						it = IsGuestDataField(*it, 4) ? std::next(it) : covered.erase(it);
 					ringCovered.clear();
 					break;
 				default:

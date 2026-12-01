@@ -17,6 +17,7 @@ namespace
 		CFunction& f;
 		std::string& error;
 		std::map<uint32_t, ValueId> temporaries; //Jitter temporary id -> value
+		std::map<uint32_t, std::pair<ValueId, ValueId>> temporaries64; //64-bit temporaries: (low, high) halves
 		std::map<uint32_t, uint32_t> blockIndex;  //Jitter block id -> block index
 		ValueId ctxRef = 0;
 
@@ -106,6 +107,166 @@ namespace
 			}
 			default:
 				return Fail("source symbol type " + std::to_string(static_cast<int>(symbol->m_type)));
+			}
+		}
+
+		static bool Is64(const Jitter::SymbolRefPtr& ref)
+		{
+			if(!ref) return false;
+			auto type = ref->GetSymbol()->m_type;
+			return (type == Jitter::SYM_RELATIVE64) || (type == Jitter::SYM_TEMPORARY64) || (type == Jitter::SYM_CONSTANT64);
+		}
+
+		ValueId Const32(CBlock& block, uint32_t value)
+		{
+			CInst inst;
+			inst.op = Op::Const;
+			inst.type = Type::I32;
+			inst.cst[0] = value;
+			return Emit(block, inst);
+		}
+
+		ValueId Bin(CBlock& block, Op op, ValueId a, ValueId b, Cond cond = Cond::Never)
+		{
+			CInst inst;
+			inst.op = op;
+			inst.type = Type::I32;
+			inst.a = a;
+			inst.b = b;
+			inst.cond = cond;
+			return Emit(block, inst);
+		}
+
+		ValueId Sel(CBlock& block, ValueId c, ValueId a, ValueId b)
+		{
+			CInst inst;
+			inst.op = Op::Select;
+			inst.type = Type::I32;
+			inst.a = c;
+			inst.b = a;
+			inst.c = b;
+			return Emit(block, inst);
+		}
+
+		//EeRec: the fast RAM base of a guest access (the pointer field after the page table pointer), 0 without
+		ValueId FastRamBase(CBlock& block, uint32_t memInfo)
+		{
+			if(Jitter::GUEST_MEMOP_INFO::GetFastRam(memInfo) == Jitter::GUEST_MEMOP_INFO::FAST_RAM_NONE) return 0;
+			CInst inst;
+			inst.op = Op::LoadPtrField;
+			inst.type = Type::Ref;
+			inst.offset = Jitter::GUEST_MEMOP_INFO::GetPageTableOffset(memInfo) + sizeof(void*);
+			return Emit(block, inst);
+		}
+
+		//EeRec: a 64-bit operand as its two 32-bit halves (context fields loaded where read)
+		bool Use64(CBlock& block, const Jitter::SymbolRefPtr& ref, ValueId& lo, ValueId& hi)
+		{
+			auto symbol = ref->GetSymbol();
+			switch(symbol->m_type)
+			{
+			case Jitter::SYM_CONSTANT64:
+				lo = Const32(block, symbol->m_valueLow);
+				hi = Const32(block, symbol->m_valueHigh);
+				return true;
+			case Jitter::SYM_RELATIVE64:
+			{
+				CInst inst;
+				inst.op = Op::LoadField;
+				inst.type = Type::I32;
+				inst.offset = symbol->m_valueLow;
+				lo = Emit(block, inst);
+				inst.offset = symbol->m_valueLow + 4;
+				hi = Emit(block, inst);
+				return true;
+			}
+			case Jitter::SYM_TEMPORARY64:
+			{
+				auto found = temporaries64.find(symbol->m_valueLow);
+				if(found == temporaries64.end()) return Fail("64-bit temporary used before its definition: " + symbol->ToString());
+				lo = found->second.first;
+				hi = found->second.second;
+				return true;
+			}
+			default:
+				return Fail("64-bit source symbol type " + std::to_string(static_cast<int>(symbol->m_type)));
+			}
+		}
+
+		bool Define64(CBlock& block, const Jitter::SymbolRefPtr& ref, ValueId lo, ValueId hi)
+		{
+			auto symbol = ref->GetSymbol();
+			switch(symbol->m_type)
+			{
+			case Jitter::SYM_TEMPORARY64:
+				temporaries64[symbol->m_valueLow] = {lo, hi};
+				return true;
+			case Jitter::SYM_RELATIVE64:
+			{
+				CInst inst;
+				inst.op = Op::StoreField;
+				inst.type = Type::I32;
+				inst.offset = symbol->m_valueLow;
+				inst.a = lo;
+				Emit(block, inst);
+				inst.offset = symbol->m_valueLow + 4;
+				inst.a = hi;
+				Emit(block, inst);
+				return true;
+			}
+			default:
+				return Fail("64-bit destination symbol type " + std::to_string(static_cast<int>(symbol->m_type)));
+			}
+		}
+
+		//64-bit shift by a constant amount (0-63), on halves
+		void Shift64(CBlock& block, Jitter::OPERATION op, ValueId lo, ValueId hi, uint32_t n, ValueId& rlo, ValueId& rhi)
+		{
+			n &= 63;
+			if(n == 0)
+			{
+				rlo = lo;
+				rhi = hi;
+				return;
+			}
+			switch(op)
+			{
+			case Jitter::OP_SLL64:
+				if(n >= 32)
+				{
+					rhi = (n == 32) ? lo : Bin(block, Op::Shl, lo, Const32(block, n - 32));
+					rlo = Const32(block, 0);
+				}
+				else
+				{
+					rhi = Bin(block, Op::Or, Bin(block, Op::Shl, hi, Const32(block, n)), Bin(block, Op::Srl, lo, Const32(block, 32 - n)));
+					rlo = Bin(block, Op::Shl, lo, Const32(block, n));
+				}
+				break;
+			case Jitter::OP_SRL64:
+				if(n >= 32)
+				{
+					rlo = (n == 32) ? hi : Bin(block, Op::Srl, hi, Const32(block, n - 32));
+					rhi = Const32(block, 0);
+				}
+				else
+				{
+					rlo = Bin(block, Op::Or, Bin(block, Op::Srl, lo, Const32(block, n)), Bin(block, Op::Shl, hi, Const32(block, 32 - n)));
+					rhi = Bin(block, Op::Srl, hi, Const32(block, n));
+				}
+				break;
+			default: //OP_SRA64
+				if(n >= 32)
+				{
+					rlo = (n == 32) ? hi : Bin(block, Op::Sra, hi, Const32(block, n - 32));
+					rhi = Bin(block, Op::Sra, hi, Const32(block, 31));
+				}
+				else
+				{
+					rlo = Bin(block, Op::Or, Bin(block, Op::Srl, lo, Const32(block, n)), Bin(block, Op::Shl, hi, Const32(block, 32 - n)));
+					rhi = Bin(block, Op::Sra, hi, Const32(block, n));
+				}
+				break;
 			}
 		}
 
@@ -201,6 +362,12 @@ namespace
 				return true;
 			case Jitter::OP_MOV:
 			{
+				if(Is64(s.dst))
+				{
+					ValueId lo = 0, hi = 0;
+					if(!Use64(block, s.src1, lo, hi)) return false;
+					return Define64(block, s.dst, lo, hi);
+				}
 				ValueId a = 0;
 				if(!Use(block, s.src1, a)) return false;
 				return Define(block, s.dst, a);
@@ -301,6 +468,8 @@ namespace
 			case Jitter::OP_MD_NOT: return unary(Op::MdNot, Type::V128);
 			case Jitter::OP_MD_BITSELECT: return ternary(Op::MdBitSelect, Type::V128);
 			case Jitter::OP_MD_SLLW: return shift(Op::MdSllW);
+			case Jitter::OP_MD_UNPACK_LOWER_WD: return binary(Op::MdUnpackLoWD, Type::V128);
+			case Jitter::OP_MD_UNPACK_UPPER_WD: return binary(Op::MdUnpackHiWD, Type::V128);
 			case Jitter::OP_MD_SRLW: return shift(Op::MdSrlW);
 			case Jitter::OP_MD_SRAW: return shift(Op::MdSraW);
 			case Jitter::OP_MD_EXPAND_W:
@@ -428,6 +597,206 @@ namespace
 				Emit(block, inst);
 				return true;
 			}
+			case Jitter::OP_ADD64:
+			case Jitter::OP_SUB64:
+			case Jitter::OP_AND64:
+			{
+				ValueId alo = 0, ahi = 0, blo = 0, bhi = 0;
+				if(!Use64(block, s.src1, alo, ahi) || !Use64(block, s.src2, blo, bhi)) return false;
+				ValueId lo = 0, hi = 0;
+				if(s.op == Jitter::OP_AND64)
+				{
+					lo = Bin(block, Op::And, alo, blo);
+					hi = Bin(block, Op::And, ahi, bhi);
+				}
+				else if(s.op == Jitter::OP_ADD64)
+				{
+					lo = Bin(block, Op::Add, alo, blo);
+					ValueId carry = Bin(block, Op::Cmp, lo, alo, Cond::BL);
+					hi = Bin(block, Op::Add, Bin(block, Op::Add, ahi, bhi), carry);
+				}
+				else
+				{
+					lo = Bin(block, Op::Sub, alo, blo);
+					ValueId borrow = Bin(block, Op::Cmp, alo, blo, Cond::BL);
+					hi = Bin(block, Op::Sub, Bin(block, Op::Sub, ahi, bhi), borrow);
+				}
+				return Define64(block, s.dst, lo, hi);
+			}
+			case Jitter::OP_CMP64:
+			{
+				ValueId alo = 0, ahi = 0, blo = 0, bhi = 0;
+				if(!Use64(block, s.src1, alo, ahi) || !Use64(block, s.src2, blo, bhi)) return false;
+				auto cond = static_cast<Cond>(s.jmpCondition);
+				ValueId result = 0;
+				if((cond == Cond::EQ) || (cond == Cond::NE))
+				{
+					ValueId diff = Bin(block, Op::Or, Bin(block, Op::Xor, alo, blo), Bin(block, Op::Xor, ahi, bhi));
+					result = Bin(block, Op::Cmp, diff, Const32(block, 0), cond);
+				}
+				else
+				{
+					//The high halves decide (strictly, signed or not as the condition), the low halves
+					//(unsigned) when they are equal
+					Cond strict = cond, low = cond;
+					switch(cond)
+					{
+					case Cond::LT: low = Cond::BL; break;
+					case Cond::LE: strict = Cond::LT; low = Cond::BE; break;
+					case Cond::GT: low = Cond::AB; break;
+					case Cond::GE: strict = Cond::GT; low = Cond::AE; break;
+					case Cond::BE: strict = Cond::BL; break;
+					case Cond::AE: strict = Cond::AB; break;
+					case Cond::BL:
+					case Cond::AB: break;
+					default: return Fail("CMP64 condition " + std::to_string(static_cast<int>(cond)));
+					}
+					ValueId hiEqual = Bin(block, Op::Cmp, ahi, bhi, Cond::EQ);
+					result = Sel(block, hiEqual, Bin(block, Op::Cmp, alo, blo, low), Bin(block, Op::Cmp, ahi, bhi, strict));
+				}
+				return Define(block, s.dst, result);
+			}
+			case Jitter::OP_MERGETO64:
+			{
+				ValueId lo = 0, hi = 0;
+				if(!Use(block, s.src1, lo) || !Use(block, s.src2, hi)) return false;
+				return Define64(block, s.dst, lo, hi);
+			}
+			case Jitter::OP_EXTLOW64:
+			case Jitter::OP_EXTHIGH64:
+			{
+				ValueId lo = 0, hi = 0;
+				if(!Use64(block, s.src1, lo, hi)) return false;
+				return Define(block, s.dst, (s.op == Jitter::OP_EXTLOW64) ? lo : hi);
+			}
+			case Jitter::OP_SLL64:
+			case Jitter::OP_SRL64:
+			case Jitter::OP_SRA64:
+			{
+				auto amount = s.src2->GetSymbol();
+				ValueId lo = 0, hi = 0, rlo = 0, rhi = 0;
+				if(!Use64(block, s.src1, lo, hi)) return false;
+				if(amount->m_type == Jitter::SYM_CONSTANT)
+				{
+					Shift64(block, s.op, lo, hi, amount->m_valueLow, rlo, rhi);
+					return Define64(block, s.dst, rlo, rhi);
+				}
+				//By a variable (amount & 63): every shift by 0-31, no shift by 32 or more anywhere
+				ValueId n = 0;
+				if(!Use(block, s.src2, n)) return false;
+				ValueId sh = Bin(block, Op::And, n, Const32(block, 31));
+				ValueId big = Bin(block, Op::And, n, Const32(block, 32));
+				ValueId back = Bin(block, Op::Sub, Const32(block, 31), sh); //31 - s
+				ValueId smallLo = 0, smallHi = 0, bigLo = 0, bigHi = 0;
+				switch(s.op)
+				{
+				case Jitter::OP_SLL64:
+					smallHi = Bin(block, Op::Or, Bin(block, Op::Shl, hi, sh), Bin(block, Op::Srl, Bin(block, Op::Srl, lo, Const32(block, 1)), back));
+					smallLo = Bin(block, Op::Shl, lo, sh);
+					bigHi = smallLo;
+					bigLo = Const32(block, 0);
+					break;
+				case Jitter::OP_SRL64:
+					smallLo = Bin(block, Op::Or, Bin(block, Op::Srl, lo, sh), Bin(block, Op::Shl, Bin(block, Op::Shl, hi, Const32(block, 1)), back));
+					smallHi = Bin(block, Op::Srl, hi, sh);
+					bigLo = smallHi;
+					bigHi = Const32(block, 0);
+					break;
+				default: //OP_SRA64
+					smallLo = Bin(block, Op::Or, Bin(block, Op::Srl, lo, sh), Bin(block, Op::Shl, Bin(block, Op::Shl, hi, Const32(block, 1)), back));
+					smallHi = Bin(block, Op::Sra, hi, sh);
+					bigLo = smallHi;
+					bigHi = Bin(block, Op::Sra, hi, Const32(block, 31));
+					break;
+				}
+				rlo = Sel(block, big, bigLo, smallLo);
+				rhi = Sel(block, big, bigHi, smallHi);
+				return Define64(block, s.dst, rlo, rhi);
+			}
+			case Jitter::OP_MUL:
+			case Jitter::OP_MULS:
+			{
+				if(!Is64(s.dst)) return Fail("32-bit MUL");
+				ValueId a = 0, b = 0;
+				if(!Use(block, s.src1, a) || !Use(block, s.src2, b)) return false;
+				bool sign = (s.op == Jitter::OP_MULS);
+				ValueId lo = Bin(block, sign ? Op::Muls : Op::Mul, a, b);
+				ValueId hi = Bin(block, sign ? Op::MulsHi : Op::MulHi, a, b);
+				return Define64(block, s.dst, lo, hi);
+			}
+			case Jitter::OP_GUESTLOAD:
+			{
+				ValueId address = 0;
+				if(!Use(block, s.src1, address)) return false;
+				auto handler = s.src3->GetSymbol();
+				uint32_t size = Jitter::GUEST_MEMOP_INFO::GetSize(s.memInfo);
+				CInst inst;
+				inst.op = Op::GuestLoad;
+				inst.type = (size >= 8) ? Type::V128 : Type::I32;
+				inst.a = address;
+				inst.b = FastRamBase(block, s.memInfo);
+				inst.cst[0] = s.memInfo;
+				inst.cst[1] = handler->m_valueLow;
+				inst.cst[2] = handler->m_valueHigh;
+				ValueId value = Emit(block, inst);
+				if(size == 8)
+				{
+					if(!Is64(s.dst)) return Fail("64-bit guest load into a non 64-bit symbol");
+					CInst extract;
+					extract.op = Op::MdExtract;
+					extract.type = Type::I32;
+					extract.a = value;
+					extract.imm = 0;
+					ValueId lo = Emit(block, extract);
+					extract.imm = 1;
+					ValueId hi = Emit(block, extract);
+					return Define64(block, s.dst, lo, hi);
+				}
+				return Define(block, s.dst, value);
+			}
+			case Jitter::OP_GUESTSTORE:
+			{
+				ValueId address = 0, value = 0;
+				if(!Use(block, s.src1, address)) return false;
+				auto handler = s.src3->GetSymbol();
+				uint32_t size = Jitter::GUEST_MEMOP_INFO::GetSize(s.memInfo);
+				CInst inst;
+				inst.op = Op::GuestStore;
+				if(size == 8)
+				{
+					ValueId lo = 0, hi = 0;
+					if(!Use64(block, s.src2, lo, hi)) return false;
+					CInst zero;
+					zero.op = Op::Const;
+					zero.type = Type::V128;
+					ValueId v = Emit(block, zero);
+					CInst insert;
+					insert.op = Op::MdInsert;
+					insert.type = Type::V128;
+					insert.a = v;
+					insert.b = lo;
+					insert.imm = 0;
+					v = Emit(block, insert);
+					insert.a = v;
+					insert.b = hi;
+					insert.imm = 1;
+					value = Emit(block, insert);
+					inst.type = Type::V128;
+				}
+				else
+				{
+					if(!Use(block, s.src2, value)) return false;
+					inst.type = (size == 16) ? Type::V128 : Type::I32;
+				}
+				inst.a = address;
+				inst.b = FastRamBase(block, s.memInfo);
+				inst.c = value;
+				inst.cst[0] = s.memInfo;
+				inst.cst[1] = handler->m_valueLow;
+				inst.cst[2] = handler->m_valueHigh;
+				Emit(block, inst);
+				return true;
+			}
 			case Jitter::OP_EXTERNJMP_DYN:
 			{
 				auto fn = s.src1->GetSymbol();
@@ -469,7 +838,11 @@ bool VuRec::ConvertCaptured(CMipsJitter& jitter, uint32_t begin, uint32_t end, C
 		auto& irBlock = function.blocks[i];
 		for(const auto& statement : *captured[i].statements)
 		{
-			if(!converter.Convert(irBlock, statement, i, jitter, captured, params)) return false;
+			if(!converter.Convert(irBlock, statement, i, jitter, captured, params))
+			{
+				error += " (in operation " + std::to_string(static_cast<int>(statement.op)) + ")";
+				return false;
+			}
 		}
 		//A block that does not end in a jump falls through to the next one (the last returns)
 		bool terminated = false;

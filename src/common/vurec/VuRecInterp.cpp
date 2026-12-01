@@ -6,11 +6,126 @@
 #include <cstring>
 #include <limits>
 #include "MIPS.h"
+#include "Jitter_CodeGen_AArch32.h"
+#include "Jitter_Statement.h"
+#include "offsetof_def.h"
 
 using namespace VuRec;
 
+thread_local GUEST_TRACE* VuRec::g_guestTrace = nullptr;
+
 namespace
 {
+	//EeRec: a guest memory access as the AArch32 code generator makes it (Emit_GuestLoad/Store):
+	//the fast RAM path, the page table, the handler for unmapped pages and the exception poison
+	void GuestAccess(const CInst& i, CMIPS& context, uint32_t address, const uint32_t* storeValue, uint32_t* loadValue)
+	{
+		typedef Jitter::GUEST_MEMOP_INFO INFO;
+		uint32_t info = i.cst[0];
+		uint32_t size = INFO::GetSize(info);
+		bool signExtend = INFO::IsSignExtend(info);
+		auto ctx = reinterpret_cast<uint8_t*>(&context);
+		uint32_t tableOffset = INFO::GetPageTableOffset(info);
+		uint32_t alignMask = ~(size - 1);
+		uint8_t* host = nullptr;
+		switch(INFO::GetFastRam(info))
+		{
+		case INFO::FAST_RAM_EE:
+			if((address & 0xFE000000) == 0)
+			{
+				uint8_t* base = nullptr;
+				std::memcpy(&base, ctx + tableOffset + sizeof(void*), sizeof(base));
+				host = base + (address & alignMask);
+			}
+			break;
+		case INFO::FAST_RAM_IOP:
+			if((address & 0x7FFFFFFF) < 0x800000)
+			{
+				uint8_t* base = nullptr;
+				std::memcpy(&base, ctx + tableOffset + sizeof(void*), sizeof(base));
+				host = base + ((address & 0x1FFFFF) & alignMask);
+			}
+			break;
+		default:
+			break;
+		}
+		if(!host)
+		{
+			uint8_t** table = nullptr;
+			std::memcpy(&table, ctx + tableOffset, sizeof(table));
+			uint8_t* page = table[address >> 12];
+			if(page) host = page + ((address & 0xFFF) & alignMask);
+		}
+		if(host)
+		{
+			if(storeValue)
+			{
+				if(g_guestTrace)
+				{
+					GUEST_TRACE::STORE store;
+					store.host = host;
+					store.size = size;
+					std::memcpy(store.bytes, storeValue, size);
+					g_guestTrace->stores.push_back(store);
+					return;
+				}
+				std::memcpy(host, storeValue, size);
+				return;
+			}
+			std::memset(loadValue, 0, 16);
+			std::memcpy(loadValue, host, size);
+			if(g_guestTrace)
+			{
+				//Stores made earlier in this run, in order
+				auto bytes = reinterpret_cast<uint8_t*>(loadValue);
+				for(const auto& store : g_guestTrace->stores)
+				{
+					for(uint32_t n = 0; n < store.size; n++)
+					{
+						uint8_t* p = store.host + n;
+						if((p >= host) && (p < host + size)) bytes[p - host] = store.bytes[n];
+					}
+				}
+			}
+			if(signExtend && (size == 1)) loadValue[0] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(loadValue[0])));
+			if(signExtend && (size == 2)) loadValue[0] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(loadValue[0])));
+			return;
+		}
+		if(g_guestTrace)
+		{
+			//A handler cannot run twice (device side effects): the verifier skips this execution
+			g_guestTrace->slowPath = true;
+			if(loadValue) std::memset(loadValue, 0, 16);
+			return;
+		}
+		uintptr_t handler = static_cast<uintptr_t>(i.cst[1]) | (static_cast<uintptr_t>(i.cst[2]) << 32);
+		if(storeValue)
+		{
+			if(size <= 4)
+				reinterpret_cast<void (*)(void*, uint32_t, uint32_t)>(handler)(&context, storeValue[0], address);
+			else
+				reinterpret_cast<void (*)(void*, uint32_t, const void*)>(handler)(&context, address, storeValue);
+		}
+		else
+		{
+			std::memset(loadValue, 0, 16);
+			if(size <= 4)
+			{
+				uint32_t value = reinterpret_cast<uint32_t (*)(void*, uint32_t)>(handler)(&context, address);
+				if(signExtend && (size == 1)) value = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(value)));
+				if(signExtend && (size == 2)) value = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(value)));
+				loadValue[0] = value;
+			}
+			else
+			{
+				reinterpret_cast<void (*)(void*, uint32_t, void*)>(handler)(&context, address, loadValue);
+			}
+		}
+		//An exception raised by the handler: the cycle quota poisoned as the chained ARM code does
+		if(Jitter::CCodeGen_AArch32::GetExceptionPoison() && context.m_State.nHasException)
+			context.m_State.cycleQuota = static_cast<int32>(static_cast<uint32_t>(context.m_State.cycleQuota) | 0xC0000000);
+	}
+
 	struct V128
 	{
 		uint32_t w[4];
@@ -229,6 +344,12 @@ bool VuRec::Interpret(const CFunction& f, CMIPS& context, std::vector<uint64_t>*
 			case Op::Sra: r.w[0] = static_cast<uint32_t>(static_cast<int32_t>(a.w[0]) >> (b.w[0] & 31)); break;
 			case Op::Mul: r.w[0] = a.w[0] * b.w[0]; break;
 			case Op::Muls: r.w[0] = static_cast<uint32_t>(static_cast<int32_t>(a.w[0]) * static_cast<int32_t>(b.w[0])); break;
+			case Op::MulHi: r.w[0] = static_cast<uint32_t>((static_cast<uint64_t>(a.w[0]) * b.w[0]) >> 32); break;
+			case Op::MulsHi: r.w[0] = static_cast<uint32_t>(static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(a.w[0])) * static_cast<int32_t>(b.w[0])) >> 32); break;
+			case Op::GuestLoad:
+			case Op::GuestStore:
+				GuestAccess(i, context, a.w[0], (i.op == Op::GuestStore) ? c.w : nullptr, r.w);
+				break;
 			case Op::Lzc: r.w[0] = a.w[0] ? static_cast<uint32_t>(__builtin_clz(a.w[0])) : 32; break;
 			case Op::Cmp: r.w[0] = Compare(i.cond, a.w[0], b.w[0]) ? 1 : 0; break;
 			case Op::Select: r.w[0] = a.w[0] ? b.w[0] : c.w[0]; break;
@@ -311,6 +432,8 @@ bool VuRec::Interpret(const CFunction& f, CMIPS& context, std::vector<uint64_t>*
 			case Op::MdToInt32TruncS: for(int l = 0; l < 4; l++) r.w[l] = TruncToInt(F(a.w[l])); break;
 			case Op::MdToSingleI32: for(int l = 0; l < 4; l++) r.w[l] = B(static_cast<float>(static_cast<int32_t>(a.w[l]))); break;
 			case Op::MdExtract: r.w[0] = a.w[i.imm & 3]; break;
+			case Op::MdUnpackLoWD: r.w[0] = b.w[0]; r.w[1] = a.w[0]; r.w[2] = b.w[1]; r.w[3] = a.w[1]; break;
+			case Op::MdUnpackHiWD: r.w[0] = b.w[2]; r.w[1] = a.w[2]; r.w[2] = b.w[3]; r.w[3] = a.w[3]; break;
 			case Op::MdInsert:
 				r = a;
 				r.w[i.imm & 3] = b.w[0];

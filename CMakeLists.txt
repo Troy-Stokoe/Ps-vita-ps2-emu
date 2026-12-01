@@ -172,6 +172,9 @@ add_library(vitaps2_common STATIC
 	src/common/vurec/VuRecSched.cpp
 	src/common/vurec/VuRecOpt.h
 	src/common/vurec/VuRecOpt.cpp
+	# EeRec: the EE recompiler on VuRec's pipeline (docs/EE_RECOMPILER.md)
+	src/common/eerec/EeRecVerify.h
+	src/common/eerec/EeRecVerify.cpp
 )
 target_include_directories(vitaps2_common PUBLIC src/common)
 target_link_libraries(vitaps2_common PUBLIC gsh_software PlayCore)
