@@ -788,10 +788,10 @@ private:
 	uint32 m_alphaClutNext = 0;
 	// Textured quads (clip space positions, normalized texcoords) from a texture into a
 	// framebuffer, nothing but the color written; GL state is applied again afterwards.
-	void DrawCopyQuads(GLuint texture, GLuint framebuffer, uint32 width, uint32 height, const std::vector<BATCH_VERTEX>& quads);
+	void DrawCopyQuads(GLuint texture, Gpu::Target destination, uint32 width, uint32 height, const std::vector<BATCH_VERTEX>& quads);
 	// A rectangle of a texture to the same place of another of the same size.
-	void CopyRowsOnGpu(GLuint texture, uint32 width, uint32 srcHeight, uint32 srcY, GLuint framebuffer, uint32 dstHeight, uint32 h);
-	void CopyRegionOnGpu(GLuint texture, uint32 width, uint32 height, GLuint framebuffer, uint32 x, uint32 y, uint32 w, uint32 h);
+	void CopyRowsOnGpu(GLuint texture, uint32 width, uint32 srcHeight, uint32 srcY, Gpu::Target destination, uint32 dstHeight, uint32 h);
+	void CopyRegionOnGpu(GLuint texture, uint32 width, uint32 height, Gpu::Target destination, uint32 x, uint32 y, uint32 w, uint32 h);
 	void AllocateTargetGl(TARGET&);
 	// W1: GL objects of released targets, reused by AllocateTargetGl for the same size
 	struct POOLED_TARGET
@@ -991,6 +991,7 @@ private:
 	GLuint m_fogRamp = 0;
 	GLuint m_feedbackTexture = 0;
 	GLuint m_feedbackFramebuffer = 0;
+	Gpu::Target m_feedbackGpuTarget = 0;
 	uint32 m_feedbackWidth = 0, m_feedbackHeight = 0;
 	std::vector<uint32> m_frameBuffer;
 	std::vector<uint32> m_transferPixels;

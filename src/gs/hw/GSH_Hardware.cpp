@@ -1,4 +1,5 @@
 #include "GSH_Hardware.h"
+#include "GlGuard.h"
 #include "TargetPixels.h"
 #include <algorithm>
 #include <array>
@@ -513,7 +514,8 @@ void CGSH_Hardware::ReleaseImpl()
 	if(m_alphaClutProgram) glDeleteProgram(m_alphaClutProgram);
 	m_alphaClutProgram = 0;
 	if(m_feedbackTexture) Dev().DestroyTexture(m_feedbackTexture);
-	if(m_feedbackFramebuffer) glDeleteFramebuffers(1, &m_feedbackFramebuffer);
+	if(m_feedbackGpuTarget) Dev().DestroyTarget(m_feedbackGpuTarget);
+	m_feedbackGpuTarget = 0;
 	m_feedbackFramebuffer = 0;
 	m_feedbackTexture = 0;
 	m_feedbackWidth = m_feedbackHeight = 0;
@@ -909,20 +911,21 @@ void CGSH_Hardware::TrimTargetFront(TARGET& target, uint32 rows)
 	surface.Init(target.psm, target.fbp, target.fbw);
 	uint32 pagesPerRow = std::max<uint32>(surface.pagesPerRow, 1);
 	GLuint oldFramebuffer = target.framebuffer, oldColor = target.colorTexture, oldDepth = target.depthBuffer;
+	Gpu::Target oldGpu = target.gpuTarget;
 	uint32 oldHeight = target.height;
 	target.fbp += (rows >> surface.phShift) * pagesPerRow * 8192;
 	target.height = oldHeight - rows;
 	target.framebuffer = target.colorTexture = target.depthBuffer = 0;
+	target.gpuTarget = 0;
 	AllocateTargetGl(target);
 	if(g_resizeOnGpu)
 	{
-		CopyRowsOnGpu(oldColor, target.width, oldHeight, rows, target.framebuffer, target.height, target.height);
+		CopyRowsOnGpu(oldColor, target.width, oldHeight, rows, target.gpuTarget, target.height, target.height);
 	}
 	else
 	{
-		glBindFramebuffer(GL_FRAMEBUFFER, oldFramebuffer);
+		Dev().CopyTargetToTexture(oldGpu, 0, rows, target.colorTexture, 0, 0, target.width, target.height);
 		BindTex(target.colorTexture);
-		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, rows, target.width, target.height);
 		m_alphaEpoch++; //alpha_clut_reuse
 		target.solid = false; //solid_readback
 	}
@@ -933,6 +936,7 @@ void CGSH_Hardware::TrimTargetFront(TARGET& target, uint32 rows)
 	old.framebuffer = oldFramebuffer;
 	old.colorTexture = oldColor;
 	old.depthBuffer = oldDepth;
+	old.gpuTarget = oldGpu;
 	DeleteTarget(old);
 	auto shift = [rows](uint32 value) { return (value > rows) ? value - rows : 0; };
 	target.validRows = shift(target.validRows);
@@ -967,36 +971,34 @@ void CGSH_Hardware::TrimTargetFront(TARGET& target, uint32 rows)
 	m_stateApplied = false;
 }
 
-void CGSH_Hardware::DrawCopyQuads(GLuint texture, GLuint framebuffer, uint32 width, uint32 height, const std::vector<BATCH_VERTEX>& quads)
+void CGSH_Hardware::DrawCopyQuads(GLuint texture, Gpu::Target destination, uint32 width, uint32 height, const std::vector<BATCH_VERTEX>& quads)
 {
 	m_alphaEpoch++; //alpha_clut_reuse: a target written
 	for(auto& t : m_targets)
-		if(t->framebuffer == framebuffer) t->solid = false; //solid_readback
+		if(t->gpuTarget == destination) t->solid = false; //solid_readback
 	EndRetainedRun(); //W2: other GL work ends a run of retained world draws
-	glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
-	glViewport(0, 0, width, height);
-	glDisable(GL_SCISSOR_TEST);
-	glDisable(GL_DEPTH_TEST);
-	glDepthMask(GL_FALSE);
-	glDisable(GL_BLEND);
-	glDisable(GL_ALPHA_TEST);
-	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-	ActiveUnit(GL_TEXTURE1);
-	glDisable(GL_TEXTURE_2D);
-	glClientActiveTexture(GL_TEXTURE1);
-	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-	glClientActiveTexture(GL_TEXTURE0);
-	ActiveUnit(GL_TEXTURE0);
-	glEnable(GL_TEXTURE_2D);
+	auto& device = Dev();
+	device.BindTarget(destination, true);
+	device.Viewport(0, 0, width, height);
+	//The texture's texels as they are (nearest, no blending, no depth, no fog, every channel)
+	Gpu::DRAW_STATE state;
+	state.textured = true;
+	state.decal = true;
+	state.textureAlpha = true;
+	state.textureAlphaDoubled = true;
+	state.texture = texture;
+	auto found = m_samplers.find(texture);
+	state.sampler = (found != m_samplers.end()) ? found->second : Gpu::SAMPLER{Gpu::Filter::Nearest, Gpu::Wrap::Repeat, Gpu::Wrap::Repeat};
+	state.sampler.filter = Gpu::Filter::Nearest;
+	Gpu::VERTICES vertices;
+	vertices.cpu = quads.data();
+	vertices.count = static_cast<uint32>(quads.size());
+	bool program = GpuGl::g_batchProgram;
+	GpuGl::g_batchProgram = false; //as before: the fixed-function path (GL)
+	device.DrawBatch(state, Gpu::Primitive::Triangles, vertices);
+	GpuGl::g_batchProgram = program;
 	BindTex(texture);
-	TexParam(GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-	TexParam(GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
-	const GLsizei stride = sizeof(BATCH_VERTEX);
-	glVertexPointer(4, GL_FLOAT, stride, &quads[0].x);
-	glColorPointer(4, GL_UNSIGNED_BYTE, stride, &quads[0].r);
-	glTexCoordPointer(2, GL_FLOAT, stride, &quads[0].s);
-	glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(quads.size()));
+	m_samplers[texture].filter = Gpu::Filter::Nearest;
 	m_depthSceneValid = false;
 	m_stateApplied = false;
 }
@@ -1004,7 +1006,7 @@ void CGSH_Hardware::DrawCopyQuads(GLuint texture, GLuint framebuffer, uint32 wid
 // resize_on_gpu: rows [srcY, srcY + h) of a color texture (width x srcHeight) drawn 1:1 into rows [0, h)
 // of a framebuffer width x dstHeight (nearest, no blending, no depth: the same pixels as
 // glCopyTexSubImage2D, which waits for the GPU on the Vita)
-void CGSH_Hardware::CopyRowsOnGpu(GLuint texture, uint32 width, uint32 srcHeight, uint32 srcY, GLuint framebuffer, uint32 dstHeight, uint32 h)
+void CGSH_Hardware::CopyRowsOnGpu(GLuint texture, uint32 width, uint32 srcHeight, uint32 srcY, Gpu::Target destination, uint32 dstHeight, uint32 h)
 {
 	if((h == 0) || (width == 0)) return;
 	auto vertex = [&](uint32 px, uint32 py) {
@@ -1019,10 +1021,10 @@ void CGSH_Hardware::CopyRowsOnGpu(GLuint texture, uint32 width, uint32 srcHeight
 	};
 	auto tl = vertex(0, 0), tr = vertex(width, 0), bl = vertex(0, h), br = vertex(width, h);
 	std::vector<BATCH_VERTEX> quad = {tl, tr, bl, tr, br, bl};
-	DrawCopyQuads(texture, framebuffer, width, dstHeight, quad);
+	DrawCopyQuads(texture, destination, width, dstHeight, quad);
 }
 
-void CGSH_Hardware::CopyRegionOnGpu(GLuint texture, uint32 width, uint32 height, GLuint framebuffer, uint32 x, uint32 y, uint32 w, uint32 h)
+void CGSH_Hardware::CopyRegionOnGpu(GLuint texture, uint32 width, uint32 height, Gpu::Target destination, uint32 x, uint32 y, uint32 w, uint32 h)
 {
 	if((w == 0) || (h == 0)) return;
 	auto vertex = [&](uint32 px, uint32 py) {
@@ -1037,7 +1039,7 @@ void CGSH_Hardware::CopyRegionOnGpu(GLuint texture, uint32 width, uint32 height,
 	};
 	auto tl = vertex(x, y), tr = vertex(x + w, y), bl = vertex(x, y + h), br = vertex(x + w, y + h);
 	std::vector<BATCH_VERTEX> quad = {tl, tr, bl, tr, br, bl};
-	DrawCopyQuads(texture, framebuffer, width, height, quad);
+	DrawCopyQuads(texture, destination, width, height, quad);
 }
 
 bool CGSH_Hardware::StaleBandInNew(const TARGET& old, const TARGET& target, uint32& newBegin, uint32& newEnd) const
@@ -1172,7 +1174,7 @@ void CGSH_Hardware::RelayoutTarget(TARGET& old, TARGET& target)
 	}
 	if(quads.empty()) return;
 
-	DrawCopyQuads(old.colorTexture, target.framebuffer, target.width, target.height, quads);
+	DrawCopyQuads(old.colorTexture, target.gpuTarget, target.width, target.height, quads);
 	m_stats.relayouts++;
 	if(m_diagFile && (m_diagUploads.size() < 60000))
 	{
@@ -1312,14 +1314,14 @@ void CGSH_Hardware::ReadBackBlocks(TARGET& target, const std::vector<uint32>& bl
 	FlushBatch();
 	const auto& layout = TargetPixels::GetBlockLayout(target.psm);
 	uint32 bw = layout.width, bh = layout.height, blocksW = target.width / bw;
-	glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
+	Dev().BindTarget(target.gpuTarget, target.depthKept);
 	SyncForReadback();
 	for(uint32 index : blocks)
 	{
 		uint32 x = (index % blocksW) * bw, y = (index / blocksW) * bh;
 		if(y + bh > target.height) continue;
 		m_transferPixels.resize(bw * bh);
-		glReadPixels(x, y, bw, bh, GL_RGBA, GL_UNSIGNED_BYTE, m_transferPixels.data());
+		ReadTargetPixels(target, x, y, bw, bh, m_transferPixels.data());
 		TargetPixels::Write(m_pRAM, target.psm, target.fbp, target.fbw, x, y, bw, bh, m_transferPixels.data());
 		{
 			//Textures decoded from these bytes are out of date
@@ -1508,6 +1510,7 @@ void CGSH_Hardware::AllocateTargetGl(TARGET& target)
 		BindTex(target.colorTexture);
 		Dev().BindTarget(target.gpuTarget, false);
 		Dev().ClearDepth(0.0f);
+		target.depthKept = (Dev().GetBackend() != Gpu::Backend::Gl); //GXM loads depth at scene starts
 		return;
 	}
 	if(m_diagFile && (m_diagUploads.size() < 60000))
@@ -1541,6 +1544,7 @@ void CGSH_Hardware::AllocateTargetGl(TARGET& target)
 	}
 	Dev().BindTarget(target.gpuTarget, false);
 	Dev().ClearDepth(0.0f);
+	target.depthKept = (Dev().GetBackend() != Gpu::Backend::Gl); //GXM loads depth at scene starts
 }
 
 void CGSH_Hardware::ShrinkTarget(TARGET& target, uint32 rows)
@@ -1551,18 +1555,19 @@ void CGSH_Hardware::ShrinkTarget(TARGET& target, uint32 rows)
 	// GPU (callers make sure no depth was drawn and the rest is not dirty).
 	FlushBatch();
 	GLuint oldFramebuffer = target.framebuffer, oldColor = target.colorTexture, oldDepth = target.depthBuffer;
+	Gpu::Target oldGpu = target.gpuTarget;
 	uint32 oldHeight = target.height;
 	target.height = rows;
+	target.gpuTarget = 0;
 	AllocateTargetGl(target);
 	if(g_resizeOnGpu)
 	{
-		CopyRowsOnGpu(oldColor, target.width, oldHeight, 0, target.framebuffer, rows, rows);
+		CopyRowsOnGpu(oldColor, target.width, oldHeight, 0, target.gpuTarget, rows, rows);
 	}
 	else
 	{
-		glBindFramebuffer(GL_FRAMEBUFFER, oldFramebuffer);
+		Dev().CopyTargetToTexture(oldGpu, 0, 0, target.colorTexture, 0, 0, target.width, rows);
 		BindTex(target.colorTexture);
-		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, target.width, rows);
 		m_alphaEpoch++; //alpha_clut_reuse
 		target.solid = false; //solid_readback
 	}
@@ -1576,13 +1581,13 @@ void CGSH_Hardware::ShrinkTarget(TARGET& target, uint32 rows)
 		old.framebuffer = oldFramebuffer;
 		old.colorTexture = oldColor;
 		old.depthBuffer = oldDepth;
+		old.gpuTarget = oldGpu;
 		DeleteTarget(old);
 	}
 	else
 	{
-		glDeleteFramebuffers(1, &oldFramebuffer);
+		Dev().DestroyTarget(oldGpu);
 		Dev().DestroyTexture(oldColor);
-		glDeleteRenderbuffers(1, &oldDepth);
 	}
 	target.validRows = std::min(target.validRows, rows);
 	target.drawnRows = std::min(target.drawnRows, rows);
@@ -1766,7 +1771,7 @@ void CGSH_Hardware::UploadTarget(TARGET& target, uint32 x0, uint32 y0, uint32 wi
 			};
 			auto tl = vertex(x0, y0), tr = vertex(x0 + width, y0), bl = vertex(x0, y0 + height), br = vertex(x0 + width, y0 + height);
 			std::vector<BATCH_VERTEX> quad = {tl, tr, bl, tr, br, bl};
-			DrawCopyQuads(scratch, target.framebuffer, target.width, target.height, quad);
+			DrawCopyQuads(scratch, target.gpuTarget, target.width, target.height, quad);
 			Dev().DestroyTexture(scratch);
 			g_solidUploads++;
 			g_solidUploadPixels += width * height;
@@ -1813,7 +1818,7 @@ void CGSH_Hardware::UploadTarget(TARGET& target, uint32 x0, uint32 y0, uint32 wi
 		};
 		auto tl = vertex(x0, y0), tr = vertex(x0 + width, y0), bl = vertex(x0, y0 + height), br = vertex(x0 + width, y0 + height);
 		std::vector<BATCH_VERTEX> quad = {tl, tr, bl, tr, br, bl};
-		DrawCopyQuads(scratch, target.framebuffer, target.width, target.height, quad);
+		DrawCopyQuads(scratch, target.gpuTarget, target.width, target.height, quad);
 		Dev().DestroyTexture(scratch);
 		g_gpuUploads++;
 	}
@@ -1859,7 +1864,7 @@ void CGSH_Hardware::SyncForReadback()
 	// Resident Evil 4's 0x310000 target read right after its clear gave zeros in a 512x1 read
 	// (and correct pixels in a full read just after). Wait for the GPU first.
 #ifdef __vita__
-	if(g_readbackFinish) glFinish();
+	if(g_readbackFinish) Dev().Finish();
 #endif
 }
 
@@ -1990,52 +1995,13 @@ void CGSH_Hardware::MarkTargetDirty(TARGET& target, int32 x0, int32 y0, int32 x1
 
 void CGSH_Hardware::ReadTargetPixels(const TARGET& target, uint32 x, uint32 y, uint32 width, uint32 height, uint32* pixels)
 {
-#ifdef __vita__
-	if(g_readbackNeon && (x + width <= target.width) && (y + height <= target.height))
-	{
-		uint32 sync = 0;
-		glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &sync); //vitaGL's scene end and GPU wait, as for the whole rectangle
-		GLint previous = 0;
-		glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous);
-		BindTex(target.colorTexture);
-		SceGxmTexture* gxm = vglGetGxmTexture(GL_TEXTURE_2D);
-		const uint8* data = reinterpret_cast<const uint8*>(vglGetTexDataPointer(GL_TEXTURE_2D));
-		bool usable = gxm && data && (sceGxmTextureGetType(gxm) == SCE_GXM_TEXTURE_LINEAR) && (sceGxmTextureGetFormat(gxm) == SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR) &&
-		              (sceGxmTextureGetWidth(gxm) == target.width);
-		BindTex(previous);
-		if(usable)
-		{
-			// Rows as vitaGL's glReadPixels returns them: the rectangle at y holds the texture's memory
-			// rows height - y - h .. height - y - 1, in memory order (self-test)
-			uint32 rowBytes = ((target.width + 7) & ~7u) * 4;
-			uint32 firstRow = target.height - y - height;
-			for(uint32 row = 0; row < height; row++)
-			{
-				const uint8* s = data + (firstRow + row) * rowBytes + x * 4;
-				uint8* d = reinterpret_cast<uint8*>(pixels + row * width);
-				uint32 bytes = width * 4, blocks = bytes / 128;
-				for(uint32 i = 0; i < blocks; i++)
-				{
-					asm volatile("vldm %[s]!, {d0-d15}\n\tvstm %[d]!, {d0-d15}\n\t"
-					             : [s] "+r"(s), [d] "+r"(d)
-					             :
-					             : "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15", "memory");
-				}
-				std::memcpy(d, s, bytes - blocks * 128);
-			}
-			g_readbacksNeon++;
-			if(g_readbackNeonCheck)
-			{
-				std::vector<uint32> check(width * height);
-				glReadPixels(x, y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, check.data());
-				for(uint32 i = 0; i < width * height; i++) g_readbackNeonDiffers += (check[i] != pixels[i]) ? 1 : 0;
-			}
-			return;
-		}
-	}
-#endif
-	g_readbacksGl++;
-	glReadPixels(x, y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+	GpuGl::g_readbackNeon = g_readbackNeon;
+	GpuGl::g_readbackNeonCheck = g_readbackNeonCheck;
+	uint64 neon = GpuGl::g_readbacksNeon, gl = GpuGl::g_readbacksGl, differs = GpuGl::g_readbackNeonDiffers;
+	Dev().ReadPixels(target.gpuTarget, x, y, width, height, pixels);
+	g_readbacksNeon += GpuGl::g_readbacksNeon - neon;
+	g_readbacksGl += GpuGl::g_readbacksGl - gl;
+	g_readbackNeonDiffers += GpuGl::g_readbackNeonDiffers - differs;
 }
 
 void CGSH_Hardware::DownloadTarget(TARGET& target, uint32 rowBegin, uint32 rowEnd)
@@ -2097,7 +2063,7 @@ void CGSH_Hardware::DownloadTarget(TARGET& target, uint32 rowBegin, uint32 rowEn
 		else
 			learn = true;
 	}
-	glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
+	Dev().BindTarget(target.gpuTarget, target.depthKept);
 	SyncForReadback();
 	if(solid)
 	{
@@ -2108,9 +2074,9 @@ void CGSH_Hardware::DownloadTarget(TARGET& target, uint32 rowBegin, uint32 rowEn
 		{
 			std::vector<uint32> real(width * height);
 #ifdef __vita__
-			glFinish(); //the GPU's finished pixels
+			Dev().Finish(); //the GPU's finished pixels
 #endif
-			glReadPixels(x0, y0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, real.data());
+			ReadTargetPixels(target, x0, y0, width, height, real.data());
 			for(uint32 i = 0; i < width * height; i++)
 			{
 				if(real[i] == pixels[i]) continue;
@@ -2130,7 +2096,7 @@ void CGSH_Hardware::DownloadTarget(TARGET& target, uint32 rowBegin, uint32 rowEn
 		// Learning reads what the GPU stores once it has finished (on the Vita a read-back of a
 		// target drawn before the last one rendered to can come before the GPU is done: all zeros)
 #ifdef __vita__
-		if(learn) glFinish();
+		if(learn) Dev().Finish();
 #endif
 		ReadTargetPixels(target, x0, y0, width, height, pixels);
 		if(learn)
@@ -2763,10 +2729,9 @@ void CGSH_Hardware::BindTexture()
 				Dev().SetTextureImage(CurrentTex(), target->width, target->height, nullptr);
 				m_feedbackWidth = target->width;
 				m_feedbackHeight = target->height;
-				if(m_feedbackFramebuffer) glDeleteFramebuffers(1, &m_feedbackFramebuffer);
-				glGenFramebuffers(1, &m_feedbackFramebuffer);
-				glBindFramebuffer(GL_FRAMEBUFFER, m_feedbackFramebuffer);
-				glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_feedbackTexture, 0);
+				if(m_feedbackGpuTarget) Dev().DestroyTarget(m_feedbackGpuTarget);
+				m_feedbackGpuTarget = Dev().CreateTarget(m_feedbackTexture, false);
+				m_feedbackFramebuffer = (Dev().GetBackend() == Gpu::Backend::Gl) ? GpuGl::FramebufferName(m_feedbackGpuTarget) : 0;
 			}
 			uint32 copyW = std::min(s.tw, target->width - std::min(offsetX, target->width));
 			uint32 copyH = std::min(s.th, target->height - offsetY);
@@ -2776,13 +2741,12 @@ void CGSH_Hardware::BindTexture()
 				// Drawn on the GPU into the copy (glCopyTexSubImage2D waits for the GPU
 				// on the Vita: Resident Evil 4 grades its colours in 16 strips, each one
 				// sampling the frame it draws on).
-				CopyRegionOnGpu(target->colorTexture, target->width, target->height, m_feedbackFramebuffer, offsetX, offsetY, copyW, copyH);
+				CopyRegionOnGpu(target->colorTexture, target->width, target->height, m_feedbackGpuTarget, offsetX, offsetY, copyW, copyH);
 			}
 			else
 			{
+				Dev().CopyTargetToTexture(target->gpuTarget, offsetX, offsetY, m_feedbackTexture, offsetX, offsetY, copyW, copyH);
 				BindTex(m_feedbackTexture);
-				glBindFramebuffer(GL_FRAMEBUFFER, target->framebuffer);
-				glCopyTexSubImage2D(GL_TEXTURE_2D, 0, offsetX, offsetY, offsetX, offsetY, copyW, copyH);
 			}
 			m_depthSceneValid = false;
 			texture = m_feedbackTexture;
@@ -6214,8 +6178,7 @@ void CGSH_Hardware::DumpTargets()
 	for(const auto& target : m_targets)
 	{
 		std::vector<uint32> pixels(target->width * target->height);
-		glBindFramebuffer(GL_FRAMEBUFFER, target->framebuffer);
-		glReadPixels(0, 0, target->width, target->height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+		ReadTargetPixels(*target, 0, 0, target->width, target->height, pixels.data());
 		std::snprintf(path, sizeof(path), "%s/t_%X_%u_%X.ppm", m_targetDumpDirectory.c_str(), target->fbp, target->fbw, target->psm);
 		m_frameDumpPath = path;
 		WriteFrameDump(pixels.data(), target->width, target->height);
@@ -6298,15 +6261,13 @@ void CGSH_Hardware::FlipImpl(const DISPLAY_INFO& dispInfo)
 			if(!m_frameDumpPath.empty())
 			{
 				std::vector<uint32> dump(m_display.width * m_display.height);
-				glBindFramebuffer(GL_FRAMEBUFFER, target->framebuffer);
-				glReadPixels(m_display.x, m_display.y, m_display.width, m_display.height, GL_RGBA, GL_UNSIGNED_BYTE, dump.data());
+				ReadTargetPixels(*target, m_display.x, m_display.y, m_display.width, m_display.height, dump.data());
 				WriteFrameDump(dump.data(), m_display.width, m_display.height);
 			}
 			if(m_options.readbackFrames && m_options.frameSink)
 			{
 				m_frameBuffer.resize(m_display.width * m_display.height);
-				glBindFramebuffer(GL_FRAMEBUFFER, target->framebuffer);
-				glReadPixels(m_display.x, m_display.y, m_display.width, m_display.height, GL_RGBA, GL_UNSIGNED_BYTE, m_frameBuffer.data());
+				ReadTargetPixels(*target, m_display.x, m_display.y, m_display.width, m_display.height, m_frameBuffer.data());
 				for(auto& pixel : m_frameBuffer) pixel |= 0xFF000000;
 				m_options.frameSink(m_frameBuffer, m_display.width, m_display.height);
 			}

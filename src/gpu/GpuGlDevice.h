@@ -7,6 +7,8 @@ namespace GpuGl
 {
 	//Generic batches through one GLSL program (gs_shaders) instead of the fixed-function texture
 	//environment; with it, vertices in a ring of GPU buffers (gs_vertex_ring)
+	//GL is the device in use (false with GXM: the renderer's GL calls not ported yet do nothing, GlGuard.h)
+	inline bool g_active = true;
 	extern bool g_batchProgram;
 	extern bool g_vertexRing;
 	//Vita read-backs: copied from the texture's memory with NEON after vitaGL's sync (readback_neon), each
