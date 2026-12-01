@@ -636,22 +636,21 @@ void CGSH_Hardware::DeleteTarget(TARGET& target)
 	if(g_targetPool && target.framebuffer && target.colorTexture && target.depthBuffer && (m_targetPool.size() < TARGET_POOL_SIZE))
 	{
 		//W1: keep the GL objects for the next target of this size (a new one costs ~19 ms on the Vita)
-		m_targetPool.push_back({target.width, target.height, target.framebuffer, target.colorTexture, target.depthBuffer, m_frameNumber});
+		m_targetPool.push_back({target.width, target.height, target.framebuffer, target.colorTexture, target.depthBuffer, m_frameNumber, target.gpuTarget});
 	}
 	else
 	{
-		if(target.framebuffer) glDeleteFramebuffers(1, &target.framebuffer);
-		if(target.colorTexture) glDeleteTextures(1, &target.colorTexture);
-		if(target.depthBuffer) glDeleteRenderbuffers(1, &target.depthBuffer);
+		if(target.gpuTarget) Dev().DestroyTarget(target.gpuTarget);
+		if(target.colorTexture) Dev().DestroyTexture(target.colorTexture);
 	}
 	target.framebuffer = target.colorTexture = target.depthBuffer = 0;
+	target.gpuTarget = 0;
 }
 
 void CGSH_Hardware::DeletePooledTarget(const POOLED_TARGET& pooled)
 {
-	glDeleteFramebuffers(1, &pooled.framebuffer);
-	glDeleteTextures(1, &pooled.colorTexture);
-	glDeleteRenderbuffers(1, &pooled.depthBuffer);
+	Dev().DestroyTarget(pooled.gpuTarget);
+	Dev().DestroyTexture(pooled.colorTexture);
 }
 
 void CGSH_Hardware::ReleaseTargetPool()
@@ -1495,6 +1494,7 @@ void CGSH_Hardware::AllocateTargetGl(TARGET& target)
 		target.framebuffer = it->framebuffer;
 		target.colorTexture = it->colorTexture;
 		target.depthBuffer = it->depthBuffer;
+		target.gpuTarget = it->gpuTarget;
 		m_targetPool.erase(it);
 		m_stats.targetsPooled++;
 		g_targetsPooledTotal++;
@@ -1506,11 +1506,8 @@ void CGSH_Hardware::AllocateTargetGl(TARGET& target)
 		}
 		// As a new one: texture and framebuffer bound, depth cleared
 		BindTex(target.colorTexture);
-		glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
-		glDisable(GL_SCISSOR_TEST);
-		glDepthMask(GL_TRUE);
-		glClearDepth(0.0);
-		glClear(GL_DEPTH_BUFFER_BIT);
+		Dev().BindTarget(target.gpuTarget, false);
+		Dev().ClearDepth(0.0f);
 		return;
 	}
 	if(m_diagFile && (m_diagUploads.size() < 60000))
@@ -1532,25 +1529,18 @@ void CGSH_Hardware::AllocateTargetGl(TARGET& target)
 		key += ")";
 		g_targetMisses[key]++;
 	}
-	glGenTextures(1, &target.colorTexture);
+	//Color texture (nearest, clamped) and depth through the device; the GL names kept for GL-only paths
+	target.colorTexture = Dev().CreateTexture(target.width, target.height, Gpu::TextureFormat::Rgba8, nullptr);
 	BindTex(target.colorTexture);
-	TexParam(GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-	TexParam(GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-	TexParam(GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-	TexParam(GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, target.width, target.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-
-	glGenRenderbuffers(1, &target.depthBuffer);
-	glBindRenderbuffer(GL_RENDERBUFFER, target.depthBuffer);
-	glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, target.width, target.height);
-	glGenFramebuffers(1, &target.framebuffer);
-	glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
-	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target.colorTexture, 0);
-	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, target.depthBuffer);
-	glDisable(GL_SCISSOR_TEST);
-	glDepthMask(GL_TRUE);
-	glClearDepth(0.0);
-	glClear(GL_DEPTH_BUFFER_BIT);
+	m_samplers[target.colorTexture] = Gpu::SAMPLER{Gpu::Filter::Nearest, Gpu::Wrap::Clamp, Gpu::Wrap::Clamp};
+	target.gpuTarget = Dev().CreateTarget(target.colorTexture, true);
+	if(Dev().GetBackend() == Gpu::Backend::Gl)
+	{
+		target.framebuffer = GpuGl::FramebufferName(target.gpuTarget);
+		target.depthBuffer = GpuGl::DepthBufferName(target.gpuTarget);
+	}
+	Dev().BindTarget(target.gpuTarget, false);
+	Dev().ClearDepth(0.0f);
 }
 
 void CGSH_Hardware::ShrinkTarget(TARGET& target, uint32 rows)
@@ -5093,8 +5083,8 @@ void CGSH_Hardware::ApplyState()
 	BindTexture();
 	applySplit(1); //texture
 
-	glBindFramebuffer(GL_FRAMEBUFFER, target->framebuffer);
-	glViewport(0, 0, target->width, target->height);
+	Dev().BindTarget(target->gpuTarget, target->depthKept);
+	Dev().Viewport(0, 0, target->width, target->height);
 #ifdef __vita__
 	// On the Vita a new GPU scene does not load the depth buffer (vitaGL stores it
 	// but never loads it): it starts at the surface's background depth, 1.0, which

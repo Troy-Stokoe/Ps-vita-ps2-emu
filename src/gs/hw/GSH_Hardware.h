@@ -466,6 +466,7 @@ private:
 		uint32 fbw = 0;  //units of 64 pixels
 		uint32 psm = 0;
 		uint32 width = 0, height = 0;
+		Gpu::Target gpuTarget = 0; //the device's target (color texture and depth); the GL names below are its, GL backend
 		GLuint framebuffer = 0;
 		GLuint colorTexture = 0;
 		GLuint depthBuffer = 0;
@@ -798,6 +799,7 @@ private:
 		uint32 width, height;
 		GLuint framebuffer, colorTexture, depthBuffer;
 		uint32 releasedFrame = 0; //m_frameNumber when it went into the pool
+		Gpu::Target gpuTarget = 0;
 	};
 	void DeletePooledTarget(const POOLED_TARGET&);
 	enum { TARGET_POOL_SIZE = 12 };
