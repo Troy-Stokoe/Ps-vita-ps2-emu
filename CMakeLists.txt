@@ -105,8 +105,11 @@ if(VITAPS2_HAS_GL)
 		src/gs/hw/GpuGl.h
 		src/gs/hw/GsHardwareBenchmark.cpp
 		src/gs/hw/GsHardwareBenchmark.h
+		src/gpu/Gpu.h
+		src/gpu/GpuGlDevice.cpp
+		src/gpu/GpuGlDevice.h
 	)
-	target_include_directories(gsh_hardware PUBLIC src/gs/hw)
+	target_include_directories(gsh_hardware PUBLIC src/gs/hw src/gpu)
 	target_link_libraries(gsh_hardware PUBLIC gsh_software)
 	if(NOT VITA)
 		target_link_libraries(gsh_hardware PUBLIC ${OSMESA_LIBRARY})

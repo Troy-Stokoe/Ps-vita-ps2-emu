@@ -273,6 +273,8 @@ namespace Gpu
 
 		//---- Textures
 		virtual Texture CreateTexture(uint32_t width, uint32_t height, TextureFormat, const void* pixels) = 0;
+		//New storage for a texture (size and contents; pixels may be nullptr: undefined contents)
+		virtual void SetTextureImage(Texture, uint32_t width, uint32_t height, const void* pixels) = 0;
 		virtual void UpdateTexture(Texture, uint32_t x, uint32_t y, uint32_t width, uint32_t height, const void* pixels, uint32_t strideBytes) = 0;
 		virtual void DestroyTexture(Texture) = 0;
 		//The texels in memory (row stride in bytes), when the CPU can reach them (nullptr: not possible);
@@ -320,5 +322,6 @@ namespace Gpu
 	std::unique_ptr<CDevice> Create(Backend);
 	//The device the renderer and UI use (set at start-up)
 	CDevice& Device();
+	bool HasDevice();
 	void SetDevice(CDevice*);
 }

@@ -24,6 +24,9 @@
 #include <vector>
 #include "GSH_Primitives.h"
 #include "GpuGl.h"
+#include "Gpu.h"
+#include "GpuGlDevice.h"
+#include <unordered_map>
 #include "TextureCache.h"
 
 class CGSH_Hardware : public CGSH_Primitives
@@ -929,6 +932,19 @@ private:
 	const TARGET* m_lastDisplayedTarget = nullptr;
 	uint32 m_lastDisplayedBatches = 0;
 	GLenum m_batchMode = GL_TRIANGLES;
+	//GPU API (docs/GXM_RENDERER.md): generic batches go through Gpu::CDevice::DrawBatch with this state
+	//(filled by ApplyState), the texture unit 0 binding and its sampler tracked by BindTex/TexParam
+	Gpu::DRAW_STATE m_drawState;
+	std::unique_ptr<Gpu::CDevice> m_ownedDevice;
+	GLenum m_activeUnit = GL_TEXTURE0;
+	GLuint m_unit0Texture = 0;
+	std::unordered_map<GLuint, Gpu::SAMPLER> m_samplers;
+	GLenum m_blendEquation = GL_FUNC_ADD, m_blendSrc = GL_ONE, m_blendDst = GL_ZERO;
+	Gpu::CDevice& Dev();
+	void ActiveUnit(GLenum unit);
+	void BindTex(GLuint texture);
+	void TexParam(GLenum parameter, GLint value);
+	void FillDrawState();
 	std::vector<BATCH_VERTEX> m_batch;
 	// Batch program, triangle batches: indices into m_batch (strip triangles share vertices)
 	std::vector<uint16> m_batchIndices;

@@ -405,6 +405,7 @@ void CGSH_Hardware::ReleaseGpu()
 
 void CGSH_Hardware::InitializeImpl()
 {
+	Dev();
 	if(m_gpuInitialized) return;
 	m_gpuInitialized = true;
 	m_textureCache.SetMemory(m_pRAM, m_pCLUT);
@@ -424,9 +425,9 @@ void CGSH_Hardware::InitializeImpl()
 	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
 
 	glGenTextures(1, &m_displayUploadTexture);
-	glBindTexture(GL_TEXTURE_2D, m_displayUploadTexture);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	BindTex(m_displayUploadTexture);
+	TexParam(GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	TexParam(GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	std::vector<uint32> empty(1024 * 1024, 0xFF000000);
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1024, 1024, 0, GL_RGBA, GL_UNSIGNED_BYTE, empty.data());
 
@@ -436,11 +437,11 @@ void CGSH_Hardware::InitializeImpl()
 		std::vector<uint32> ramp(256);
 		for(uint32 i = 0; i < 256; i++) ramp[i] = 0x00FFFFFF | (i << 24);
 		glGenTextures(1, &m_fogRamp);
-		glBindTexture(GL_TEXTURE_2D, m_fogRamp);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		BindTex(m_fogRamp);
+		TexParam(GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		TexParam(GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		TexParam(GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		TexParam(GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, ramp.data());
 	}
 
@@ -448,7 +449,7 @@ void CGSH_Hardware::InitializeImpl()
 	// scale), sampling a 1x1 white texture.
 	CACHED_TEXTURE white;
 	glGenTextures(1, &white.texture);
-	glBindTexture(GL_TEXTURE_2D, white.texture);
+	BindTex(white.texture);
 	uint32 whiteTexel = 0xFFFFFFFF;
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &whiteTexel);
 	m_glTextures[{0, 0}] = white;
@@ -456,6 +457,17 @@ void CGSH_Hardware::InitializeImpl()
 
 void CGSH_Hardware::ReleaseImpl()
 {
+	struct RELEASE_DEVICE
+	{
+		std::unique_ptr<Gpu::CDevice>& owned;
+		~RELEASE_DEVICE()
+		{
+			if(!owned) return;
+			owned->Shutdown();
+			Gpu::SetDevice(nullptr);
+			owned.reset();
+		}
+	} releaseDevice{m_ownedDevice};
 	if(!m_gpuInitialized) return;
 	m_gpuInitialized = false;
 	FlushBatch();
@@ -910,7 +922,7 @@ void CGSH_Hardware::TrimTargetFront(TARGET& target, uint32 rows)
 	else
 	{
 		glBindFramebuffer(GL_FRAMEBUFFER, oldFramebuffer);
-		glBindTexture(GL_TEXTURE_2D, target.colorTexture);
+		BindTex(target.colorTexture);
 		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, rows, target.width, target.height);
 		m_alphaEpoch++; //alpha_clut_reuse
 		target.solid = false; //solid_readback
@@ -970,16 +982,16 @@ void CGSH_Hardware::DrawCopyQuads(GLuint texture, GLuint framebuffer, uint32 wid
 	glDisable(GL_BLEND);
 	glDisable(GL_ALPHA_TEST);
 	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-	glActiveTexture(GL_TEXTURE1);
+	ActiveUnit(GL_TEXTURE1);
 	glDisable(GL_TEXTURE_2D);
 	glClientActiveTexture(GL_TEXTURE1);
 	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
 	glClientActiveTexture(GL_TEXTURE0);
-	glActiveTexture(GL_TEXTURE0);
+	ActiveUnit(GL_TEXTURE0);
 	glEnable(GL_TEXTURE_2D);
-	glBindTexture(GL_TEXTURE_2D, texture);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	BindTex(texture);
+	TexParam(GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	TexParam(GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
 	const GLsizei stride = sizeof(BATCH_VERTEX);
 	glVertexPointer(4, GL_FLOAT, stride, &quads[0].x);
@@ -1493,7 +1505,7 @@ void CGSH_Hardware::AllocateTargetGl(TARGET& target)
 			m_diagUploads += text;
 		}
 		// As a new one: texture and framebuffer bound, depth cleared
-		glBindTexture(GL_TEXTURE_2D, target.colorTexture);
+		BindTex(target.colorTexture);
 		glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
 		glDisable(GL_SCISSOR_TEST);
 		glDepthMask(GL_TRUE);
@@ -1521,11 +1533,11 @@ void CGSH_Hardware::AllocateTargetGl(TARGET& target)
 		g_targetMisses[key]++;
 	}
 	glGenTextures(1, &target.colorTexture);
-	glBindTexture(GL_TEXTURE_2D, target.colorTexture);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	BindTex(target.colorTexture);
+	TexParam(GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	TexParam(GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	TexParam(GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	TexParam(GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, target.width, target.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
 
 	glGenRenderbuffers(1, &target.depthBuffer);
@@ -1559,7 +1571,7 @@ void CGSH_Hardware::ShrinkTarget(TARGET& target, uint32 rows)
 	else
 	{
 		glBindFramebuffer(GL_FRAMEBUFFER, oldFramebuffer);
-		glBindTexture(GL_TEXTURE_2D, target.colorTexture);
+		BindTex(target.colorTexture);
 		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, target.width, rows);
 		m_alphaEpoch++; //alpha_clut_reuse
 		target.solid = false; //solid_readback
@@ -1748,9 +1760,9 @@ void CGSH_Hardware::UploadTarget(TARGET& target, uint32 x0, uint32 y0, uint32 wi
 			std::fill(block, block + 64, pixel);
 			GLuint scratch = 0;
 			glGenTextures(1, &scratch);
-			glBindTexture(GL_TEXTURE_2D, scratch);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+			BindTex(scratch);
+			TexParam(GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+			TexParam(GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, block);
 			auto vertex = [&](uint32 px, uint32 py) {
 				BATCH_VERTEX v = {};
@@ -1795,9 +1807,9 @@ void CGSH_Hardware::UploadTarget(TARGET& target, uint32 x0, uint32 y0, uint32 wi
 		// is done with it).
 		GLuint scratch = 0;
 		glGenTextures(1, &scratch);
-		glBindTexture(GL_TEXTURE_2D, scratch);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		BindTex(scratch);
+		TexParam(GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		TexParam(GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
 		auto vertex = [&](uint32 px, uint32 py) {
 			BATCH_VERTEX v = {};
@@ -1817,7 +1829,7 @@ void CGSH_Hardware::UploadTarget(TARGET& target, uint32 x0, uint32 y0, uint32 wi
 	}
 	else
 	{
-		glBindTexture(GL_TEXTURE_2D, target.colorTexture);
+		BindTex(target.colorTexture);
 		glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
 	}
 	m_depthSceneValid = false;
@@ -1995,12 +2007,12 @@ void CGSH_Hardware::ReadTargetPixels(const TARGET& target, uint32 x, uint32 y, u
 		glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &sync); //vitaGL's scene end and GPU wait, as for the whole rectangle
 		GLint previous = 0;
 		glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous);
-		glBindTexture(GL_TEXTURE_2D, target.colorTexture);
+		BindTex(target.colorTexture);
 		SceGxmTexture* gxm = vglGetGxmTexture(GL_TEXTURE_2D);
 		const uint8* data = reinterpret_cast<const uint8*>(vglGetTexDataPointer(GL_TEXTURE_2D));
 		bool usable = gxm && data && (sceGxmTextureGetType(gxm) == SCE_GXM_TEXTURE_LINEAR) && (sceGxmTextureGetFormat(gxm) == SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR) &&
 		              (sceGxmTextureGetWidth(gxm) == target.width);
-		glBindTexture(GL_TEXTURE_2D, previous);
+		BindTex(previous);
 		if(usable)
 		{
 			// Rows as vitaGL's glReadPixels returns them: the rectangle at y holds the texture's memory
@@ -2708,7 +2720,7 @@ void CGSH_Hardware::BindTexture()
 	GsProfile::CScope gsSection(GsProfile::SECTION_TEXTURE);
 	CStageTimer stageTimer(GPU_STAGE_TEXTURE);
 	const auto& s = m_state;
-	glActiveTexture(GL_TEXTURE0);
+	ActiveUnit(GL_TEXTURE0);
 	glEnable(GL_TEXTURE_2D);
 	m_texScaleS = m_texScaleT = 1.0f;
 	m_texOffsetS = m_texOffsetT = 0.0f;
@@ -2717,7 +2729,7 @@ void CGSH_Hardware::BindTexture()
 
 	if(!s.textured)
 	{
-		glBindTexture(GL_TEXTURE_2D, m_glTextures[{0, 0}].texture);
+		BindTex(m_glTextures[{0, 0}].texture);
 		return;
 	}
 
@@ -2757,7 +2769,7 @@ void CGSH_Hardware::BindTexture()
 			if(!m_feedbackTexture || (m_feedbackWidth != target->width) || (m_feedbackHeight != target->height))
 			{
 				if(!m_feedbackTexture) glGenTextures(1, &m_feedbackTexture);
-				glBindTexture(GL_TEXTURE_2D, m_feedbackTexture);
+				BindTex(m_feedbackTexture);
 				glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, target->width, target->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
 				m_feedbackWidth = target->width;
 				m_feedbackHeight = target->height;
@@ -2778,7 +2790,7 @@ void CGSH_Hardware::BindTexture()
 			}
 			else
 			{
-				glBindTexture(GL_TEXTURE_2D, m_feedbackTexture);
+				BindTex(m_feedbackTexture);
 				glBindFramebuffer(GL_FRAMEBUFFER, target->framebuffer);
 				glCopyTexSubImage2D(GL_TEXTURE_2D, 0, offsetX, offsetY, offsetX, offsetY, copyW, copyH);
 			}
@@ -2786,7 +2798,7 @@ void CGSH_Hardware::BindTexture()
 			texture = m_feedbackTexture;
 			m_boundFeedback = true;
 		}
-		glBindTexture(GL_TEXTURE_2D, texture);
+		BindTex(texture);
 		if(m_diagFile && (m_diagUploads.size() < 60000))
 		{
 			char text[64];
@@ -2802,8 +2814,8 @@ void CGSH_Hardware::BindTexture()
 		m_texOffsetS = static_cast<float>(offsetX) / static_cast<float>(target->width);
 		m_texOffsetT = static_cast<float>(offsetY) / static_cast<float>(target->height);
 		GLint filter = s.bilinear ? GL_LINEAR : GL_NEAREST;
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+		TexParam(GL_TEXTURE_MIN_FILTER, filter);
+		TexParam(GL_TEXTURE_MAG_FILTER, filter);
 		return;
 	}
 
@@ -2867,12 +2879,12 @@ void CGSH_Hardware::BindTexture()
 			m_stats.contentTextureHits++;
 			GetTimes().partUs[GPU_PART_CONTENT_HITS] += 1000;
 			found->second.lastUse = ++m_useCounter;
-			glBindTexture(GL_TEXTURE_2D, found->second.texture);
+			BindTex(found->second.texture);
 			GLint filter = s.bilinear ? GL_LINEAR : GL_NEAREST;
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, regionU.wrap);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, regionV.wrap);
+			TexParam(GL_TEXTURE_MIN_FILTER, filter);
+			TexParam(GL_TEXTURE_MAG_FILTER, filter);
+			TexParam(GL_TEXTURE_WRAP_S, regionU.wrap);
+			TexParam(GL_TEXTURE_WRAP_T, regionV.wrap);
 			m_texScaleS = static_cast<float>(s.tw) / static_cast<float>(regionU.size);
 			m_texScaleT = static_cast<float>(s.th) / static_cast<float>(regionV.size);
 			m_texOffsetS = -static_cast<float>(regionU.origin) / static_cast<float>(regionU.size);
@@ -2898,7 +2910,7 @@ void CGSH_Hardware::BindTexture()
 		if(pictureRows < rows) texture->DecodeRows(pictureRows, rows);
 		GetTimes().texDecodeUs += NowUs() - decodeStart;
 		if(!glTexture.texture) glGenTextures(1, &glTexture.texture);
-		glBindTexture(GL_TEXTURE_2D, glTexture.texture);
+		BindTex(glTexture.texture);
 		uint64 glStart = NowUs();
 		// New storage, as below
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, s.tw, rows, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
@@ -2924,7 +2936,7 @@ void CGSH_Hardware::BindTexture()
 		GetTimes().texDecodeUs += NowUs() - decodeStart;
 		GetTimes().partUs[GPU_PART_TEX_DECODE] += NowUs() - decodeStart;
 		if(!glTexture.texture) glGenTextures(1, &glTexture.texture);
-		glBindTexture(GL_TEXTURE_2D, glTexture.texture);
+		BindTex(glTexture.texture);
 		const void* texels = texture->Texels();
 		if((regionU.size != s.tw) || (regionV.size != s.th))
 		{
@@ -2955,12 +2967,12 @@ void CGSH_Hardware::BindTexture()
 			glTexture.texture = 0;
 			glTexture.generation = ~0U;
 			contentTexture.lastUse = ++m_useCounter;
-			glBindTexture(GL_TEXTURE_2D, contentTexture.texture);
+			BindTex(contentTexture.texture);
 			GLint filter = s.bilinear ? GL_LINEAR : GL_NEAREST;
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, regionU.wrap);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, regionV.wrap);
+			TexParam(GL_TEXTURE_MIN_FILTER, filter);
+			TexParam(GL_TEXTURE_MAG_FILTER, filter);
+			TexParam(GL_TEXTURE_WRAP_S, regionU.wrap);
+			TexParam(GL_TEXTURE_WRAP_T, regionV.wrap);
 			m_texScaleS = static_cast<float>(s.tw) / static_cast<float>(regionU.size);
 			m_texScaleT = static_cast<float>(s.th) / static_cast<float>(regionV.size);
 			m_texOffsetS = -static_cast<float>(regionU.origin) / static_cast<float>(regionU.size);
@@ -2969,12 +2981,12 @@ void CGSH_Hardware::BindTexture()
 		}
 	}
 	glTexture.lastUse = ++m_useCounter;
-	glBindTexture(GL_TEXTURE_2D, glTexture.texture);
+	BindTex(glTexture.texture);
 	GLint filter = s.bilinear ? GL_LINEAR : GL_NEAREST;
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, regionU.wrap);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, regionV.wrap);
+	TexParam(GL_TEXTURE_MIN_FILTER, filter);
+	TexParam(GL_TEXTURE_MAG_FILTER, filter);
+	TexParam(GL_TEXTURE_WRAP_S, regionU.wrap);
+	TexParam(GL_TEXTURE_WRAP_T, regionV.wrap);
 	// Texture coordinates are normalized to TW x TH: remap to the region.
 	m_texScaleS = static_cast<float>(s.tw) / static_cast<float>(regionU.size);
 	m_texScaleT = static_cast<float>(s.th) / static_cast<float>(regionV.size);
@@ -3103,11 +3115,11 @@ bool CGSH_Hardware::BindAlphaClutTexture()
 		m_alphaClutClutLocation = glGetUniformLocation(m_alphaClutProgram, "uClut");
 		m_alphaClutModeLocation = glGetUniformLocation(m_alphaClutProgram, "uMode");
 		glGenTextures(1, &m_alphaClutTexture);
-		glBindTexture(GL_TEXTURE_2D, m_alphaClutTexture);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		BindTex(m_alphaClutTexture);
+		TexParam(GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		TexParam(GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		TexParam(GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		TexParam(GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 	}
 	CPartTimer timer(GPU_PART_ALPHA_CLUT);
 	GsProfile::CScope alphaSection(GsProfile::SECTION_ALPHA_CLUT);
@@ -3151,12 +3163,12 @@ bool CGSH_Hardware::BindAlphaClutTexture()
 	if(getenv("ACDBG") && (g_alphaClutPassesTotal > 600) && (g_alphaClutPassesTotal < 640)) std::fprintf(stderr, "AC %llu ep %llu src %u off %u,%u %ux%u mode %u tbp %X csa %u clut %llX frame %u\n",(unsigned long long)g_alphaClutPassesTotal, (unsigned long long)m_alphaEpoch, source->colorTexture, offsetX, offsetY, width, height, mode, s.tbp, s.csa, (unsigned long long)XXH3_64bits(clut, sizeof(clut)), m_frameNumber);
 	auto bindResult = [&](const ALPHA_CLUT_TARGET& entry) {
 		// Bound for the draws (ApplyState binds the draw's own framebuffer next).
-		glBindTexture(GL_TEXTURE_2D, entry.texture);
+		BindTex(entry.texture);
 		GLint filter = s.bilinear ? GL_LINEAR : GL_NEAREST;
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (s.wms == CLAMP_MODE_REPEAT) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (s.wmt == CLAMP_MODE_REPEAT) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+		TexParam(GL_TEXTURE_MIN_FILTER, filter);
+		TexParam(GL_TEXTURE_MAG_FILTER, filter);
+		TexParam(GL_TEXTURE_WRAP_S, (s.wms == CLAMP_MODE_REPEAT) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+		TexParam(GL_TEXTURE_WRAP_T, (s.wmt == CLAMP_MODE_REPEAT) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
 		m_textureAlphaDoubled = false;
 		m_texScaleS = static_cast<float>(s.tw) / static_cast<float>(width);
 		m_texScaleT = static_cast<float>(s.th) / static_cast<float>(height);
@@ -3172,16 +3184,16 @@ bool CGSH_Hardware::BindAlphaClutTexture()
 			// As after a pass: the state is applied again for the next primitive (the pass made
 			// every primitive of these draws a batch of its own; keeping that keeps the result)
 			m_stateApplied = false;
-			glActiveTexture(GL_TEXTURE0);
+			ActiveUnit(GL_TEXTURE0);
 			bindResult(entry);
 			return true;
 		}
 	}
-	glActiveTexture(GL_TEXTURE1);
-	glBindTexture(GL_TEXTURE_2D, m_alphaClutTexture);
+	ActiveUnit(GL_TEXTURE1);
+	BindTex(m_alphaClutTexture);
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, clut);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	TexParam(GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	TexParam(GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 
 	// The result: a ring of render textures of this size (draws queued earlier may still
 	// sample the previous ones).
@@ -3189,9 +3201,9 @@ bool CGSH_Hardware::BindAlphaClutTexture()
 	{
 		ring.emplace_back();
 		auto& entry = ring.back();
-		glActiveTexture(GL_TEXTURE0);
+		ActiveUnit(GL_TEXTURE0);
 		glGenTextures(1, &entry.texture);
-		glBindTexture(GL_TEXTURE_2D, entry.texture);
+		BindTex(entry.texture);
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
 		glGenFramebuffers(1, &entry.framebuffer);
 		glBindFramebuffer(GL_FRAMEBUFFER, entry.framebuffer);
@@ -3220,10 +3232,10 @@ bool CGSH_Hardware::BindAlphaClutTexture()
 	glDisable(GL_BLEND);
 	glDisable(GL_ALPHA_TEST);
 	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-	glActiveTexture(GL_TEXTURE0);
-	glBindTexture(GL_TEXTURE_2D, source->colorTexture);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	ActiveUnit(GL_TEXTURE0);
+	BindTex(source->colorTexture);
+	TexParam(GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	TexParam(GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 	EndRetainedRun(); //W2: other GL work ends a run of retained world draws
 	glUseProgram(m_alphaClutProgram);
 	glUniform1i(m_alphaClutSourceLocation, 0);
@@ -3243,9 +3255,9 @@ bool CGSH_Hardware::BindAlphaClutTexture()
 	glEnableClientState(GL_VERTEX_ARRAY);
 	glEnableClientState(GL_COLOR_ARRAY);
 	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-	glActiveTexture(GL_TEXTURE1);
-	glBindTexture(GL_TEXTURE_2D, 0);
-	glActiveTexture(GL_TEXTURE0);
+	ActiveUnit(GL_TEXTURE1);
+	BindTex(0);
+	ActiveUnit(GL_TEXTURE0);
 	m_depthSceneValid = false;
 	m_stateApplied = false;
 	m_stats.alphaClutPasses++;
@@ -4566,8 +4578,8 @@ void CGSH_Hardware::SetWorldFragmentUniforms(GLint texLocation, GLint texXfLocat
 	glUniform4f(alphaLocation, test, m_alphaTestRef, 0, 0);
 	if(!s.textured)
 	{
-		glActiveTexture(GL_TEXTURE0);
-		glBindTexture(GL_TEXTURE_2D, m_glTextures[{0, 0}].texture);
+		ActiveUnit(GL_TEXTURE0);
+		BindTex(m_glTextures[{0, 0}].texture);
 	}
 }
 
@@ -5271,12 +5283,16 @@ void CGSH_Hardware::ApplyState()
 		// The GS blends color only; the source alpha is written as is.
 		glBlendEquationSeparate(equation, GL_FUNC_ADD);
 		glBlendFuncSeparate(src, dst, GL_ONE, GL_ZERO);
+		m_blendEquation = equation;
+		m_blendSrc = src;
+		m_blendDst = dst;
 	}
 	else
 	{
 		glDisable(GL_BLEND);
 	}
 
+	FillDrawState();
 	//Texture combiner: GS colors have 0x80 = 1.0.
 	if(m_batchShaderActive) return; //the batch program does it (DrawBatchWithProgram)
 	bool textured = s.textured;
@@ -5303,11 +5319,11 @@ void CGSH_Hardware::ApplyState()
 void CGSH_Hardware::SetupFog()
 {
 	const auto& s = m_state;
-	glActiveTexture(GL_TEXTURE1);
+	ActiveUnit(GL_TEXTURE1);
 	if(s.fog)
 	{
 		glEnable(GL_TEXTURE_2D);
-		glBindTexture(GL_TEXTURE_2D, m_fogRamp);
+		BindTex(m_fogRamp);
 		float fogColor[4] = {static_cast<float>(s.fogColor & 0xFF) / 255.0f, static_cast<float>((s.fogColor >> 8) & 0xFF) / 255.0f,
 		                     static_cast<float>((s.fogColor >> 16) & 0xFF) / 255.0f, 1.0f};
 		glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, fogColor);
@@ -5330,7 +5346,7 @@ void CGSH_Hardware::SetupFog()
 	{
 		glDisable(GL_TEXTURE_2D);
 	}
-	glActiveTexture(GL_TEXTURE0);
+	ActiveUnit(GL_TEXTURE0);
 }
 
 void CGSH_Hardware::SetupAlphaCombiner(bool fix)
@@ -5579,6 +5595,10 @@ void CGSH_Hardware::OnDraw(CSoftwareRasterizer::PRIMITIVE_KIND kind, const CSoft
 			m_stripUnion[0] = std::min(m_stripUnion[0], s.scax0);
 			m_stripUnion[2] = std::max(m_stripUnion[2], s.scax1);
 			glScissor(m_stripUnion[0], m_stripUnion[1], m_stripUnion[2] - m_stripUnion[0] + 1, m_stripUnion[3] - m_stripUnion[1] + 1);
+			m_drawState.scissorX = m_stripUnion[0];
+			m_drawState.scissorY = m_stripUnion[1];
+			m_drawState.scissorWidth = m_stripUnion[2] - m_stripUnion[0] + 1;
+			m_drawState.scissorHeight = m_stripUnion[3] - m_stripUnion[1] + 1;
 			m_stripUnionActive = true;
 			g_stripMerges++;
 			return;
@@ -5896,7 +5916,7 @@ void CGSH_Hardware::FlushPoints()
 			uint32 index = m_pointX0 + (m_pointY0 + row) * target.width;
 			std::memcpy(&m_transferPixels[row * width], &m_pointPixels[index], width * 4);
 		}
-		glBindTexture(GL_TEXTURE_2D, target.colorTexture);
+		BindTex(target.colorTexture);
 		glTexSubImage2D(GL_TEXTURE_2D, 0, m_pointX0, m_pointY0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, m_transferPixels.data());
 		MarkTargetDirty(target, m_pointX0, m_pointY0, m_pointX1 + 1, m_pointY1 + 1);
 		m_stats.pointRects++;
@@ -5951,6 +5971,109 @@ void CGSH_Hardware::FlushBatch(int line)
 	}
 }
 
+//The GPU API (docs/GXM_RENDERER.md): the GL device unless the program set one
+Gpu::CDevice& CGSH_Hardware::Dev()
+{
+	if(!Gpu::HasDevice())
+	{
+		std::string error;
+		m_ownedDevice = GpuGl::Create();
+		m_ownedDevice->Init(0, 0, error);
+		Gpu::SetDevice(m_ownedDevice.get());
+	}
+	return Gpu::Device();
+}
+
+void CGSH_Hardware::ActiveUnit(GLenum unit)
+{
+	glActiveTexture(unit);
+	m_activeUnit = unit;
+}
+
+void CGSH_Hardware::BindTex(GLuint texture)
+{
+	glBindTexture(GL_TEXTURE_2D, texture);
+	if(m_activeUnit == GL_TEXTURE0) m_unit0Texture = texture;
+}
+
+void CGSH_Hardware::TexParam(GLenum parameter, GLint value)
+{
+	glTexParameteri(GL_TEXTURE_2D, parameter, value);
+	if(m_activeUnit != GL_TEXTURE0) return;
+	//GL's defaults for a texture never set: repeat (filters are always set before drawing)
+	auto& sampler = m_samplers.try_emplace(m_unit0Texture, Gpu::SAMPLER{Gpu::Filter::Nearest, Gpu::Wrap::Repeat, Gpu::Wrap::Repeat}).first->second;
+	switch(parameter)
+	{
+	case GL_TEXTURE_MIN_FILTER: sampler.filter = (value == GL_LINEAR) ? Gpu::Filter::Linear : Gpu::Filter::Nearest; break;
+	case GL_TEXTURE_WRAP_S: sampler.wrapS = (value == GL_REPEAT) ? Gpu::Wrap::Repeat : Gpu::Wrap::Clamp; break;
+	case GL_TEXTURE_WRAP_T: sampler.wrapT = (value == GL_REPEAT) ? Gpu::Wrap::Repeat : Gpu::Wrap::Clamp; break;
+	default: break;
+	}
+}
+
+//The draw state of generic batches from what ApplyState decided (the same GL state it set)
+void CGSH_Hardware::FillDrawState()
+{
+	const auto& s = m_state;
+	auto& d = m_drawState;
+	auto compare = [](GLenum func) {
+		switch(func)
+		{
+		case GL_NEVER: return Gpu::Compare::Never;
+		case GL_LESS: return Gpu::Compare::Less;
+		case GL_EQUAL: return Gpu::Compare::Equal;
+		case GL_LEQUAL: return Gpu::Compare::LessEqual;
+		case GL_GREATER: return Gpu::Compare::Greater;
+		case GL_NOTEQUAL: return Gpu::Compare::NotEqual;
+		case GL_GEQUAL: return Gpu::Compare::GreaterEqual;
+		default: return Gpu::Compare::Always;
+		}
+	};
+	auto factor = [](GLenum f) {
+		switch(f)
+		{
+		case GL_ZERO: return Gpu::BlendFactor::Zero;
+		case GL_SRC_ALPHA: return Gpu::BlendFactor::SrcAlpha;
+		case GL_ONE_MINUS_SRC_ALPHA: return Gpu::BlendFactor::OneMinusSrcAlpha;
+		case GL_DST_ALPHA: return Gpu::BlendFactor::DstAlpha;
+		case GL_ONE_MINUS_DST_ALPHA: return Gpu::BlendFactor::OneMinusDstAlpha;
+		default: return Gpu::BlendFactor::One;
+		}
+	};
+	d.scissor = true;
+	d.scissorX = s.scax0;
+	d.scissorY = s.scay0;
+	d.scissorWidth = std::max(s.scax1 - s.scax0 + 1, 0);
+	d.scissorHeight = std::max(s.scay1 - s.scay0 + 1, 0);
+	d.depth.test = s.zte && !(m_debugFlags & 1);
+	d.depth.func = compare(m_depthFunc);
+	d.depth.write = m_depthWrite;
+	d.alphaTest.enabled = (m_alphaTestFunc != GL_ALWAYS) && !(m_debugFlags & 2);
+	d.alphaTest.func = compare(m_alphaTestFunc);
+	d.alphaTest.reference = m_alphaTestRef;
+	for(int i = 0; i < 4; i++) d.colorMask[i] = m_colorMask[i];
+	d.blend = Gpu::BLEND();
+	if(s.alphaBlend)
+	{
+		d.blend.enabled = true;
+		d.blend.colorOp = (m_blendEquation == GL_FUNC_SUBTRACT) ? Gpu::BlendOp::Subtract
+		                  : (m_blendEquation == GL_FUNC_REVERSE_SUBTRACT) ? Gpu::BlendOp::ReverseSubtract : Gpu::BlendOp::Add;
+		d.blend.colorSrc = factor(m_blendSrc);
+		d.blend.colorDst = factor(m_blendDst);
+		d.blend.alphaOp = Gpu::BlendOp::Add;
+		d.blend.alphaSrc = Gpu::BlendFactor::One;
+		d.blend.alphaDst = Gpu::BlendFactor::Zero;
+	}
+	d.textured = s.textured;
+	d.decal = s.textured && (s.tfx == TEX0_FUNCTION_DECAL);
+	d.textureAlpha = s.tcc;
+	d.textureAlphaDoubled = m_textureAlphaDoubled;
+	d.fixAlpha = m_fixAlpha;
+	d.fixValue = std::min(static_cast<float>(s.blendFix) / 128.0f, 1.0f);
+	d.fog = s.fog;
+	d.fogColor = s.fogColor;
+}
+
 void CGSH_Hardware::FlushBatchImpl()
 {
 	GsProfile::CScope gsSection(GsProfile::SECTION_FLUSH);
@@ -5965,58 +6088,64 @@ void CGSH_Hardware::FlushBatchImpl()
 	FlushPoints();
 	if(m_batch.empty()) return;
 	EndRetainedRun(); //W2: other GL work ends a run of retained world draws
-	if(m_batchShaderActive)
+	auto& device = Dev();
+	GpuGl::g_batchProgram = m_batchShaderActive;
+	GpuGl::g_vertexRing = g_vertexRing;
+	m_drawState.texture = m_unit0Texture;
 	{
-		DrawBatchWithProgram();
-		m_batch.clear();
-		m_batchIndices.clear();
-		m_stats.drawCalls++;
-		if(m_currentTarget) m_currentTarget->drawBatches++;
-		if(m_diagFile && m_currentTarget) m_diagDraws[DiagKey(m_currentTarget->fbp, m_currentTarget->fbw, m_currentTarget->psm)]++;
-		return;
+		auto found = m_samplers.find(m_unit0Texture);
+		m_drawState.sampler = (found != m_samplers.end()) ? found->second : Gpu::SAMPLER{Gpu::Filter::Nearest, Gpu::Wrap::Repeat, Gpu::Wrap::Repeat};
 	}
-	const GLsizei stride = sizeof(BATCH_VERTEX);
-	glVertexPointer(4, GL_FLOAT, stride, &m_batch[0].x);
-	glColorPointer(4, GL_UNSIGNED_BYTE, stride, &m_batch[0].r);
-	glTexCoordPointer(2, GL_FLOAT, stride, &m_batch[0].s);
-	if(m_state.fog)
+	Gpu::Primitive primitive = Gpu::Primitive::Triangles;
+	switch(m_batchMode)
 	{
-		glClientActiveTexture(GL_TEXTURE1);
-		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-		glTexCoordPointer(2, GL_FLOAT, stride, &m_batch[0].fogS);
-		glClientActiveTexture(GL_TEXTURE0);
+	case GL_POINTS: primitive = Gpu::Primitive::Points; break;
+	case GL_LINES: primitive = Gpu::Primitive::Lines; break;
+	case GL_LINE_STRIP: primitive = Gpu::Primitive::LineStrip; break;
+	case GL_TRIANGLE_STRIP: primitive = Gpu::Primitive::TriangleStrip; break;
+	case GL_TRIANGLE_FAN: primitive = Gpu::Primitive::TriangleFan; break;
+	default: break;
+	}
+	Gpu::VERTICES vertices;
+	vertices.cpu = m_batch.data();
+	vertices.count = static_cast<uint32>(m_batch.size());
+	bool indexed = m_batchShaderActive && !m_batchIndices.empty();
+	if(indexed)
+	{
+		vertices.indexType = Gpu::IndexType::U16;
+		vertices.indices = m_batchIndices.data();
+		vertices.indexCount = static_cast<uint32>(m_batchIndices.size());
 	}
 	{
 		CPartTimer timer(GPU_PART_DRAW);
-		GetTimes().partUs[GPU_PART_DRAWS_FF] += 1000;
+		GetTimes().partUs[m_batchShaderActive ? GPU_PART_DRAWS_PROGRAM : GPU_PART_DRAWS_FF] += 1000;
 		GsProfile::CScope glSection(GsProfile::SECTION_GL_DRAW);
-		g_drawsByKind[1]++;
-		g_drawElementsByKind[1] += m_batch.size();
+		uint32 kind = indexed ? 0 : 1;
+		g_drawsByKind[kind]++;
+		g_drawElementsByKind[kind] += indexed ? m_batchIndices.size() : m_batch.size();
 		if(m_batchHasClippedWorld) { g_drawsWithClippedWorld++; g_drawsWithClippedWorldVertices += m_batch.size(); }
-		glDrawArrays(m_batchMode, 0, static_cast<GLsizei>(m_batch.size()));
+		device.DrawBatch(m_drawState, primitive, vertices);
 	}
 	if(m_alphaPass)
 	{
-		glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
-		glDisable(GL_BLEND);
-		SetupAlphaCombiner(false);
+		// FIX travels in the fragment alpha, but the GS writes the source alpha: a second, alpha-only pass
+		Gpu::DRAW_STATE pass = m_drawState;
+		pass.colorMask[0] = pass.colorMask[1] = pass.colorMask[2] = false;
+		pass.colorMask[3] = true;
+		pass.blend.enabled = false;
+		pass.fixAlpha = false;
 		// Depth written by the first pass: the same fragments pass EQUAL.
 		if(m_depthWrite)
 		{
-			glDepthFunc(GL_EQUAL);
-			glDepthMask(GL_FALSE);
+			pass.depth.func = Gpu::Compare::Equal;
+			pass.depth.write = false;
 		}
-		glDrawArrays(m_batchMode, 0, static_cast<GLsizei>(m_batch.size()));
-		glColorMask(m_colorMask[0], m_colorMask[1], m_colorMask[2], m_colorMask[3]);
-		glEnable(GL_BLEND);
-		SetupAlphaCombiner(true);
-		if(m_depthWrite)
-		{
-			glDepthFunc(m_depthFunc);
-			glDepthMask(GL_TRUE);
-		}
+		device.DrawBatch(pass, primitive, vertices);
 	}
+	//GL work outside the device still sees the state ApplyState set (until it is all on the device)
+	if(device.GetBackend() == Gpu::Backend::Gl) GpuGl::ApplyDrawState(device, m_drawState);
 	m_batch.clear();
+	m_batchIndices.clear();
 	m_batchHasClippedWorld = false;
 	m_batchScissorFit = 0;
 	m_stats.drawCalls++;
@@ -6220,7 +6349,7 @@ void CGSH_Hardware::FlipImpl(const DISPLAY_INFO& dispInfo)
 						m_frameBuffer[x + y * width] = CSoftwareRasterizer::ReadColor32(m_pRAM, layer.psm, layer.bufPtr, bufWidth, layer.offsetX + x, layer.offsetY + y) | 0xFF000000;
 			}
 			if(!m_frameDumpPath.empty()) WriteFrameDump(m_frameBuffer.data(), width, height);
-			glBindTexture(GL_TEXTURE_2D, m_displayUploadTexture);
+			BindTex(m_displayUploadTexture);
 			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, m_frameBuffer.data());
 			m_display.texture = m_displayUploadTexture;
 			m_display.textureWidth = 1024;
