@@ -380,7 +380,7 @@ void CEmuSession::ProfilerProc()
 		{
 			AddHotSample(m_eeHotPc, m_eeHotCount, m_eeHotSamples, m_vm->m_ee->m_EE.m_State.nPC);
 			//Tier 2: block starts sampled often enough get a region
-			if(Tier2::g_settings.mode != Tier2::MODE_OFF)
+			if((Tier2::g_settings.mode != Tier2::MODE_OFF) || CEeExecutor::g_eerecBuild)
 			{
 				uint32_t pc = m_vm->m_ee->m_EE.m_State.nPC;
 				if(m_tier2Requested < g_tier2MaxRequests)

@@ -114,12 +114,18 @@ namespace
 	class CArmCompiler
 	{
 	public:
-		CArmCompiler(const CFunction& f, const uint32_t* chainTable)
+		CArmCompiler(const CFunction& f, const uint32_t* chainTable, bool jitChain = false)
 		    : m_f(f)
 		    , m_chainTable(chainTable)
+		    , m_jitChain(jitChain)
 		    , m_values(f.insts.size())
 		    , m_valueInstructions(f.insts.size(), 0)
 		{
+		}
+
+		void SetOptions(const ARM_OPTIONS& options)
+		{
+			m_options = options;
 		}
 
 		bool Compile(std::vector<uint8_t>& code, std::string& error, ARM_INFO* info)
@@ -177,6 +183,11 @@ namespace
 				info->blockInstructions = std::move(blockInstructions);
 				info->valueInstructions = std::move(m_valueInstructions);
 				info->chainEntry = m_chainEntry;
+				for(int s = 0; s < 2; s++)
+				{
+					info->linkSlots[s] = m_linkSlots[s];
+					info->linkSlotDefaults[s] = m_linkSlotDefaults[s];
+				}
 				info->frameBytes = m_frameBytes;
 				info->gprSpilled = m_gprSpilled;
 				info->qSpilled = m_qSpilled;
@@ -559,6 +570,7 @@ namespace
 			if(vector)
 			{
 				callee = {ASM::q4, ASM::q5, ASM::q6, ASM::q7};
+				if(m_jitChain) callee = {ASM::q4, ASM::q5}; //d12-d15: the JIT's clamp masks, kept along the chain
 				caller = {ASM::q3, ASM::q8, ASM::q9, ASM::q10, ASM::q11};
 				if(!m_clamp)
 				{
@@ -1154,6 +1166,37 @@ namespace
 		void Prologue()
 		{
 			m_frameBytes = ((m_gSlots * 4 + 15) & ~15U) + m_qSlots * 16;
+			if(m_jitChain)
+			{
+				//The JIT's chained prolog (CCodeGen_AArch32::Emit_Prolog), for entries from C++
+				m_asm.Stmdb(ASM::rSP, 0x4FF0); //r4-r11, lr
+				m_asm.Vpush(ASM::d8, 8);
+				m_asm.Mov(ASM::r11, ASM::r0);
+				m_asm.Ldr(ASM::r9, ASM::r11, ASM::MakeImmediateLdrAddress(offsetof(CMIPS, m_State.cycleQuota)));
+				m_asm.Ldr(ASM::r10, ASM::r11, ASM::MakeImmediateLdrAddress(offsetof(CMIPS, m_fastRamBase)));
+				LoadLiteral(ASM::q6, 0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF);
+				LoadLiteral(ASM::q7, 0xFF7FFFFF, 0xFF7FFFFF, 0xFF7FFFFF, 0xFF7FFFFF);
+				m_asm.Mov(ASM::r0, ASM::rSP);
+				m_asm.Bic(ASM::rSP, ASM::rSP, ASM::MakeImmediateAluOperand(0xF, 0));
+				m_asm.Sub(ASM::rSP, ASM::rSP, ASM::MakeImmediateAluOperand(0xC, 0));
+				m_asm.Stmdb(ASM::rSP, 1 << ASM::r0);
+				m_asm.Sub(ASM::rSP, ASM::rSP, ASM::MakeImmediateAluOperand(0x2, 12)); //0x200
+				//Link entry: the quota from r9 into the context (the code keeps it there), the spill frame
+				m_chainEntry = static_cast<uint32_t>(m_stream.GetSize());
+				m_asm.Str(ASM::r9, ASM::r11, ASM::MakeImmediateLdrAddress(offsetof(CMIPS, m_State.cycleQuota)));
+				if(m_frameBytes)
+				{
+					ASM::ImmediateAluOperand imm;
+					if(AluImmediate(m_frameBytes, imm)) m_asm.Sub(ASM::rSP, ASM::rSP, imm);
+					else
+					{
+						LoadConst(ASM::r12, m_frameBytes);
+						m_asm.Sub(ASM::rSP, ASM::rSP, ASM::r12);
+					}
+				}
+				if(m_clamp) LoadClampMasks();
+				return;
+			}
 			if(m_chainTable) m_frameBytes = CHAIN_FRAME; //one frame for the whole chain (its last 16 bytes: the chained flag)
 			m_asm.Stmdb(ASM::rSP, 0x4FF0); //r4-r11, lr
 			m_asm.Vpush(ASM::d8, 8);
@@ -1208,8 +1251,36 @@ namespace
 			LoadLiteral(ASM::q13, 0xFF7FFFFF, 0xFF7FFFFF, 0xFF7FFFFF, 0xFF7FFFFF);
 		}
 
+		//EeRec (JIT chain): the spill frame dropped, the pinned registers loaded again
+		void LeaveJitFrame()
+		{
+			if(m_frameBytes)
+			{
+				ASM::ImmediateAluOperand imm;
+				if(AluImmediate(m_frameBytes, imm)) m_asm.Add(ASM::rSP, ASM::rSP, imm);
+				else
+				{
+					LoadConst(ASM::r12, m_frameBytes);
+					m_asm.Add(ASM::rSP, ASM::rSP, ASM::r12);
+				}
+			}
+			m_asm.Ldr(ASM::r9, ASM::r11, ASM::MakeImmediateLdrAddress(offsetof(CMIPS, m_State.cycleQuota)));
+			m_asm.Ldr(ASM::r10, ASM::r11, ASM::MakeImmediateLdrAddress(offsetof(CMIPS, m_fastRamBase)));
+		}
+
 		void Epilogue()
 		{
+			if(m_jitChain)
+			{
+				//Back to the executor: the chained epilog (the quota is in the context already)
+				LeaveJitFrame();
+				m_asm.Add(ASM::rSP, ASM::rSP, ASM::MakeImmediateAluOperand(0x2, 12)); //0x200
+				m_asm.Ldmia(ASM::rSP, 1 << ASM::r3);
+				m_asm.Mov(ASM::rSP, ASM::r3);
+				m_asm.Vpop(ASM::d8, 8);
+				m_asm.Ldmia(ASM::rSP, 0x8FF0); //r4-r11, pc
+				return;
+			}
 			if(m_frameBytes)
 			{
 				ASM::ImmediateAluOperand imm;
@@ -2229,6 +2300,27 @@ namespace
 				if(static_cast<int32_t>(i.next) != m_nextBlock) m_asm.BCc(ASM::CONDITION_AL, m_labels[i.next]);
 				break;
 			case Op::ExitDyn:
+				if(m_jitChain)
+				{
+					LeaveJitFrame();
+					uint32_t thunk = static_cast<uint32_t>(Jitter::CCodeGen_AArch32::GetChainedThunk(static_cast<uintptr_t>(i.cst[0])));
+					int slot = -1;
+					for(int s = 0; s < 2; s++)
+						if(m_options.linkTargets[s] && (m_options.linkTargets[s] == static_cast<uintptr_t>(i.cst[0])) && (m_linkSlots[s] < 0)) slot = s;
+					if(slot >= 0)
+					{
+						//A link slot: ldr pc, [pc, #-4] and the word (the executor patches it to the next block)
+						m_stream.Write32(0xE51FF004);
+						m_linkSlots[slot] = static_cast<int32_t>(m_stream.GetSize());
+						m_linkSlotDefaults[slot] = thunk;
+						m_stream.Write32(thunk);
+						break;
+					}
+					//The next block through the JIT's chained thunk of the exit's target (the indirect dispatch)
+					LoadConst(ASM::r12, thunk);
+					m_asm.Bx(ASM::r12);
+					break;
+				}
 				if(m_chainTable)
 				{
 					ChainExit();
@@ -2256,6 +2348,10 @@ namespace
 
 		const CFunction& m_f;
 		const uint32_t* m_chainTable = nullptr;
+		bool m_jitChain = false;
+		ARM_OPTIONS m_options;
+		int32_t m_linkSlots[2] = {-1, -1};
+		uint32_t m_linkSlotDefaults[2] = {};
 		uint32_t m_chainEntry = 0;
 		std::vector<VALUE> m_values;
 		std::vector<uint16_t> m_valueInstructions;
@@ -2283,8 +2379,10 @@ namespace
 	};
 }
 
-bool VuRec::CompileArm(const CFunction& f, std::vector<uint8_t>& code, std::string& error, ARM_INFO* info, const uint32_t* chainTable)
+bool VuRec::CompileArm(const CFunction& f, std::vector<uint8_t>& code, std::string& error, ARM_INFO* info, const uint32_t* chainTable,
+                       const ARM_OPTIONS* options)
 {
-	CArmCompiler compiler(f, chainTable);
+	CArmCompiler compiler(f, chainTable, options && options->jitChain);
+	if(options) compiler.SetOptions(*options);
 	return compiler.Compile(code, error, info);
 }

@@ -18,6 +18,8 @@ namespace VuRec
 		std::vector<uint32_t> blockInstructions; //per IR block (its exit's epilogue included)
 		std::vector<uint16_t> valueInstructions; //per IR instruction (value id)
 		uint32_t chainEntry = 0;                 //chained: byte offset of the entry other blocks jump to
+		int32_t linkSlots[2] = {-1, -1};         //JIT chain: byte offset of each link slot's word (-1: none)
+		uint32_t linkSlotDefaults[2] = {};       //their unlinked values (the chained thunks)
 	};
 
 	//Chaining (like Play's linked blocks): a block leaving through an exit that continues
@@ -34,6 +36,18 @@ namespace VuRec
 	//FTZ included); the rest is exact integer code. false (and why) when the function has
 	//something not handled: the block then stays with the existing JIT.
 	//chainTable: the chaining table (nullptr: no chaining)
+	//EeRec: code for the EE JIT's chained frame (Play's AArch32 conventions: r11 the context, r9 the cycle
+	//quota, r10 the fast RAM base, d12-d15 its clamp masks). It starts with the JIT's prolog (entered
+	//from C++), then the link entry (info->chainEntry) linked blocks jump to; continuing exits (EXITDYN)
+	//jump to the chained thunk of their target (the indirect dispatch), returns leave through the
+	//chained epilog. No callee-saved registers are saved past the prolog: the chain's frame holds them
+	struct ARM_OPTIONS
+	{
+		bool jitChain = false;
+		//Exits to these (Play's NextBlockTrampoline, BranchBlockTrampoline) become link slots: a jump
+		//through a code word holding the target's chained thunk (info->linkSlots), patched when linked
+		uintptr_t linkTargets[2] = {};
+	};
 	bool CompileArm(const CFunction&, std::vector<uint8_t>& code, std::string& error, ARM_INFO* info = nullptr,
-	                const uint32_t* chainTable = nullptr);
+	                const uint32_t* chainTable = nullptr, const ARM_OPTIONS* options = nullptr);
 }

@@ -28,7 +28,7 @@ namespace
 	}
 }
 
-std::vector<uint32_t> VuRec::StaticSuccessors(const CFunction& f, bool& complete)
+std::vector<uint32_t> VuRec::StaticSuccessors(const CFunction& f, bool& complete, uint32_t pcMask)
 {
 	complete = true;
 	std::vector<uint32_t> result;
@@ -50,12 +50,12 @@ std::vector<uint32_t> VuRec::StaticSuccessors(const CFunction& f, bool& complete
 			continue;
 		}
 		for(uint32_t t : targets)
-			if(std::find(result.begin(), result.end(), t & 0x3FFF) == result.end()) result.push_back(t & 0x3FFF);
+			if(std::find(result.begin(), result.end(), t & pcMask) == result.end()) result.push_back(t & pcMask);
 	}
 	return result;
 }
 
-CFunction VuRec::StitchRegion(const std::vector<const CFunction*>& members)
+CFunction VuRec::StitchRegion(const std::vector<const CFunction*>& members, uint32_t pcMask)
 {
 	CFunction r;
 	std::vector<ValueId> valueBase;
@@ -107,7 +107,7 @@ CFunction VuRec::StitchRegion(const std::vector<const CFunction*>& members)
 		CInst mask;
 		mask.op = Op::Const;
 		mask.type = Type::I32;
-		mask.cst[0] = 0x3FFF;
+		mask.cst[0] = pcMask;
 		ValueId maskId = r.Add(mask);
 		CInst masked;
 		masked.op = Op::And;
@@ -125,7 +125,7 @@ CFunction VuRec::StitchRegion(const std::vector<const CFunction*>& members)
 			CInst start;
 			start.op = Op::Const;
 			start.type = Type::I32;
-			start.cst[0] = members[t]->begin & 0x3FFF;
+			start.cst[0] = members[t]->begin & pcMask;
 			ValueId startId = r.Add(start);
 			uint32_t next = static_cast<uint32_t>(r.blocks.size());
 			r.blocks.emplace_back();

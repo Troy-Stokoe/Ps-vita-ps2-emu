@@ -27,6 +27,7 @@
 #include "vurec/VuRecCapture.h"
 #include "vurec/VuRecOpt.h"
 #include "vurec/VuRecArm.h"
+#include "vurec/VuRecRegion.h"
 
 namespace
 {
@@ -163,7 +164,29 @@ int main(int argc, char** argv)
 		uint32_t armInstructions = 0;
 		if(converted)
 		{
+			{
+				VuRec::CInst pc;
+				pc.op = VuRec::Op::Const;
+				pc.type = VuRec::Type::I32;
+				pc.cst[0] = start;
+				VuRec::ValueId pcId = function.Add(pc);
+				VuRec::CInst store;
+				store.op = VuRec::Op::StoreField;
+				store.type = VuRec::Type::I32;
+				store.offset = offsetof(CMIPS, m_State.nPC);
+				store.a = pcId;
+				VuRec::ValueId storeId = function.Add(store);
+				function.blocks[0].insts.insert(function.blocks[0].insts.begin(), {pcId, storeId});
+			}
 			VuRec::Optimize(function, optStats);
+			if(verbose)
+			{
+				bool complete = false;
+				auto successors = VuRec::StaticSuccessors(function, complete, 0xFFFFFFFF);
+				std::printf("  successors (%s):", complete ? "complete" : "incomplete");
+				for(uint32_t t : successors) std::printf(" %08X", t);
+				std::printf("\n");
+			}
 			if(dumpIr) std::printf("%s", VuRec::Dump(function).c_str());
 			std::vector<uint8_t> code;
 			std::string armError;

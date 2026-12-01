@@ -8,9 +8,10 @@ namespace VuRec
 {
 	//Where an optimized block can continue: the nPC its continuing exits (EXITDYN) store, when
 	//that is a constant or a select of constants. complete: every exit was understood
-	std::vector<uint32_t> StaticSuccessors(const CFunction& optimized, bool& complete);
+	//pcMask: VU micro memory addresses (0x3FFF) or EE ones (EeRec: 0xFFFFFFFF)
+	std::vector<uint32_t> StaticSuccessors(const CFunction& optimized, bool& complete, uint32_t pcMask = 0x3FFF);
 
 	//One function running the members' captured code (members[0] first): an exit that
 	//continues (EXITDYN) to a member's start goes on there, else it leaves as before
-	CFunction StitchRegion(const std::vector<const CFunction*>& members);
+	CFunction StitchRegion(const std::vector<const CFunction*>& members, uint32_t pcMask = 0x3FFF);
 }

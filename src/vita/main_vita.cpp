@@ -92,6 +92,7 @@
 #include "ThreadProfiler.h"
 #include "Vu1Stats.h"
 #include "vurec/VuRecVerify.h"
+#include "eerec/EeRecRun.h"
 #include "vurec/VuRecOpt.h"
 #include "ee/Vpu.h"
 
@@ -179,6 +180,7 @@ namespace
 	bool g_gsWaitSplit = false;
 	// vurec=1: VU1 blocks run as VuRec code (docs/VU_RECOMPILER.md); 2: VuRec code and the JIT both
 	// run each block and are compared (vurec_verify.txt, vurec_summary.txt); 0: the JIT alone
+	int g_eerecMode = 0; //EeRec (docs/EE_RECOMPILER.md): 1 run, 2 verify against the IR interpreter (off)
 	int g_vurecMode = 1; //on since 29 Nov: SH2 1.83 to 2.05 fps (VU1 programs 353 to 301 ms a game frame), RE4 unchanged
 	SceUID g_gsThreadId = -1;
 	uint64_t g_gsStateCounts[8] = {}; //samples by the lowest set bit of the raw status (check of the mapping)
@@ -441,6 +443,9 @@ namespace
 		else if(key == "vurec_train") VuRec::g_trainExecutions = static_cast<uint32_t>(value); //VuRec run mode: executions profiled before chaining (100000)
 		else if(key == "vurec_split_sticky") VuRec::g_splitSticky = value != 0; //VuRec: sticky flags as two OR chains (off)
 		else if(key == "vurec_promote") VuRec::g_promoteFields = value != 0; //VuRec: fields as SSA values in loops (on)
+		else if(key == "eerec") g_eerecMode = static_cast<int>(value); //EE recompiler: 1 run, 2 verify (off)
+		else if(key == "eerec_singles") EeRec::g_singles = value != 0;   //EeRec: single blocks too (on)
+		else if(key == "eerec_regions") EeRec::g_regions = value != 0;   //EeRec: the JIT's multi-block regions (on); off: single blocks
 		else if(key == "vurec") g_vurecMode = static_cast<int>(value); //VU1 recompiler: 1 run, 2 verify against the JIT (off)
 		else if(key == "vu_short_minmax") VUShared::g_shortComparable = value != 0; //MINI/MAX compare keys with one constant (same results; on since 28 Nov: SH2 VU1 366 to 351 ms)
 		else if(key == "vu1_async_while_running") CVpu::g_asyncWhileRunning = value != 0; //the worker takes queued VIF1 data between a long program's slices (on)
@@ -1147,6 +1152,7 @@ namespace
 				bool opened = JitCacheSetup::Open(cachePath, "app0:eboot.bin");
 				std::printf("jit cache %s: %s\n", cachePath.c_str(), opened ? JitCacheSetup::Describe().c_str() : "not available");
 			}
+			if(g_eerecMode) EeRec::StartRun((g_eerecMode == 2) ? EeRec::RUN_MODE::VERIFY : EeRec::RUN_MODE::RUN, VITAPS2_DATA_DIR "/");
 			if(g_vurecMode)
 				VuRec::StartVerify(session->GetVm()->m_ee->m_vpu1->GetContext(), PS2::VUMEM1SIZE, VITAPS2_DATA_DIR "/vurec_verify.txt", true,
 				                   (g_vurecMode == 2) ? VuRec::MODE::VERIFY_ARM : (g_vurecMode == 3) ? VuRec::MODE::BENCH_ARM : VuRec::MODE::RUN_ARM);
@@ -1727,6 +1733,7 @@ namespace
 							lastDisc = discNow;
 							lastReads = readsNow;
 							lastVuSync = vuNow;
+							if(g_eerecMode) EeRec::WriteRunSummary();
 							if(FILE* syncFile = std::fopen(VITAPS2_DATA_DIR "/vu1sync.txt", "w"))
 							{
 								static const char* sites[5] = {"other", "path3_gif_dma", "vif1_program_end", "cmsar1", "micromem_write"};

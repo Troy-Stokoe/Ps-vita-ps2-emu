@@ -142,6 +142,7 @@ bool VuRec::IsGuestDataField(uint32_t offset, uint32_t size)
 		size_t begin, end;
 	};
 	static const RANGE ranges[] = {
+	    {offsetof(CMIPS, m_State.nPC), offsetof(CMIPS, m_State.nPC) + sizeof(MIPSSTATE::nPC)}, //handlers never move the PC (exceptions: a flag and the quota poison)
 	    {offsetof(CMIPS, m_State.nGPR), offsetof(CMIPS, m_State.nGPR) + sizeof(MIPSSTATE::nGPR)},
 	    {offsetof(CMIPS, m_State.nHI), offsetof(CMIPS, m_State.nHI) + sizeof(MIPSSTATE::nHI)},
 	    {offsetof(CMIPS, m_State.nLO), offsetof(CMIPS, m_State.nLO) + sizeof(MIPSSTATE::nLO)},

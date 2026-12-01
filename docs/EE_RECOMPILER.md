@@ -89,6 +89,32 @@ halves included; VU0 flag rings updated per FMAC). The gains come from regions:
    executor; regions jump to each other through VuRec's chain table (EE PCs hashed, tag checked).
 3. **Vita verify mode** (ARM code against the JIT, like `vurec=2`), then A/B.
 
+## On the Vita (30 Nov 2026, night): run and verify modes, no gain yet
+
+- `eerec=1` (run, off by default) / `eerec=2` (verify): hot block starts (the profiler's samples, as
+  tier 2) get an EeRec block (`src/common/eerec/EeRecRun.cpp`): the JIT's region there
+  (`CEeRegionBlock::Find`) or the single block, captured, converted, optimized, compiled by VuRec's
+  back end in **JIT chain mode** (`ARM_OPTIONS::jitChain`: the JIT's chained prolog for C++ entries,
+  then the link entry with the quota from r9; no callee-saved registers saved; continuing exits
+  through link slots (`SetLinkSlot`, patch 0155) or the chained thunk; returns through the chained
+  epilog; d12-d15 left to the JIT's clamp masks). Installed in place of the JIT's block like tier 2's
+  regions (`CEeExecutor::TryEeRec`).
+- **Verify on the Vita**: 0 mismatches on 861K executions in the first run; later runs show 1-ulp
+  differences in VU0 vector results only, where the reference (the IR interpreter's scalar C++ on the
+  EE thread, under the EE's round-toward-zero FPU mode) differs from NEON (round to nearest, as the
+  JIT): the reference's artifact.
+- **RE4 A/B (warm JIT cache, 120 s, steady fps)**: off 5.16-5.37; everything 4.71-4.96; regions only
+  5.24 (EE 88 = off); single blocks only 4.95 (EE 99). Entry from C++ per block (first try) 4.71;
+  JIT chain mode 4.76; link slots 4.96. Compiling costs 9-12 ms a game frame while blocks are built.
+- **Why no gain**: one block at a time, EeRec pays the same per block costs as the JIT (every guest
+  register and its upper half stored at each exit, nPC, quota) plus its entry/exit; the JIT's real hot
+  path is shorter than `jit_arm_report.py`'s 19 (which counts its out of line code). Hot RE4 blocks
+  do not loop on themselves (calls, returns, short loops of two blocks), so the self-loop stitching
+  (in, entry nPC known) finds none.
+- **What it needs next**: traces across calls and returns (inline jal/jr ra as tier 2 does), guest
+  registers kept in host registers across the whole trace (stores only at trace exits), the VU0
+  flag pipeline dropped where nothing reads it, cheaper entries (no frame when nothing spills).
+
 ## The other threads (to halve RE4, not covered by EeRec)
 
 - VU1 worker: RE4's native skinning and world handler (116 ms) are RE4-only code: faster versions
