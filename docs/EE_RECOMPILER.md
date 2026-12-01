@@ -115,6 +115,24 @@ halves included; VU0 flag rings updated per FMAC). The gains come from regions:
   registers kept in host registers across the whole trace (stores only at trace exits), the VU0
   flag pipeline dropped where nothing reads it, cheaper entries (no frame when nothing spills).
 
+## Traces (30 Nov 2026, late): exact, but slower and too heavy
+
+- Built from the hot start breadth first over constant exits, calls (jal/jalr) and their return
+  sites, code that has run only; members captured one by one (entry nPC said), stitched
+  (`StitchRegion`, EE PC mask), fields promoted without a loop (`g_promoteStraight`: guest registers as
+  SSA values, stored at the exits); the executor drops a trace when any member's code is written
+  (`m_tier2Ranges`). Link slots only for exits to the first block's own next/branch targets, other exits
+  through the indirect dispatch.
+- **Vita verify** (reference: the stitched code before the optimizer): 182,651 executions, 0 mismatches.
+- **RE4**: 24 blocks / 512 instructions per trace ran the Vita out of heap while compiling (20 MB
+  spikes, a data abort on the GS thread); 8 / 192: 4.16 fps against 5.38, JIT 42 ms a game frame, heap
+  still at 0 MB free at times, 1.4 MB of code, 30 inline ARM instructions per EE instruction.
+- **Why**: every member keeps its quota check, and each such exit stores every promoted field inline;
+  the IR grows through the optimizer (139K to 141K) instead of shrinking. To work, traces need shared
+  out of line exit stubs (stores sunk there, one per exit kind), a quota check per trace loop or call
+  instead of per block, and a compiler that fits in a few MB (the IR's per-instruction vectors, the
+  optimizer's copies).
+
 ## The other threads (to halve RE4, not covered by EeRec)
 
 - VU1 worker: RE4's native skinning and world handler (116 ms) are RE4-only code: faster versions

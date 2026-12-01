@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <string>
 
 // EeRec on the device (docs/EE_RECOMPILER.md). Hot EE block starts (the profiler's samples, as for
@@ -26,4 +27,6 @@ namespace EeRec
 	extern bool g_regions;
 	//Single blocks (no region there) compiled too (on)
 	extern bool g_singles;
+	//Blocks a trace may hold (8; 24 ran the Vita out of heap while compiling)
+	extern uint32_t g_maxMembers;
 }

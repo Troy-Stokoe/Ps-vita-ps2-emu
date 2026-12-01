@@ -26,6 +26,8 @@ namespace VuRec
 	//dead stores, dead code. Results are unchanged (checked by the verification harness).
 	void Optimize(CFunction&, OPT_STATS&);
 	extern bool g_promoteFields; //fields as SSA values in functions with a loop (on)
+	//EeRec traces: fields promoted in functions without a loop too (stores sunk to the exits)
+	extern thread_local bool g_promoteStraight;
 	extern bool g_splitSticky;   //sticky accumulation as two OR chains (off: more registers alive, slower on the Vita)
 	//Each use after its definition (dominated by it; phi arguments: at their predecessor's end):
 	//"" when so, else what is not

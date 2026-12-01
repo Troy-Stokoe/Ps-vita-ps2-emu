@@ -47,6 +47,10 @@ namespace VuRec
 		//Exits to these (Play's NextBlockTrampoline, BranchBlockTrampoline) become link slots: a jump
 		//through a code word holding the target's chained thunk (info->linkSlots), patched when linked
 		uintptr_t linkTargets[2] = {};
+		//With them: the nPC each slot leaves to (0: any); other continuing exits go to this target's
+		//chained thunk instead (the indirect dispatch: right for any nPC). 0: the exit's own target
+		uint32_t linkPcs[2] = {};
+		uintptr_t dispatch = 0;
 	};
 	bool CompileArm(const CFunction&, std::vector<uint8_t>& code, std::string& error, ARM_INFO* info = nullptr,
 	                const uint32_t* chainTable = nullptr, const ARM_OPTIONS* options = nullptr);

@@ -1,6 +1,6 @@
 diff -ruN a/Source/BasicBlock.cpp b/Source/BasicBlock.cpp
---- a/Source/BasicBlock.cpp	2026-12-01 03:11:33.087349300 +0000
-+++ b/Source/BasicBlock.cpp	2026-12-01 03:11:33.086348800 +0000
+--- a/Source/BasicBlock.cpp	2026-12-01 04:23:18.806985200 +0000
++++ b/Source/BasicBlock.cpp	2026-12-01 04:23:18.806985200 +0000
 @@ -641,6 +641,12 @@
  #endif
  }
@@ -15,8 +15,8 @@ diff -ruN a/Source/BasicBlock.cpp b/Source/BasicBlock.cpp
  {
  #if !defined(AOT_ENABLED) && !defined(__EMSCRIPTEN__)
 diff -ruN a/Source/BasicBlock.h b/Source/BasicBlock.h
---- a/Source/BasicBlock.h	2026-12-01 03:11:33.084326400 +0000
-+++ b/Source/BasicBlock.h	2026-12-01 03:11:33.084326400 +0000
+--- a/Source/BasicBlock.h	2026-12-01 04:23:18.804964400 +0000
++++ b/Source/BasicBlock.h	2026-12-01 04:23:18.804964400 +0000
 @@ -168,6 +168,9 @@
  	void CompileLikelyEpilog(CMipsJitter*, bool loopsOnItself);
  	//Code made by another compiler (tier 2), with the JIT's chained frame conventions
@@ -28,9 +28,9 @@ diff -ruN a/Source/BasicBlock.h b/Source/BasicBlock.h
  	void PatchCodeWord(uint32 offset, uintptr_t value);
  	void AnalyseExit();
 diff -ruN a/Source/ee/EeExecutor.cpp b/Source/ee/EeExecutor.cpp
---- a/Source/ee/EeExecutor.cpp	2026-12-01 03:11:33.082161800 +0000
-+++ b/Source/ee/EeExecutor.cpp	2026-12-01 03:11:33.081154100 +0000
-@@ -266,6 +266,31 @@
+--- a/Source/ee/EeExecutor.cpp	2026-12-01 04:23:18.803279700 +0000
++++ b/Source/ee/EeExecutor.cpp	2026-12-01 04:23:18.802267300 +0000
+@@ -266,6 +266,35 @@
  	return true;
  }
  
@@ -40,9 +40,12 @@ diff -ruN a/Source/ee/EeExecutor.cpp b/Source/ee/EeExecutor.cpp
 +{
 +	if((address < 0x100000) || (address >= PS2::EE_RAM_SIZE) || IsExcludedFromTier2(address)) return false;
 +	BasicBlockPtr block;
++	std::vector<Tier2::RANGE> ranges;
 +	{
 +		EmuProfile::CScope profileScope(EmuProfile::SECTION_JIT);
-+		block = g_eerecBuild(m_context, address, [this](uint32 pc) { return IsExcludedFromTier2(pc); });
++		//Only code that has run (the JIT made a block there): code not run yet may not be loaded yet
++		block = g_eerecBuild(
++		    m_context, address, [this](uint32 pc) { return IsExcludedFromTier2(pc) || !HasBlockAt(pc & m_addressMask); }, ranges);
 +	}
 +	if(!block) return false;
 +	if(HasBlockAt(address))
@@ -56,13 +59,14 @@ diff -ruN a/Source/ee/EeExecutor.cpp b/Source/ee/EeExecutor.cpp
 +	m_pendingCustom.reset();
 +	ResolveIncomingLinks(address, FindBlockStartingAt(address));
 +	m_eerecBuilt[address] = block;
++	if(!ranges.empty()) m_tier2Ranges[address] = ranges;
 +	return true;
 +}
 +
  void CEeExecutor::RequestTier2(uint32 address)
  {
  	std::lock_guard<std::mutex> lock(m_tier2RequestMutex);
-@@ -281,6 +306,24 @@
+@@ -281,6 +310,24 @@
  		requests.swap(m_tier2Requests);
  		m_hasTier2Requests = false;
  	}
@@ -87,7 +91,7 @@ diff -ruN a/Source/ee/EeExecutor.cpp b/Source/ee/EeExecutor.cpp
  	if(Tier2::GetEffectiveMode() == Tier2::MODE_OFF) return;
  	for(uint32 address : requests)
  	{
-@@ -364,6 +407,10 @@
+@@ -364,6 +411,10 @@
  	{
  		return m_pendingTier2;
  	}
@@ -99,8 +103,8 @@ diff -ruN a/Source/ee/EeExecutor.cpp b/Source/ee/EeExecutor.cpp
  	if(!m_pendingRegion.empty() && (m_pendingRegion.front().begin == start))
  	{
 diff -ruN a/Source/ee/EeExecutor.h b/Source/ee/EeExecutor.h
---- a/Source/ee/EeExecutor.h	2026-12-01 03:11:33.080146600 +0000
-+++ b/Source/ee/EeExecutor.h	2026-12-01 03:11:33.079139300 +0000
+--- a/Source/ee/EeExecutor.h	2026-12-01 04:23:18.801260300 +0000
++++ b/Source/ee/EeExecutor.h	2026-12-01 04:23:18.800254800 +0000
 @@ -17,6 +17,7 @@
  #include "EeBasicBlock.h"
  #include "Tier2.h"
@@ -109,18 +113,20 @@ diff -ruN a/Source/ee/EeExecutor.h b/Source/ee/EeExecutor.h
  
  class CEeExecutor : public CGenericMipsExecutor<BlockLookupTwoWay>
  {
-@@ -54,6 +55,10 @@
+@@ -54,6 +55,12 @@
  	//(any thread; hot block starts found by the profiler)
  	void RequestTier2(uint32 address);
  
 +	//EeRec (src/common/eerec): when set, hot block starts (RequestTier2) get a block from this
 +	//hook instead of a tier 2 region; excluded(pc): block starts a region must leave to the JIT
 +	//(idle loops, per-block settings). nullptr: nothing at this address
-+	static inline BasicBlockPtr (*g_eerecBuild)(CMIPS&, uint32 address, const std::function<bool(uint32)>& excluded) = nullptr;
++	//ranges: the guest code the block holds (it is dropped when any of it is written, as tier 2 regions are)
++	static inline BasicBlockPtr (*g_eerecBuild)(CMIPS&, uint32 address, const std::function<bool(uint32)>& excluded,
++	                                            std::vector<Tier2::RANGE>& ranges) = nullptr;
  
  	//Tier 2 regions (CEeRegionBlock): several blocks of a function compiled as
  	//one, when execution enters code that loops or branches within itself.
-@@ -68,6 +73,10 @@
+@@ -68,6 +75,10 @@
  
  private:
  	bool TryTier2(uint32 address, bool replace);

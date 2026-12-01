@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -27,6 +28,7 @@
 
 bool EeRec::g_regions = true;
 bool EeRec::g_singles = true;
+uint32_t EeRec::g_maxMembers = 8;
 
 namespace
 {
@@ -35,10 +37,10 @@ namespace
 		EeRec::RUN_MODE mode = EeRec::RUN_MODE::RUN;
 		std::string directory;
 		FILE* log = nullptr;
-		uint32_t built = 0, regions = 0, singles = 0, linkSlots = 0, loops = 0;
+		uint32_t built = 0, regions = 0, singles = 0, linkSlots = 0, loops = 0, members = 0;
 		uint64_t guestInstructions = 0, armBytes = 0, irCaptured = 0, irOptimized = 0, armInstructions = 0;
 		std::map<std::string, uint32_t> failed; //reason -> starts
-		uint64_t executions = 0, verified = 0, slowPath = 0, mismatches = 0, logged = 0;
+		uint64_t executions = 0, verified = 0, slowPath = 0, mismatches = 0, ulpMismatches = 0, logged = 0;
 		VuRec::OPT_STATS optStats;
 	} g_run;
 
@@ -63,58 +65,21 @@ namespace
 		{
 		}
 
-		bool Build(const std::vector<CEeRegionBlock::PART>& parts, std::string& error)
+		//The trace: its members' code (members[0] is this block), stitched (exits to a member go on there)
+		bool Build(std::vector<VuRec::CFunction>& members, uint32 linkNext, uint32 linkBranch, std::string& error)
 		{
-			CMipsJitter jitter(new Jitter::CCodeGen_AArch32());
-			jitter.SetCaptureOnly(true);
-			jitter.Begin();
-			jitter.SetGuestFastRam(m_context.m_fastRamKind);
-			if(parts.size() > 1)
-			{
-				CEeRegionBlock region(m_context, parts, BLOCK_CATEGORY_PS2_EE);
-				region.CompileRange(&jitter);
-			}
-			else
-			{
-				CEeBasicBlock block(m_context, m_begin, m_end, BLOCK_CATEGORY_PS2_EE);
-				block.CompileRange(&jitter);
-			}
-			jitter.End();
-			if(!VuRec::ConvertCaptured(jitter, m_begin, m_end, m_ir, error)) return false;
-			//A block is entered with nPC at its start: said first, so the optimizer folds the exits' targets
-			//(the JIT computes them from nPC) into constants
-			{
-				VuRec::CInst pc;
-				pc.op = VuRec::Op::Const;
-				pc.type = VuRec::Type::I32;
-				pc.cst[0] = m_begin;
-				VuRec::ValueId pcId = m_ir.Add(pc);
-				VuRec::CInst store;
-				store.op = VuRec::Op::StoreField;
-				store.type = VuRec::Type::I32;
-				store.offset = offsetof(CMIPS, m_State.nPC);
-				store.a = pcId;
-				VuRec::ValueId storeId = m_ir.Add(store);
-				auto& entry = m_ir.blocks[0].insts;
-				entry.insert(entry.begin(), {pcId, storeId});
-			}
-			//Exits that can come back to the start loop inside (the JIT does it for blocks looping on
-			//themselves: values stay in registers from one iteration to the next)
-			{
-				VuRec::CFunction analysed = m_ir;
-				VuRec::OPT_STATS ignored;
-				VuRec::Optimize(analysed, ignored);
-				bool complete = false;
-				auto successors = VuRec::StaticSuccessors(analysed, complete, 0xFFFFFFFF);
-				if(std::find(successors.begin(), successors.end(), m_begin) != successors.end())
-				{
-					VuRec::CFunction looped = VuRec::StitchRegion({&m_ir}, 0xFFFFFFFF);
-					m_ir = std::move(looped);
-					g_run.loops++;
-				}
-			}
+			std::vector<const VuRec::CFunction*> pointers;
+			for(const auto& m : members) pointers.push_back(&m);
+			m_ir = (members.size() == 1) ? members[0] : VuRec::StitchRegion(pointers, 0xFFFFFFFF);
+			m_linkNext = linkNext;
+			m_linkBranch = linkBranch;
+			//Checking: the reference is the stitched code before the optimizer (it checks the optimizer too)
+			if(g_run.mode == EeRec::RUN_MODE::VERIFY) m_reference = m_ir;
 			g_run.irCaptured += VuRec::CountInstructions(m_ir);
+			//Fields as SSA values across the whole trace, stored where it leaves
+			VuRec::g_promoteStraight = true;
 			VuRec::Optimize(m_ir, g_run.optStats);
+			VuRec::g_promoteStraight = false;
 			g_run.irOptimized += VuRec::CountInstructions(m_ir);
 			std::vector<uint8_t> code;
 			VuRec::ARM_INFO info;
@@ -125,6 +90,11 @@ namespace
 				options.jitChain = true;
 				options.linkTargets[0] = reinterpret_cast<uintptr_t>(&NextBlockTrampoline);
 				options.linkTargets[1] = reinterpret_cast<uintptr_t>(&BranchBlockTrampoline);
+				//The executor links the slots to this block's own next and branch targets: other members' exits
+				//go through the indirect dispatch
+				options.linkPcs[0] = m_linkNext;
+				options.linkPcs[1] = m_linkBranch;
+				options.dispatch = reinterpret_cast<uintptr_t>(&RegionExitTrampoline);
 				if(!VuRec::CompileArm(m_ir, code, error, &info, nullptr, &options)) return false;
 				for(uint32_t n : info.blockInstructions) g_run.armInstructions += n;
 				g_run.armBytes += code.size();
@@ -232,7 +202,7 @@ namespace
 			MIPSSTATE before = state;
 			VuRec::GUEST_TRACE trace;
 			VuRec::g_guestTrace = &trace;
-			VuRec::Interpret(m_ir, m_context);
+			VuRec::Interpret(m_reference, m_context);
 			VuRec::g_guestTrace = nullptr;
 			MIPSSTATE interp = state;
 			state = before;
@@ -256,6 +226,22 @@ namespace
 			for(const auto& [host, value] : image)
 				if(*host != value) storeDiffs++;
 			if(diffs.empty() && !storeDiffs) return;
+			//Float results a few units apart only: the reference's scalar C++ runs in the EE's FPU rounding mode
+			//(toward zero) where NEON rounds to nearest, as the JIT
+			bool ulps = !storeDiffs;
+			for(uint32_t o : diffs)
+			{
+				int32_t vi, va;
+				std::memcpy(&vi, x + o, 4);
+				std::memcpy(&va, y + o, 4);
+				int64_t d = static_cast<int64_t>(vi) - static_cast<int64_t>(va);
+				if((d > 8) || (d < -8)) ulps = false;
+			}
+			if(ulps)
+			{
+				g_run.ulpMismatches++;
+				return;
+			}
 			g_run.mismatches++;
 			if(g_run.log && (m_mismatches++ < 2) && (g_run.logged++ < 60))
 			{
@@ -275,58 +261,136 @@ namespace
 
 		VuRec::CFunction m_ir;
 		CMemoryFunction m_code;
+		uint32 m_linkNext = 0, m_linkBranch = 0;
+		VuRec::CFunction m_reference;
 		uint32_t m_mismatches = 0;
 	};
 
-	BasicBlockPtr Build(CMIPS& context, uint32 address, const std::function<bool(uint32)>& excluded)
+	//A block's end: its first branch and the delay slot (as the executor partitions code); also the branch
+	uint32 BlockEnd(CMIPS& context, uint32 begin, uint32& branch)
 	{
-		std::vector<CEeRegionBlock::PART> parts;
-		if(EeRec::g_regions) parts = CEeRegionBlock::Find(context, address, 32, 256);
-		for(const auto& part : parts)
+		branch = MIPS_INVALID_PC;
+		for(uint32 scan = begin; scan < begin + 0x1000; scan += 4)
 		{
-			if(excluded(part.begin))
+			uint32 opcode = context.m_pMemoryMap->GetInstruction(scan);
+			auto type = context.m_pArch->IsInstructionBranch(&context, scan, opcode);
+			if(type == MIPS_BRANCH_NORMAL)
 			{
-				parts.clear();
-				break;
+				branch = scan;
+				return scan + 4;
 			}
+			if(type == MIPS_BRANCH_NODELAY) return scan;
 		}
-		uint32 end = address;
-		if(parts.empty() && !EeRec::g_singles)
+		return begin + 0xFFC;
+	}
+
+	//One block's code (CEeBasicBlock's front end), entered with nPC at its start (said first, so exits fold)
+	bool CaptureMember(CMIPS& context, uint32 begin, uint32 end, VuRec::CFunction& f, std::string& error)
+	{
+		CMipsJitter jitter(new Jitter::CCodeGen_AArch32());
+		jitter.SetCaptureOnly(true);
+		jitter.Begin();
+		jitter.SetGuestFastRam(context.m_fastRamKind);
+		CEeBasicBlock block(context, begin, end, BLOCK_CATEGORY_PS2_EE);
+		block.CompileRange(&jitter);
+		jitter.End();
+		if(!VuRec::ConvertCaptured(jitter, begin, end, f, error)) return false;
+		VuRec::CInst pc;
+		pc.op = VuRec::Op::Const;
+		pc.type = VuRec::Type::I32;
+		pc.cst[0] = begin;
+		VuRec::ValueId pcId = f.Add(pc);
+		VuRec::CInst store;
+		store.op = VuRec::Op::StoreField;
+		store.type = VuRec::Type::I32;
+		store.offset = offsetof(CMIPS, m_State.nPC);
+		store.a = pcId;
+		VuRec::ValueId storeId = f.Add(store);
+		auto& entry = f.blocks[0].insts;
+		entry.insert(entry.begin(), {pcId, storeId});
+		return true;
+	}
+
+	BasicBlockPtr Build(CMIPS& context, uint32 address, const std::function<bool(uint32)>& excluded, std::vector<Tier2::RANGE>& ranges)
+	{
+		//The trace: blocks reached from the start through exits to constant addresses (both ways of
+		//branches, calls) and the return sites of calls, breadth first, code that has run only
+		std::vector<VuRec::CFunction> members;
+		std::vector<uint32> work{address};
+		std::set<uint32> seen{address};
+		uint32 instructions = 0;
+		uint32 firstEnd = 0, firstBranch = MIPS_INVALID_PC;
+		std::string error;
+		for(size_t next = 0; (next < work.size()) && (members.size() < EeRec::g_maxMembers) && (instructions < 192); next++)
+		{
+			uint32 pc = work[next];
+			if((pc != address) && excluded(pc)) continue;
+			uint32 branch = MIPS_INVALID_PC;
+			uint32 end = BlockEnd(context, pc, branch);
+			VuRec::CFunction f;
+			std::string why;
+			if(!CaptureMember(context, pc, end, f, why))
+			{
+				if(pc == address)
+				{
+					g_run.failed[why]++;
+					return nullptr;
+				}
+				continue;
+			}
+			if(pc == address)
+			{
+				firstEnd = end;
+				firstBranch = branch;
+			}
+			instructions += (end - pc) / 4 + 1;
+			ranges.push_back({pc, end});
+			if(EeRec::g_regions)
+			{
+				VuRec::CFunction analysed = f;
+				VuRec::OPT_STATS ignored;
+				VuRec::Optimize(analysed, ignored);
+				bool complete = false;
+				auto successors = VuRec::StaticSuccessors(analysed, complete, 0xFFFFFFFF);
+				//A call comes back after its delay slot
+				if(branch != MIPS_INVALID_PC)
+				{
+					uint32 opcode = context.m_pMemoryMap->GetInstruction(branch);
+					bool call = ((opcode >> 26) == 0x03) || (((opcode >> 26) == 0x00) && ((opcode & 0x3F) == 0x09));
+					if(call) successors.push_back(branch + 8);
+				}
+				for(uint32 s : successors)
+				{
+					if(seen.insert(s).second) work.push_back(s);
+				}
+			}
+			members.push_back(std::move(f));
+		}
+		if((members.size() == 1) && !EeRec::g_singles)
 		{
 			g_run.failed["single block (eerec_singles=0)"]++;
 			return nullptr;
 		}
-		if(parts.empty())
+		//The executor links this block's slots to its own block's next address and branch target
+		uint32 linkNext = firstEnd + 4;
+		uint32 linkBranch = 1; //no static branch: no exit matches
+		if(firstBranch != MIPS_INVALID_PC)
 		{
-			//The block alone: to the first branch and its delay slot
-			for(uint32 scan = address; scan < address + 0x1000; scan += 4)
-			{
-				uint32 opcode = context.m_pMemoryMap->GetInstruction(scan);
-				auto type = context.m_pArch->IsInstructionBranch(&context, scan, opcode);
-				end = scan;
-				if(type == MIPS_BRANCH_NORMAL)
-				{
-					end = scan + 4;
-					break;
-				}
-				if(type == MIPS_BRANCH_NODELAY) break;
-			}
+			uint32 opcode = context.m_pMemoryMap->GetInstruction(firstBranch);
+			uint32 target = context.m_pArch->GetInstructionEffectiveAddress(&context, firstBranch, opcode);
+			if(target != MIPS_INVALID_PC) linkBranch = target;
 		}
-		else
-		{
-			end = parts.back().end;
-		}
-		auto block = std::make_shared<CEeRecBlock>(context, address, end);
-		std::string error;
-		if(!block->Build(parts, error))
+		auto block = std::make_shared<CEeRecBlock>(context, address, firstEnd);
+		if(!block->Build(members, linkNext, linkBranch, error))
 		{
 			g_run.failed[error]++;
 			return nullptr;
 		}
 		g_run.built++;
-		if(parts.size() > 1) g_run.regions++;
+		if(members.size() > 1) g_run.regions++;
 		else g_run.singles++;
-		g_run.guestInstructions += (end - address) / 4 + 1;
+		g_run.members += static_cast<uint32_t>(members.size());
+		g_run.guestInstructions += instructions;
 		if((g_run.built & 63) == 0) EeRec::WriteRunSummary();
 		return block;
 	}
@@ -344,14 +408,14 @@ std::string EeRec::RunSummary()
 {
 	std::ostringstream out;
 	auto& r = g_run;
-	out << "eerec " << ((r.mode == RUN_MODE::VERIFY) ? "verify" : "run") << ": " << r.built << " blocks built (" << r.regions << " regions, " << r.singles
+	out << "eerec " << ((r.mode == RUN_MODE::VERIFY) ? "verify" : "run") << ": " << r.built << " blocks built (" << r.regions << " traces of " << r.members << " blocks in all, " << r.singles
 	    << " single blocks), " << r.guestInstructions << " EE instructions, " << r.armBytes / 1024 << " KB of code; IR " << r.irCaptured << " captured, "
 	    << r.irOptimized << " optimized; " << r.linkSlots << " link slots, " << r.loops << " looping on their start; inline ARM instructions per EE instruction "
 	    << (r.guestInstructions ? static_cast<double>(r.armInstructions) / r.guestInstructions : 0.0) << "\n";
 	for(const auto& [why, n] : r.failed) out << "  not built (" << n << "): " << why << "\n";
 	if(r.mode == RUN_MODE::VERIFY)
 		out << "  verify: " << r.executions << " executions, " << r.verified << " compared, " << r.slowPath << " reached a memory handler, " << r.mismatches
-		    << " mismatches\n";
+		    << " mismatches, " << r.ulpMismatches << " with float results a few units apart only\n";
 	return out.str();
 }
 

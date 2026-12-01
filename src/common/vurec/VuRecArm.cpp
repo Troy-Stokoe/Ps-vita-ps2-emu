@@ -2304,9 +2304,28 @@ namespace
 				{
 					LeaveJitFrame();
 					uint32_t thunk = static_cast<uint32_t>(Jitter::CCodeGen_AArch32::GetChainedThunk(static_cast<uintptr_t>(i.cst[0])));
+					//The constant nPC this exit leaves to, if any
+					uint32_t exitPc = 0;
+					bool exitPcKnown = false;
+					for(ValueId other : m_f.blocks[m_currentBlock].insts)
+					{
+						const auto& o = m_f.insts[other];
+						if((o.op == Op::StoreField) && (o.offset == offsetof(CMIPS, m_State.nPC)) && (o.type == Type::I32))
+						{
+							const auto& v = m_f.insts[o.a];
+							exitPcKnown = (v.op == Op::Const);
+							exitPc = v.cst[0];
+						}
+					}
 					int slot = -1;
 					for(int s = 0; s < 2; s++)
-						if(m_options.linkTargets[s] && (m_options.linkTargets[s] == static_cast<uintptr_t>(i.cst[0])) && (m_linkSlots[s] < 0)) slot = s;
+					{
+						if(!m_options.linkTargets[s] || (m_options.linkTargets[s] != static_cast<uintptr_t>(i.cst[0])) || (m_linkSlots[s] >= 0)) continue;
+						if(m_options.linkPcs[s] && (!exitPcKnown || (exitPc != m_options.linkPcs[s]))) continue;
+						slot = s;
+					}
+					if((slot < 0) && m_options.dispatch)
+						thunk = static_cast<uint32_t>(Jitter::CCodeGen_AArch32::GetChainedThunk(m_options.dispatch));
 					if(slot >= 0)
 					{
 						//A link slot: ldr pc, [pc, #-4] and the word (the executor patches it to the next block)
