@@ -413,47 +413,49 @@ namespace
 		return (tfx != TextureFunction::None) || (alpha == AlphaSource::Texture) || (alpha == AlphaSource::TextureTimesVertex);
 	}
 
+	//Color arithmetic in half (16% less GPU time on a full-screen layer than float); texture coordinates and the
+	//alpha test's comparison in float
 	std::string BatchFragmentCg(uint32_t key)
 	{
 		auto tfx = static_cast<TextureFunction>((key >> KEY_TFX_SHIFT) & 7);
 		auto alpha = static_cast<AlphaSource>((key >> KEY_ALPHA_SHIFT) & 3);
 		uint32_t test = (key >> KEY_TEST_SHIFT) & 15;
 		bool textured = KeyTextured(key);
-		std::string s = "float4 main(float4 vColor : TEXCOORD0, float2 vTex : TEXCOORD1, float vFog : TEXCOORD2";
+		std::string s = "half4 main(half4 vColor : TEXCOORD0, float2 vTex : TEXCOORD1, half vFog : TEXCOORD2";
 		if(key & KEY_SCISSOR) s += ", float4 vPos : WPOS";
 		if(textured) s += ", uniform sampler2D uTex";
 		s += ", uniform float4 uParams, uniform float4 uFog, uniform float4 uScissor) : COLOR\n{\n";
-		if(textured) s += "	float4 t = tex2D(uTex, vTex);\n";
+		if(textured) s += "	half4 t = (half4)tex2D(uTex, vTex);\n";
 		switch(tfx)
 		{
-		case TextureFunction::None: s += "	float3 rgb = vColor.rgb;\n"; break;
-		case TextureFunction::Modulate: s += "	float3 rgb = t.rgb * vColor.rgb * 2.0;\n"; break;
-		case TextureFunction::Decal: s += "	float3 rgb = t.rgb;\n"; break;
+		case TextureFunction::None: s += "	half3 rgb = vColor.rgb;\n"; break;
+		case TextureFunction::Modulate: s += "	half3 rgb = t.rgb * vColor.rgb * 2.0h;\n"; break;
+		case TextureFunction::Decal: s += "	half3 rgb = t.rgb;\n"; break;
 		}
 		switch(alpha)
 		{
-		case AlphaSource::Vertex: s += "	float a = vColor.a * 2.0;\n"; break;
-		case AlphaSource::Texture: s += "	float a = t.a * uParams.x;\n"; break;
-		case AlphaSource::TextureTimesVertex: s += "	float a = t.a * vColor.a * uParams.x;\n"; break;
-		case AlphaSource::Constant: s += "	float a = uParams.y;\n"; break;
+		case AlphaSource::Vertex: s += "	half a = vColor.a * 2.0h;\n"; break;
+		case AlphaSource::Texture: s += "	half a = t.a * (half)uParams.x;\n"; break;
+		case AlphaSource::TextureTimesVertex: s += "	half a = t.a * vColor.a * (half)uParams.x;\n"; break;
+		case AlphaSource::Constant: s += "	half a = (half)uParams.y;\n"; break;
 		}
-		s += "	rgb = min(rgb, float3(1.0, 1.0, 1.0));\n	a = min(a, 1.0);\n";
-		if(key & KEY_FOG) s += "	rgb = lerp(uFog.rgb, rgb, vFog);\n";
+		s += "	rgb = min(rgb, half3(1.0h, 1.0h, 1.0h));\n	a = min(a, 1.0h);\n	float af = a;\n";
+		if(key & KEY_FOG) s += "	rgb = lerp((half3)uFog.rgb, rgb, vFog);\n";
 		if(test)
 		{
 			switch(static_cast<Compare>(test - 1))
 			{
-			case Compare::Less: s += "	if(a >= uParams.z) discard;\n"; break;
-			case Compare::Equal: s += "	if(abs(a - uParams.z) >= (0.5 / 255.0)) discard;\n"; break;
-			case Compare::LessEqual: s += "	if(a > uParams.z) discard;\n"; break;
-			case Compare::Greater: s += "	if(a <= uParams.z) discard;\n"; break;
-			case Compare::NotEqual: s += "	if(abs(a - uParams.z) < (0.5 / 255.0)) discard;\n"; break;
-			case Compare::GreaterEqual: s += "	if(a < uParams.z) discard;\n"; break;
+			case Compare::Less: s += "	if(af >= uParams.z) discard;\n"; break;
+			case Compare::Equal: s += "	if(abs(af - uParams.z) >= (0.5 / 255.0)) discard;\n"; break;
+			case Compare::LessEqual: s += "	if(af > uParams.z) discard;\n"; break;
+			case Compare::Greater: s += "	if(af <= uParams.z) discard;\n"; break;
+			case Compare::NotEqual: s += "	if(abs(af - uParams.z) < (0.5 / 255.0)) discard;\n"; break;
+			case Compare::GreaterEqual: s += "	if(af < uParams.z) discard;\n"; break;
 			default: break;
 			}
 		}
 		if(key & KEY_SCISSOR) s += "	if((vPos.x < uScissor.x) || (vPos.y < uScissor.y) || (vPos.x >= uScissor.z) || (vPos.y >= uScissor.w)) discard;\n";
-		s += "	return float4(rgb, a);\n}\n";
+		s += "	return half4(rgb, a);\n}\n";
 		return s;
 	}
 
@@ -706,6 +708,36 @@ namespace
 		FILE* m_profileFile = nullptr;
 		uint64_t m_profileStart = 0;
 		void WriteProfile();
+		//GPU timeline: when each scene was submitted and when the GPU finished it (polled every m_gpuPollUs)
+		enum : uint32_t
+		{
+			TIMELINE = 4096
+		};
+		uint64_t m_submitUs[TIMELINE] = {};
+		volatile uint64_t m_doneUs[TIMELINE] = {};
+		uint32_t m_sceneKind[TIMELINE] = {}; //width << 17 | height << 1 | depth
+		volatile bool m_timerRun = false;
+		SceUID m_timerThread = -1;
+		uint32_t m_gpuPollUs = 200;
+		uint32_t m_timelineNext = 1; //next scene to account for in the profile
+		uint64_t m_timelineLastDone = 0;
+		static int GpuTimerThread(SceSize, void* argument)
+		{
+			auto device = *static_cast<CGxmDevice**>(argument);
+			uint32_t last = *device->m_notify;
+			while(device->m_timerRun)
+			{
+				uint32_t value = *device->m_notify;
+				if(value != last)
+				{
+					uint64_t now = NowUs();
+					for(uint32_t scene = last + 1; static_cast<int32_t>(value - scene) >= 0; scene++) device->m_doneUs[scene % TIMELINE] = now;
+					last = value;
+				}
+				sceKernelDelayThread(device->m_gpuPollUs);
+			}
+			return 0;
+		}
 		//Self test: scissors by region clip only (true) or with the discard variant where not tile aligned (false)
 		bool m_regionClipExact = false;
 		uint32_t m_errors = 0;
@@ -715,18 +747,33 @@ namespace
 		//sceKernelSyncVMDomain: correct, but a 1 MB read took 17.6 ms, 5.6 uncached), 2 CDRAM (the GPU's fast memory)
 		uint8_t m_targetHeap = 2;
 		//Where textures live (same numbering; CDRAM: GPU reads off the LPDDR bus the CPU uses)
-		uint8_t m_textureHeap = 0; //CDRAM measured no faster in RE4 (3.95 against 4.12 fps): CDRAM kept for targets
+		uint8_t m_textureHeap = 0; //LPDDR: CDRAM sampled only ~6% faster in RE4 and filled CDRAM, pushing targets to LPDDR (2x a scene)
+		//The vertex and transient rings: CDRAM (GPU vertex reads), LPDDR when CDRAM has no room
+		Gxm::MemKind m_frameRingKind = Gxm::MemKind::Lpddr, m_drawRingKind = Gxm::MemKind::Lpddr;
 		//scenesPerFrame of render target objects (a scene more than these in flight on one waits for the GPU)
 		uint32_t m_scenesPerFrame = 8; //16 refused (805B0003)
 		//CopyTargetToTexture's own scene covers the copied rectangle only (a sub-surface; false: the whole destination)
 		bool m_copySubSurface = true;
 		//A target read back moves its color to LPDDR (read 200 MB/s against 170 from CDRAM), once
-		bool m_readBackToLpddr = true;
+		bool m_readBackToLpddr = false; //off: LPDDR scenes cost the GPU 2x (1.96 against 0.88 ms on 512x448), and the GPU backlog is what read-backs wait on
 		//Fence waits spin this long before sleeping (us)
 		uint64_t m_spinUs = 2000;
 		uint32_t m_firstRenderTargetError = 0, m_refusedScenesPerFrame = 0; //GXM refused a render target with this many scenes
 		bool m_profileOn = false;
 		//Self test: us a call of sceGxmSetFragmentProgram alternating between the cached batch programs (0 when fewer than 2)
+		//Self test: the texture sampled as swizzled (contents not reordered: GPU cost only), nearest, repeat
+		void ForceSwizzled(Texture handle)
+		{
+			TEXTURE* texture = GetTexture(handle);
+			if(!texture) return;
+			SAMPLER sampler;
+			sampler.wrapS = sampler.wrapT = Wrap::Repeat;
+			sceGxmTextureInitSwizzled(&texture->desc, texture->memory.cpu, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, texture->width, texture->height, 0);
+			sceGxmTextureSetUAddrMode(&texture->desc, SCE_GXM_TEXTURE_ADDR_REPEAT);
+			sceGxmTextureSetVAddrMode(&texture->desc, SCE_GXM_TEXTURE_ADDR_REPEAT);
+			texture->descSampler = sampler;
+			texture->descValid = true;
+		}
 		double BenchFragmentSwitch()
 		{
 			std::vector<SceGxmFragmentProgram*> programs;
@@ -1041,6 +1088,39 @@ namespace
 		std::fprintf(m_profileFile, "  scenes with depth %.1f (started by a clear %.1f); scenes: begin %.2f ms, end %.2f ms; Draw: geometry %.2f ms, uniforms %.2f ms (%.0f KB), issue %.2f ms\n", per(s.depthScenes),
 		             per(s.depthClearsAsBackground), ms(s.beginUs), ms(s.endUs),
 		             ms(s.drawPrepareUs), ms(s.drawUniformUs), per(s.uniformBytes) / 1024, ms(s.drawIssueUs));
+		{
+			//Scenes completed since the last line: busy = time from max(submit, previous done) to done
+			uint64_t busy = 0, latency = 0, counted = 0;
+			std::map<uint32_t, std::pair<uint64_t, uint64_t>> byKind; //busy us, scenes
+			uint32_t done = *m_notify;
+			for(uint32_t scene = m_timelineNext; static_cast<int32_t>(done - scene) >= 0; scene++)
+			{
+				uint32_t slot = scene % TIMELINE;
+				uint64_t submit = m_submitUs[slot], finished = m_doneUs[slot];
+				if(!submit || !finished || (finished < submit)) continue;
+				uint64_t start = std::max(submit, m_timelineLastDone);
+				uint64_t spent = (finished > start) ? finished - start : 0;
+				busy += spent;
+				latency += finished - submit;
+				counted++;
+				auto& kind = byKind[m_sceneKind[slot]];
+				kind.first += spent;
+				kind.second++;
+				m_timelineLastDone = std::max(m_timelineLastDone, finished);
+				m_timelineNext = scene + 1;
+			}
+			std::fprintf(m_profileFile, "  GPU (polled every %u us): busy %.2f ms a frame, %.0f scenes timed, submit to done %.2f ms average; busy by scene (w x h, depth: ms a frame, scenes a frame, ms a scene):",
+			             m_gpuPollUs, ms(busy), per(counted), counted ? static_cast<double>(latency) / counted / 1000.0 : 0.0);
+			std::vector<std::pair<uint32_t, std::pair<uint64_t, uint64_t>>> kinds(byKind.begin(), byKind.end());
+			std::sort(kinds.begin(), kinds.end(), [](const auto& a, const auto& b) { return a.second.first > b.second.first; });
+			for(size_t n = 0; n < std::min<size_t>(kinds.size(), 10); n++)
+			{
+				uint32_t k = kinds[n].first;
+				std::fprintf(m_profileFile, " %ux%u%s: %.2f, %.2f, %.2f;", k >> 17, (k >> 1) & 0xFFFF, (k & 1) ? " d" : "", ms(kinds[n].second.first), per(kinds[n].second.second),
+				             static_cast<double>(kinds[n].second.first) / std::max<uint64_t>(kinds[n].second.second, 1) / 1000.0);
+			}
+			std::fprintf(m_profileFile, "\n");
+		}
 		static const char* endNames[] = {"other", "bind", "readback", "copy source", "copy scene", "present", "texture", "target destroyed", "finish", "copy ring", "depth clear", "memory"};
 		std::fprintf(m_profileFile, "  scene ends a frame:");
 		for(uint32_t n = 0; n < END_COUNT; n++)
@@ -1113,11 +1193,21 @@ namespace
 			std::string data = g_cacheDir.substr(0, g_cacheDir.find_last_of('/'));
 			SceIoStat stat;
 			if(sceIoGetstat((data + "/gxm_profile_on.txt").c_str(), &stat) >= 0) m_profileFile = std::fopen((data + "/gxm_profile.txt").c_str(), "w");
+			if(m_profileFile)
+			{
+				m_timerRun = true;
+				m_timerThread = sceKernelCreateThread("gxm_gpu_timer", GpuTimerThread, 64, 4096, 0, 0, nullptr);
+				CGxmDevice* self = this;
+				if(m_timerThread >= 0) sceKernelStartThread(m_timerThread, sizeof(self), &self);
+			}
 			m_profileStart = NowUs();
 		}
 
-		m_frameRing.memory = Gxm::Alloc(Gxm::MemKind::Lpddr, FRAME_RING_SIZE);
-		m_drawRing.memory = Gxm::Alloc(Gxm::MemKind::Lpddr, DRAW_RING_SIZE);
+		m_frameRingKind = m_drawRingKind = Gxm::MemKind::Lpddr; //CDRAM: no measurable gain, CDRAM kept for targets
+		m_frameRing.memory = Gxm::Alloc(m_frameRingKind, FRAME_RING_SIZE);
+		if(!m_frameRing.memory) m_frameRingKind = Gxm::MemKind::Lpddr, m_frameRing.memory = Gxm::Alloc(Gxm::MemKind::Lpddr, FRAME_RING_SIZE);
+		m_drawRing.memory = Gxm::Alloc(m_drawRingKind, DRAW_RING_SIZE);
+		if(!m_drawRing.memory) m_drawRingKind = Gxm::MemKind::Lpddr, m_drawRing.memory = Gxm::Alloc(Gxm::MemKind::Lpddr, DRAW_RING_SIZE);
 		m_heaps[0].Init(Gxm::MemKind::Lpddr, 0);
 		m_heaps[1].Init(Gxm::MemKind::LpddrCached, 1);
 		m_heaps[2].Init(Gxm::MemKind::Cdram, 2);
@@ -1276,8 +1366,8 @@ namespace
 			buffer.sync = nullptr;
 			Gxm::Free(buffer.memory, Gxm::MemKind::Cdram);
 		}
-		Gxm::Free(m_frameRing.memory, Gxm::MemKind::Lpddr);
-		Gxm::Free(m_drawRing.memory, Gxm::MemKind::Lpddr);
+		Gxm::Free(m_frameRing.memory, m_frameRingKind);
+		Gxm::Free(m_drawRing.memory, m_drawRingKind);
 		m_heaps[0].Term();
 		m_heaps[1].Term();
 		m_heaps[2].Term();
@@ -1288,6 +1378,13 @@ namespace
 		m_deferred.clear();
 		m_core.Term();
 		m_initialized = false;
+		if(m_timerThread >= 0)
+		{
+			m_timerRun = false;
+			sceKernelWaitThreadEnd(m_timerThread, nullptr, nullptr);
+			sceKernelDeleteThread(m_timerThread);
+			m_timerThread = -1;
+		}
 		if(m_profileFile) std::fclose(m_profileFile);
 		m_profileFile = nullptr;
 	}
@@ -1639,6 +1736,13 @@ namespace
 		SceGxmNotification notification;
 		notification.address = m_notify;
 		notification.value = m_nextScene;
+		if(m_profileFile)
+		{
+			uint32_t slot = m_nextScene % TIMELINE;
+			m_submitUs[slot] = NowUs();
+			m_doneUs[slot] = 0;
+			m_sceneKind[slot] = (m_sceneWidth << 17) | (m_sceneHeight << 1) | (m_sceneDepth ? 1 : 0);
+		}
 		uint64_t start = m_profileFile ? NowUs() : 0;
 		int result = sceGxmEndScene(m_context, nullptr, &notification);
 		if(m_profileFile) m_stats.endUs += NowUs() - start;
