@@ -616,6 +616,7 @@ namespace
 			uint64_t finishUs = 0, finishes = 0, copyBytes = 0, scenes = 0;
 			uint64_t allocWaits = 0, readMoves = 0;
 			uint64_t depthScenes = 0, depthClearsAsBackground = 0;
+			uint64_t batches = 0, batchDiscardAlpha = 0, batchDiscardScissor = 0;
 			uint64_t beginUs = 0, endUs = 0, drawPrepareUs = 0, drawUniformUs = 0, drawIssueUs = 0, uniformBytes = 0;
 		};
 		STATS m_stats;
@@ -1121,6 +1122,7 @@ namespace
 			}
 			std::fprintf(m_profileFile, "\n");
 		}
+		std::fprintf(m_profileFile, "  DrawBatch a frame %.1f; with discard: alpha test %.1f, unaligned scissor %.1f\n", per(s.batches), per(s.batchDiscardAlpha), per(s.batchDiscardScissor));
 		static const char* endNames[] = {"other", "bind", "readback", "copy source", "copy scene", "present", "texture", "target destroyed", "finish", "copy ring", "depth clear", "memory"};
 		std::fprintf(m_profileFile, "  scene ends a frame:");
 		for(uint32_t n = 0; n < END_COUNT; n++)
@@ -2666,6 +2668,9 @@ namespace
 		uint32_t key = (static_cast<uint32_t>(textureFunction) << KEY_TFX_SHIFT) | (static_cast<uint32_t>(alphaSource) << KEY_ALPHA_SHIFT) |
 		               (state.fog ? KEY_FOG : 0) | (scissorDiscard ? KEY_SCISSOR : 0);
 		if(state.alphaTest.enabled && (state.alphaTest.func != Compare::Always)) key |= (static_cast<uint32_t>(state.alphaTest.func) + 1) << KEY_TEST_SHIFT;
+		m_stats.batches++;
+		if(key & (15 << KEY_TEST_SHIFT)) m_stats.batchDiscardAlpha++;
+		if(key & KEY_SCISSOR) m_stats.batchDiscardScissor++;
 		TEXTURE* texture = nullptr;
 		if(KeyTextured(key))
 		{

@@ -1093,6 +1093,46 @@ std::string Gpu::GxmApiSelfTest()
 			gpu.DestroyTarget(t);
 			gpu.DestroyTexture(color);
 		}
+		//Discard and hidden-surface removal: 100 opaque full-target layers with depth test (GEQUAL, write), each in
+		//front of the last or each behind it, without discard and with a discard never taken (alpha test always passing)
+		{
+			Texture color = gpu.CreateTexture(512, 512, TextureFormat::Rgba8, nullptr);
+			Target t = gpu.CreateTarget(color, true);
+			for(int withDiscard = 0; withDiscard < 2; withDiscard++)
+			{
+				for(int frontToBack = 0; frontToBack < 2; frontToBack++)
+				{
+					DRAW_STATE state;
+					state.depth.test = true;
+					state.depth.func = Compare::GreaterEqual;
+					state.depth.write = true;
+					if(withDiscard)
+					{
+						state.alphaTest.enabled = true;
+						state.alphaTest.func = Compare::GreaterEqual;
+						state.alphaTest.reference = 0; //always passes: the discard is never taken
+					}
+					gpu.BindTarget(t, true);
+					View(512, 512);
+					gpu.ClearDepth(0);
+					gpu.Finish();
+					uint64_t begin = NowUs();
+					for(uint32_t n = 0; n < 100; n++)
+					{
+						float z = frontToBack ? (1.0f - n * 0.009f) : (0.05f + n * 0.009f); //GEQUAL: larger is nearer
+						std::vector<BATCH_VERTEX> v;
+						Quad(v, 0, 0, 512, 512, Rgba(n, 0x40, 0x80, 0x80), z);
+						draw(state, v);
+					}
+					gpu.BindTarget(0, false);
+					gpu.Finish();
+					test.Note("info 100 opaque layers 512x512, depth test, %s, %s: GPU %.2f ms in all\n", withDiscard ? "discard (never taken)" : "no discard",
+					          frontToBack ? "nearest first" : "farthest first", (NowUs() - begin) / 1000.0);
+				}
+			}
+			gpu.DestroyTarget(t);
+			gpu.DestroyTexture(color);
+		}
 		test.Note("info render target refused: %08X with %u scenes a frame\n", gpu.m_firstRenderTargetError, gpu.m_refusedScenesPerFrame);
 		gpu.m_scenesPerFrame = 8;
 		gpu.m_targetHeap = 2;
