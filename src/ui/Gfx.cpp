@@ -2,8 +2,31 @@
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
+#include <string>
 #include <vector>
 #include "FontData.h"
+#include "Gpu.h"
+
+//The GPU API (docs/GXM_RENDERER.md): with a device that is not GL (GXM), textures and draws go through it
+//(a small program: color * texture); with GL, the fixed-function code as before
+namespace
+{
+	bool UseDevice()
+	{
+		return Gpu::HasDevice() && (Gpu::Device().GetBackend() != Gpu::Backend::Gl);
+	}
+
+	Gpu::Program g_program = 0;
+
+	const char* g_uiVertexGlsl = "attribute vec2 aPos;\nattribute vec2 aTex;\nattribute vec4 aColor;\nvarying vec2 vTex;\nvarying vec4 vColor;\n"
+	                             "void main()\n{\n	gl_Position = vec4(aPos, 0.0, 1.0);\n	vTex = aTex;\n	vColor = aColor;\n}\n";
+	const char* g_uiFragmentGlsl = "uniform sampler2D uTex;\nvarying vec2 vTex;\nvarying vec4 vColor;\n"
+	                               "void main()\n{\n	gl_FragColor = texture2D(uTex, vTex) * vColor;\n}\n";
+	const char* g_uiVertexCg = "void main(float2 aPos, float2 aTex, float4 aColor, out float4 oPos : POSITION, out float2 vTex : TEXCOORD0, out float4 vColor : TEXCOORD1)\n"
+	                           "{\n	oPos = float4(aPos, 0.0, 1.0);\n	vTex = aTex;\n	vColor = aColor;\n}\n";
+	const char* g_uiFragmentCg = "float4 main(float2 vTex : TEXCOORD0, float4 vColor : TEXCOORD1, uniform sampler2D uTex) : COLOR\n"
+	                             "{\n	return tex2D(uTex, vTex) * vColor;\n}\n";
+}
 
 namespace
 {
@@ -56,6 +79,7 @@ namespace
 
 	GLuint CreateTexture(uint32_t width, uint32_t height, const void* pixels)
 	{
+		if(UseDevice()) return Gpu::Device().CreateTexture(width, height, Gpu::TextureFormat::Rgba8, pixels);
 		GLuint texture = 0;
 		glGenTextures(1, &texture);
 		glBindTexture(GL_TEXTURE_2D, texture);
@@ -70,6 +94,25 @@ namespace
 
 bool Gfx::Init()
 {
+	if(UseDevice())
+	{
+		Gpu::PROGRAM_DESC desc;
+		desc.name = "ui";
+		desc.glslVertex = g_uiVertexGlsl;
+		desc.glslFragment = g_uiFragmentGlsl;
+		desc.cgVertex = g_uiVertexCg;
+		desc.cgFragment = g_uiFragmentCg;
+		desc.attributes[0] = {"aPos", Gpu::AttribFormat::F32, 2, 0};
+		desc.attributes[1] = {"aTex", Gpu::AttribFormat::F32, 2, 8};
+		desc.attributes[2] = {"aColor", Gpu::AttribFormat::U8N, 4, 16};
+		desc.attributeCount = 3;
+		desc.stride = sizeof(VERTEX);
+		desc.samplers[0] = "uTex";
+		desc.samplerCount = 1;
+		std::string error;
+		g_program = Gpu::Device().CreateProgram(desc, error);
+		if(!g_program) std::fprintf(stderr, "Gfx: %s\n", error.c_str());
+	}
 	std::vector<uint32_t> font(FontData::ATLAS_WIDTH * FontData::ATLAS_HEIGHT);
 	for(size_t i = 0; i < font.size(); i++)
 	{
@@ -80,13 +123,23 @@ bool Gfx::Init()
 	g_whiteTexture = CreateTexture(1, 1, &white);
 	std::vector<uint32_t> black(FRAME_TEXTURE_SIZE * FRAME_TEXTURE_SIZE, 0xFF000000);
 	g_frameTexture = CreateTexture(FRAME_TEXTURE_SIZE, FRAME_TEXTURE_SIZE, black.data());
+	if(UseDevice()) return g_program != 0;
 	return glGetError() == GL_NO_ERROR;
 }
 
 void Gfx::Shutdown()
 {
 	GLuint textures[] = {g_fontTexture, g_whiteTexture, g_frameTexture};
-	glDeleteTextures(3, textures);
+	if(UseDevice())
+	{
+		for(GLuint t : textures) Gpu::Device().DestroyTexture(t);
+		Gpu::Device().DestroyProgram(g_program);
+		g_program = 0;
+	}
+	else
+	{
+		glDeleteTextures(3, textures);
+	}
 	g_fontTexture = g_whiteTexture = g_frameTexture = 0;
 }
 
@@ -95,6 +148,15 @@ void Gfx::BeginFrame(uint32_t screenWidth, uint32_t screenHeight, uint32_t clear
 	g_vertices.clear();
 	g_screenWidth = static_cast<float>(screenWidth);
 	g_screenHeight = static_cast<float>(screenHeight);
+	if(UseDevice())
+	{
+		Gpu::Device().BeginScreen(clearColor);
+		Gpu::Device().Viewport(0, 0, screenWidth, screenHeight);
+		g_batchTexture = g_whiteTexture;
+		g_batchBlend = true;
+		g_batchLinear = false;
+		return;
+	}
 
 	glBindFramebuffer(GL_FRAMEBUFFER, 0);
 	glViewport(0, 0, screenWidth, screenHeight);
@@ -131,6 +193,24 @@ void Gfx::BeginFrame(uint32_t screenWidth, uint32_t screenHeight, uint32_t clear
 void Gfx::Flush()
 {
 	if(g_vertices.empty()) return;
+	if(UseDevice())
+	{
+		Gpu::PIPELINE pipeline;
+		if(g_batchBlend)
+		{
+			pipeline.blend.enabled = true;
+			pipeline.blend.colorSrc = pipeline.blend.alphaSrc = Gpu::BlendFactor::SrcAlpha;
+			pipeline.blend.colorDst = pipeline.blend.alphaDst = Gpu::BlendFactor::OneMinusSrcAlpha;
+		}
+		pipeline.textures[0] = g_batchTexture;
+		pipeline.samplers[0].filter = g_batchLinear ? Gpu::Filter::Linear : Gpu::Filter::Nearest;
+		Gpu::VERTICES vertices;
+		vertices.cpu = g_vertices.data();
+		vertices.count = static_cast<uint32_t>(g_vertices.size());
+		Gpu::Device().Draw(g_program, pipeline, Gpu::Primitive::Triangles, vertices);
+		g_vertices.clear();
+		return;
+	}
 	if(g_batchBlend) glEnable(GL_BLEND);
 	else glDisable(GL_BLEND);
 	glBindTexture(GL_TEXTURE_2D, g_batchTexture);
@@ -227,6 +307,11 @@ void Gfx::UploadFrame(const uint32_t* pixels, uint32_t width, uint32_t height)
 	Flush();
 	width = std::min(width, FRAME_TEXTURE_SIZE);
 	height = std::min(height, FRAME_TEXTURE_SIZE);
+	if(UseDevice())
+	{
+		Gpu::Device().UpdateTexture(g_frameTexture, 0, 0, width, height, pixels, 0);
+		return;
+	}
 	glBindTexture(GL_TEXTURE_2D, g_frameTexture);
 	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
 }
