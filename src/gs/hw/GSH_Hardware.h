@@ -684,6 +684,8 @@ private:
 	bool m_worldProgramFailed = false;
 	GLint m_worldLocations[16] = {};
 	bool BuildWorldProgram();
+	void FlushWorldDevice();
+	void WorldFragmentValues(float texXf[4], float mode[4], float fog[4], float alpha[4]);
 	void FlushWorld();
 	// W2: world batches kept on the GPU. A batch's vertices (floats) and triangles go into
 	// static buffers once, keyed by a hash of its data; each draw sets one matrix that folds the

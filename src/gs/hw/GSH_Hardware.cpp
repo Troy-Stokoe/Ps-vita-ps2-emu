@@ -3303,6 +3303,57 @@ namespace
 	    "	gl_FragColor = vec4(rgb, a);\n"
 	    "}\n";
 	const char* g_worldUniforms[] = {"uM", "uCO", "uCS", "uTO", "uScreen", "uZ", "uTex", "uTexXf", "uMode", "uFog", "uAlpha"};
+	// The world program in Cg (native GXM, docs/GXM_RENDERER.md): the same arithmetic as the GLSL above. Colors
+	// and texture coordinates travel in TEXCOORDs (full precision). uScissor: GXM clips renderer programs per
+	// 32x32 tile only, the exact GS scissor is tested here (window x0, y0, x1, y1 exclusive)
+	const char* g_worldVertexCg =
+	    "void main(float4 aP, float4 aT, float4 aC, float aSlot,\n"
+	    "	uniform float4 uM[64], uniform float4 uCO[16], uniform float4 uCS[16], uniform float4 uTO[16], uniform float4 uScreen, uniform float uZ,\n"
+	    "	out float4 oPos : POSITION, out float4 vColor : TEXCOORD0, out float3 vTex : TEXCOORD1, out float vFog : TEXCOORD2)\n"
+	    "{\n"
+	    "	int s = (int)(aSlot + 0.5);\n"
+	    "	int m = s * 4;\n"
+	    "	float4 v = (uTO[s].w > 0.5) ? aP : (uM[m] * aP.x + uM[m + 1] * aP.y + uM[m + 2] * aP.z + uM[m + 3]);\n"
+	    "	float iw = 1.0 / v.w;\n"
+	    "	float2 sp = v.xy * iw;\n"
+	    "	sp -= 4096.0 * floor(sp * (1.0 / 4096.0));\n"
+	    "	float d = v.z * iw * uZ * 0.5;\n"
+	    "	d = (d < 0.0) ? 1.0 : min(d, 1.0);\n"
+	    "	float W = abs(v.w);\n"
+	    "	oPos = float4(((sp.x + uScreen.z) * uScreen.x - 1.0) * W, ((sp.y + uScreen.w) * uScreen.y - 1.0) * W, (2.0 * d - 1.0) * W, W);\n"
+	    "	vColor = min((aC + uCO[s]) * uCS[s], 255.0) * (1.0 / 255.0);\n"
+	    "	vTex = float3(aT.x * (1.0 / 256.0) + uTO[s].x, aT.y * (1.0 / 256.0) + uTO[s].y, aT.z);\n"
+	    "	vFog = uTO[s].z;\n"
+	    "}\n";
+	const char* g_worldFragmentCg =
+	    "float4 main(float4 vColor : TEXCOORD0, float3 vTex : TEXCOORD1, float vFog : TEXCOORD2, float4 wpos : WPOS,\n"
+	    "	uniform sampler2D uTex, uniform float4 uTexXf, uniform float4 uMode, uniform float4 uFog, uniform float4 uAlpha, uniform float4 uScissor) : COLOR\n"
+	    "{\n"
+	    "	if((wpos.x < uScissor.x) || (wpos.y < uScissor.y) || (wpos.x >= uScissor.z) || (wpos.y >= uScissor.w)) discard;\n"
+	    "	float4 t = tex2D(uTex, vTex.xy / vTex.z * uTexXf.xy + uTexXf.zw);\n"
+	    "	float3 rgb = vColor.rgb;\n"
+	    "	if(uMode.x > 1.5) rgb = t.rgb;\n"
+	    "	else if(uMode.x > 0.5) rgb = t.rgb * vColor.rgb * 2.0;\n"
+	    "	float a = vColor.a * 2.0;\n"
+	    "	if(uMode.y > 2.5) a = uMode.w;\n"
+	    "	else if(uMode.y > 1.5) a = t.a * vColor.a * uMode.z;\n"
+	    "	else if(uMode.y > 0.5) a = t.a * uMode.z;\n"
+	    "	rgb = min(rgb, 1.0);\n"
+	    "	a = min(a, 1.0);\n"
+	    "	rgb = lerp(uFog.rgb, rgb, vFog);\n"
+	    "	float fail = 0.0;\n"
+	    "	if(uAlpha.x > 0.5)\n"
+	    "	{\n"
+	    "		if(uAlpha.x < 1.5) fail = 1.0;\n"
+	    "		else if(uAlpha.x < 2.5) fail = (a < uAlpha.y) ? 0.0 : 1.0;\n"
+	    "		else if(uAlpha.x < 3.5) fail = (abs(a - uAlpha.y) < (0.5 / 255.0)) ? 0.0 : 1.0;\n"
+	    "		else if(uAlpha.x < 4.5) fail = (a > uAlpha.y) ? 0.0 : 1.0;\n"
+	    "		else fail = (abs(a - uAlpha.y) >= (0.5 / 255.0)) ? 0.0 : 1.0;\n"
+	    "	}\n"
+	    "	if(fail > 0.5) discard;\n"
+	    "	if(uMode.x > 2.5) rgb = float3(1.0, 0.0, 0.0);\n"
+	    "	return float4(rgb, a);\n"
+	    "}\n";
 	// W2: retained world batches. uMf already holds the projection, the batch's 4096 pixel
 	// wrap, the sign that makes w positive and the depth mapping: the GPU transforms and
 	// clips homogeneous positions (a vertex behind the camera is clipped, not mirrored).
@@ -3979,6 +4030,40 @@ bool CGSH_Hardware::BuildWorldProgram()
 {
 	if(m_worldProgram) return true;
 	if(m_worldProgramFailed) return false;
+	if(Dev().GetBackend() != Gpu::Backend::Gl)
+	{
+		Gpu::PROGRAM_DESC desc;
+		desc.name = "world";
+		desc.glslVertex = g_worldVertexShader;
+		desc.glslFragment = g_worldFragmentShader;
+		desc.cgVertex = g_worldVertexCg;
+		desc.cgFragment = g_worldFragmentCg;
+		desc.attributes[0] = {"aP", Gpu::AttribFormat::F32, 4, static_cast<uint16>(offsetof(WORLD_GPU_VERTEX, p))};
+		desc.attributes[1] = {"aT", Gpu::AttribFormat::F32, 4, static_cast<uint16>(offsetof(WORLD_GPU_VERTEX, t))};
+		desc.attributes[2] = {"aC", Gpu::AttribFormat::F32, 4, static_cast<uint16>(offsetof(WORLD_GPU_VERTEX, c))};
+		desc.attributes[3] = {"aSlot", Gpu::AttribFormat::F32, 1, static_cast<uint16>(offsetof(WORLD_GPU_VERTEX, slot))};
+		desc.attributeCount = 4;
+		desc.stride = sizeof(WORLD_GPU_VERTEX);
+		const char* uniforms[] = {"uM", "uCO", "uCS", "uTO", "uScreen", "uZ", "uTexXf", "uMode", "uFog", "uAlpha", "uScissor"};
+		const uint16 sizes[] = {16 * WORLD_SLOTS, 4 * WORLD_SLOTS, 4 * WORLD_SLOTS, 4 * WORLD_SLOTS, 4, 1, 4, 4, 4, 4, 4};
+		for(uint32 i = 0; i < 11; i++)
+		{
+			desc.uniforms[i] = uniforms[i];
+			desc.uniformSizes[i] = sizes[i];
+		}
+		desc.uniformCount = 11;
+		desc.samplers[0] = "uTex";
+		desc.samplerCount = 1;
+		std::string error;
+		m_worldProgram = Dev().CreateProgram(desc, error);
+		if(!m_worldProgram)
+		{
+			std::fprintf(stderr, "GSH_Hardware: world program: %s\n", error.c_str());
+			m_worldProgramFailed = true;
+			return false;
+		}
+		return true;
+	}
 	GLuint vs = CompileShader(GL_VERTEX_SHADER, g_worldVertexShader);
 	GLuint fs = CompileShader(GL_FRAGMENT_SHADER, g_worldFragmentShader);
 	if(!vs || !fs)
@@ -4384,6 +4469,11 @@ void CGSH_Hardware::FlushWorld()
 	CPartTimer timer(GPU_PART_DRAW_WORLD);
 	const auto& s = m_state;
 	const auto& target = *m_currentTarget;
+	if(Dev().GetBackend() != Gpu::Backend::Gl)
+	{
+		FlushWorldDevice();
+		return;
+	}
 	glUseProgram(m_worldProgram);
 	//world_uniforms_used: only the slots this draw's vertices use (slot < m_worldSlots); the
 	//others keep older values no vertex reads (the Vita draws one slot: 7 vec4s instead of 112)
@@ -4483,6 +4573,121 @@ void CGSH_Hardware::FlushWorld()
 	glEnableClientState(GL_VERTEX_ARRAY);
 	glEnableClientState(GL_COLOR_ARRAY);
 	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+	g_gpuWorldDraws++;
+	m_stats.drawCalls++;
+	m_currentTarget->drawBatches++;
+	m_worldVertices.clear();
+	m_worldIndices.clear();
+	m_worldSlots = 0;
+}
+
+//The world fragment uniforms' values (uTexXf, uMode, uFog, uAlpha)
+void CGSH_Hardware::WorldFragmentValues(float texXf[4], float mode[4], float fog[4], float alpha[4])
+{
+	const auto& s = m_state;
+	texXf[0] = m_texScaleS;
+	texXf[1] = m_texScaleT;
+	texXf[2] = m_texOffsetS;
+	texXf[3] = m_texOffsetT;
+	bool decal = s.textured && (s.tfx == TEX0_FUNCTION_DECAL);
+	float rgbMode = !s.textured ? 0.0f : decal ? 2.0f : 1.0f;
+	float alphaMode = 0, alphaScale = 1, alphaConstant = 0;
+	if(m_fixAlpha)
+	{
+		alphaMode = 3;
+		alphaConstant = std::min(static_cast<float>(s.blendFix) / 128.0f, 1.0f);
+	}
+	else if(s.textured && s.tcc && !decal)
+	{
+		alphaMode = 2;
+		alphaScale = m_textureAlphaDoubled ? 2.0f : 4.0f;
+	}
+	else if(s.textured && s.tcc)
+	{
+		alphaMode = 1;
+		alphaScale = m_textureAlphaDoubled ? 1.0f : 2.0f;
+	}
+	if(g_gpuWorldDebug & 2) rgbMode = 3; //red: where the GPU world triangles land
+	mode[0] = rgbMode;
+	mode[1] = alphaMode;
+	mode[2] = alphaScale;
+	mode[3] = alphaConstant;
+	fog[0] = static_cast<float>(s.fogColor & 0xFF) / 255.0f;
+	fog[1] = static_cast<float>((s.fogColor >> 8) & 0xFF) / 255.0f;
+	fog[2] = static_cast<float>((s.fogColor >> 16) & 0xFF) / 255.0f;
+	fog[3] = s.fog ? static_cast<float>((m_nReg[GS_REG_FOG] >> 56) & 0xFF) / 255.0f : 1.0f;
+	float test = 0;
+	switch(m_alphaTestFunc)
+	{
+	case GL_NEVER: test = 1; break;
+	case GL_LESS: test = 2; break;
+	case GL_EQUAL: test = 3; break;
+	case GL_GREATER: test = 4; break;
+	case GL_NOTEQUAL: test = 5; break;
+	default: test = 0; break;
+	}
+	alpha[0] = test;
+	alpha[1] = m_alphaTestRef;
+	alpha[2] = alpha[3] = 0;
+}
+
+//FlushWorld on a device that is not GL: the world program through Gpu::CDevice::Draw
+void CGSH_Hardware::FlushWorldDevice()
+{
+	const auto& s = m_state;
+	const auto& target = *m_currentTarget;
+	auto& device = Dev();
+	Gpu::Program program = m_worldProgram;
+	uint32 slots = g_worldUniformsUsed ? m_worldSlots : static_cast<uint32>(WORLD_SLOTS);
+	device.SetUniform(program, 0, m_worldMatrix, slots * 16);
+	device.SetUniform(program, 1, m_worldColorOffset, slots * 4);
+	device.SetUniform(program, 2, m_worldColorScale, slots * 4);
+	device.SetUniform(program, 3, m_worldTexOffset, slots * 4);
+	auto offset = make_convertible<XYOFFSET>(m_nReg[GS_REG_XYOFFSET_1 + m_primitiveMode.nContext]);
+	const float screen[4] = {2.0f / target.width, 2.0f / target.height, 0.5f - offset.nOffsetX / 16.0f, 0.5f - offset.nOffsetY / 16.0f};
+	device.SetUniform(program, 4, screen, 4);
+	const float z = static_cast<float>(32.0 / static_cast<double>(ZMaxForPsm(s.zpsm)));
+	device.SetUniform(program, 5, &z, 1);
+	float texXf[4], mode[4], fog[4], alpha[4];
+	WorldFragmentValues(texXf, mode, fog, alpha);
+	device.SetUniform(program, 6, texXf, 4);
+	device.SetUniform(program, 7, mode, 4);
+	device.SetUniform(program, 8, fog, 4);
+	device.SetUniform(program, 9, alpha, 4);
+	const auto& d = m_drawState;
+	const float scissor[4] = {static_cast<float>(d.scissorX), static_cast<float>(d.scissorY), static_cast<float>(d.scissorX + d.scissorWidth),
+	                          static_cast<float>(d.scissorY + d.scissorHeight)};
+	device.SetUniform(program, 10, scissor, 4);
+	Gpu::PIPELINE pipeline;
+	pipeline.depth = d.depth;
+	if(g_gpuWorldDebug & 8) pipeline.depth.test = false; //debug 8: no depth test
+	pipeline.blend = d.blend;
+	for(int i = 0; i < 4; i++) pipeline.colorMask[i] = d.colorMask[i];
+	pipeline.scissor = d.scissor;
+	pipeline.scissorX = d.scissorX;
+	pipeline.scissorY = d.scissorY;
+	pipeline.scissorWidth = d.scissorWidth;
+	pipeline.scissorHeight = d.scissorHeight;
+	//The program keeps a triangle when cross(b - a, c - a) * winding <= 0 in screen coordinates: GL's
+	//counter-clockwise faces go (debug 64: the other faces, debug 4: none)
+	pipeline.cull = !(g_gpuWorldDebug & 4);
+	pipeline.cullClockwise = (g_gpuWorldDebug & 64) != 0;
+	GLuint texture = s.textured ? m_unit0Texture : m_glTextures[{0, 0}].texture;
+	pipeline.textures[0] = texture;
+	auto found = m_samplers.find(texture);
+	if(found != m_samplers.end()) pipeline.samplers[0] = found->second;
+	Gpu::VERTICES vertices;
+	vertices.cpu = &m_worldVertices[0];
+	vertices.count = static_cast<uint32>(m_worldVertices.size());
+	vertices.indexType = Gpu::IndexType::U16;
+	vertices.indices = reinterpret_cast<const uint16_t*>(m_worldIndices.data());
+	vertices.indexCount = static_cast<uint32>(m_worldIndices.size());
+	{
+		GsProfile::CScope glSection(GsProfile::SECTION_GL_DRAW_WORLD);
+		g_drawsByKind[2]++;
+		g_drawElementsByKind[2] += m_worldIndices.size();
+		device.Draw(program, pipeline, Gpu::Primitive::Triangles, vertices);
+	}
 	g_gpuWorldDraws++;
 	m_stats.drawCalls++;
 	m_currentTarget->drawBatches++;

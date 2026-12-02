@@ -597,7 +597,8 @@ namespace
 		{
 			const SceGxmProgramParameter *vertex = nullptr, *fragment = nullptr;
 			uint32_t size = 4;
-			float values[16] = {};
+			uint32_t count = 4; //floats set last (uploaded: arrays only partly used keep their old values on the GPU side too)
+			std::vector<float> values = std::vector<float>(4, 0.0f);
 		};
 		struct PROGRAM
 		{
@@ -2202,7 +2203,9 @@ namespace
 				uniform.vertex = sceGxmProgramFindParameterByName(vertexProgram, desc.uniforms[n]);
 				uniform.fragment = sceGxmProgramFindParameterByName(fragmentProgram, desc.uniforms[n]);
 			}
-			uniform.size = std::min<uint32_t>(std::max<uint32_t>(desc.uniformSizes[n], 1), 16);
+			uniform.size = desc.uniformSizes[n] ? desc.uniformSizes[n] : 4;
+			uniform.count = uniform.size;
+			uniform.values.assign(uniform.size, 0.0f);
 			program.uniforms.push_back(uniform);
 		}
 		for(uint32_t n = 0; n < std::min<uint32_t>(desc.samplerCount, MAX_SAMPLERS); n++)
@@ -2237,7 +2240,8 @@ namespace
 		PROGRAM* program = GetProgram(handle);
 		if(!program || (index >= program->uniforms.size()) || !values) return;
 		auto& uniform = program->uniforms[index];
-		std::memcpy(uniform.values, values, std::min<uint32_t>(count, 16) * sizeof(float));
+		uniform.count = std::min<uint32_t>(count, uniform.size);
+		std::memcpy(uniform.values.data(), values, uniform.count * sizeof(float));
 	}
 
 	void CGxmDevice::Draw(Program handle, const PIPELINE& pipeline, Primitive primitive, const VERTICES& vertices)
@@ -2281,8 +2285,8 @@ namespace
 		if(program->fragmentUniforms) sceGxmReserveFragmentDefaultUniformBuffer(m_context, &fragmentUniforms);
 		for(const auto& uniform : program->uniforms)
 		{
-			if(uniform.vertex && vertexUniforms) sceGxmSetUniformDataF(vertexUniforms, uniform.vertex, 0, uniform.size, uniform.values);
-			if(uniform.fragment && fragmentUniforms) sceGxmSetUniformDataF(fragmentUniforms, uniform.fragment, 0, uniform.size, uniform.values);
+			if(uniform.vertex && vertexUniforms) sceGxmSetUniformDataF(vertexUniforms, uniform.vertex, 0, uniform.count, uniform.values.data());
+			if(uniform.fragment && fragmentUniforms) sceGxmSetUniformDataF(fragmentUniforms, uniform.fragment, 0, uniform.count, uniform.values.data());
 		}
 		IssueGeometry(vertices);
 	}

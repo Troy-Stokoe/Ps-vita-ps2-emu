@@ -204,7 +204,7 @@ namespace Gpu
 		uint32_t attributeCount = 0;
 		uint16_t stride = 0;
 		const char* uniforms[MAX_UNIFORMS] = {};
-		uint8_t uniformSizes[MAX_UNIFORMS] = {}; //floats: 1-4, 16 for a 4x4 matrix
+		uint16_t uniformSizes[MAX_UNIFORMS] = {}; //floats: 1-4, 16 for a 4x4 matrix, more for arrays (0: 4)
 		uint32_t uniformCount = 0;
 		const char* samplers[MAX_SAMPLERS] = {};
 		uint32_t samplerCount = 0;
