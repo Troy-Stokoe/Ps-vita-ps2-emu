@@ -735,7 +735,8 @@ private:
 	void SetWorldFragmentUniforms(GLint tex, GLint texXf, GLint mode, GLint fog, GLint alpha);
 	void TrimRetainedWorld();
 	void ReleaseRetainedWorld();
-	bool m_retainedRun = false; //W2: the retained program and streams are set up (EndRetainedRun undoes it)
+	bool m_retainedRun = false;
+	Gpu::PIPELINE m_retainedPipeline; //a run's pipeline (devices other than GL) //W2: the retained program and streams are set up (EndRetainedRun undoes it)
 	void EndRetainedRun();
 	// Alpha test as ApplyState set it (GL function, reference), for the shader
 	GLenum m_alphaTestFunc = GL_ALWAYS;
