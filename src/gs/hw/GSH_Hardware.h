@@ -692,6 +692,9 @@ private:
 	GLint m_worldLocations[16] = {};
 	bool BuildWorldProgram();
 	void FlushWorldDevice();
+	Gpu::Program m_worldVariants[4] = {}, m_retainedVariants[4] = {}; //devices other than GL: fragment discards as needed
+	static const char* WorldFragmentCg(uint32 variant);
+	uint32 WorldVariant(const float alpha[4]) const;
 	void WorldFragmentValues(float texXf[4], float mode[4], float fog[4], float alpha[4]);
 	void FlushWorld();
 	// W2: world batches kept on the GPU. A batch's vertices (floats) and triangles go into
