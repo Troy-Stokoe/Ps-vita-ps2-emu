@@ -613,6 +613,7 @@ namespace
 			uint64_t allocUs = 0, allocs = 0, renderTargetUs = 0, renderTargets = 0, targets = 0;
 			uint64_t finishUs = 0, finishes = 0, copyBytes = 0, scenes = 0;
 			uint64_t allocWaits = 0, readMoves = 0;
+			uint64_t depthScenes = 0, depthClearsAsBackground = 0;
 			uint64_t beginUs = 0, endUs = 0, drawPrepareUs = 0, drawUniformUs = 0, drawIssueUs = 0, uniformBytes = 0;
 		};
 		STATS m_stats;
@@ -894,6 +895,19 @@ namespace
 		Target m_bound = 0;
 		bool m_boundLoadDepth = false;
 		bool m_boundFirstScene = true;
+		//ClearDepth before the bound target's scene began: the next scene starts at this depth instead of loading
+		bool m_pendingDepthClear = false;
+		float m_pendingDepthValue = 0;
+		void FlushPendingDepthClear()
+		{
+			if(!m_pendingDepthClear || m_sceneOpen) return;
+			//A scene with the clear drawn (GXM stores nothing for a scene without draws)
+			float value = m_pendingDepthValue;
+			m_pendingDepthClear = false;
+			ClearQuad(0, false, value);
+			if(m_sceneOpen) EndScene();
+			m_pendingDepthClear = false;
+		}
 		uint32_t m_sceneWidth = 0, m_sceneHeight = 0;
 		bool m_sceneDepth = false;
 		Texture m_sceneColor = 0; //the texture the open scene draws into (0: screen or none)
@@ -982,7 +996,8 @@ namespace
 		             per(s.readBytes) / 1024, ms(s.uploadUs), per(s.uploadBytes) / 1024, per(s.updates), per(s.setImages), per(s.orphans), per(s.textures),
 		             ms(s.allocUs), per(s.allocs), ms(s.renderTargetUs), per(s.renderTargets), per(s.targets), ms(s.finishUs), per(s.finishes),
 		             per(s.copyBytes) / 1024, per(m_scenes - s.scenes), static_cast<unsigned long long>(HeapFreeBytes() / 1024));
-		std::fprintf(m_profileFile, "  scenes: begin %.2f ms, end %.2f ms; Draw: geometry %.2f ms, uniforms %.2f ms (%.0f KB), issue %.2f ms\n", ms(s.beginUs), ms(s.endUs),
+		std::fprintf(m_profileFile, "  scenes with depth %.1f (started by a clear %.1f); scenes: begin %.2f ms, end %.2f ms; Draw: geometry %.2f ms, uniforms %.2f ms (%.0f KB), issue %.2f ms\n", per(s.depthScenes),
+		             per(s.depthClearsAsBackground), ms(s.beginUs), ms(s.endUs),
 		             ms(s.drawPrepareUs), ms(s.drawUniformUs), per(s.uniformBytes) / 1024, ms(s.drawIssueUs));
 		static const char* callNames[] = {"CreateTexture", "SetTextureImage", "UpdateTexture", "DestroyTexture", "TextureData", "CreateTarget", "DestroyTarget", "BindTarget", "ClearColor", "ClearDepth", "CopyTargetToTexture", "ReadPixels", "SyncTarget", "CreateBuffer", "MapBuffer", "DestroyBuffer", "AllocTransient", "DrawBatch", "Draw", "SetUniform", "Present"};
 		std::fprintf(m_profileFile, "  calls, ms a frame (count):");
@@ -1521,17 +1536,25 @@ namespace
 		if(target->depth && ((target->depthWidth < color->width) || (target->depthHeight < color->height)) && !AllocDepth(*target, color->width, color->height)) return false;
 		sceGxmColorSurfaceInit(&m_colorSurface, SCE_GXM_COLOR_FORMAT_A8B8G8R8, SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
 		                       SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, color->width, color->height, color->stride / 4, color->memory.cpu);
+		//Depth (Gpu.h BindTarget): bound without loadDepth, the scene has no depth surface at all (no load, no
+		//store: the renderer does not use it until it binds the target with loadDepth again). Bound with it, depth
+		//is loaded and stored, except that a ClearDepth before the scene's first draw starts it at that value
+		//instead of loading (the background depth)
 		SceGxmDepthStencilSurface* depth = nullptr;
-		if(target->depth)
+		if(target->depth && m_boundLoadDepth)
 		{
-			bool load = m_boundFirstScene ? m_boundLoadDepth : true;
+			bool load = !m_pendingDepthClear;
+			sceGxmDepthStencilSurfaceSetBackgroundDepth(&target->depthSurface, m_pendingDepthClear ? m_pendingDepthValue : 1.0f);
 			sceGxmDepthStencilSurfaceSetForceLoadMode(&target->depthSurface, load ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
 			depth = &target->depthSurface;
+			if(!load) m_stats.depthClearsAsBackground++;
 		}
+		m_pendingDepthClear = false;
 		if(!BeginScene(&m_colorSurface, depth, renderTarget, nullptr)) return false;
+		if(depth) m_stats.depthScenes++;
 		m_sceneWidth = color->width;
 		m_sceneHeight = color->height;
-		m_sceneDepth = target->depth;
+		m_sceneDepth = depth != nullptr;
 		m_sceneColor = target->color;
 		color->lastWrite = m_nextScene;
 		target->lastScene = m_nextScene;
@@ -1651,6 +1674,7 @@ namespace
 	void CGxmDevice::Present(bool waitVblank)
 	{
 		CALL_TIMER callTimer(this, CALL_Present);
+		FlushPendingDepthClear();
 		//The screen's scene ends here (an empty frame still shows the back buffer)
 		if(m_sceneOpen) EndScene();
 		DISPLAY_DATA data = {m_screen[m_back].memory.base, m_screenWidth, m_screenHeight, m_screenStride, waitVblank ? 1u : 0u};
@@ -1676,6 +1700,7 @@ namespace
 	void CGxmDevice::Finish()
 	{
 		uint64_t start = NowUs();
+		FlushPendingDepthClear();
 		if(m_sceneOpen) EndScene();
 		sceGxmFinish(m_context);
 		m_stats.finishUs += NowUs() - start;
@@ -1889,6 +1914,7 @@ namespace
 		if(!target) return;
 		if(m_bound == handle)
 		{
+			m_pendingDepthClear = false;
 			if(m_sceneOpen) EndScene();
 			m_bound = 0;
 			m_boundFirstScene = true;
@@ -1908,11 +1934,18 @@ namespace
 		if(handle && !GetTarget(handle)) return;
 		if(handle == m_bound)
 		{
-			if(m_sceneOpen) return; //drawing goes on in the open scene
+			if(m_sceneOpen)
+			{
+				//Drawing goes on in the open scene, unless depth comes into use: a scene with a depth surface
+				if(!loadDepth || m_boundLoadDepth) return;
+				EndScene();
+			}
+			if(!loadDepth) m_pendingDepthClear = false; //depth contents may be lost (Gpu.h)
 		}
-		else if(m_sceneOpen)
+		else
 		{
-			EndScene();
+			FlushPendingDepthClear();
+			if(m_sceneOpen) EndScene();
 		}
 		m_bound = handle;
 		m_boundLoadDepth = loadDepth;
@@ -1977,6 +2010,13 @@ namespace
 		if(m_bound == 0) return;
 		TARGET* target = GetTarget(m_bound);
 		if(!target || !target->depth) return;
+		if(!m_boundLoadDepth) return; //depth not in use (Gpu.h BindTarget)
+		if(!m_sceneOpen)
+		{
+			m_pendingDepthClear = true;
+			m_pendingDepthValue = depth;
+			return;
+		}
 		ClearQuad(0, false, depth);
 	}
 
