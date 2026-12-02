@@ -3405,7 +3405,9 @@ namespace
 	    "float4 main(float4 vColor : TEXCOORD0, float3 vTex : TEXCOORD1, float vFog : TEXCOORD2, float4 wpos : WPOS,\n"
 	    "	uniform sampler2D uTex, uniform float4 uTexXf, uniform float4 uMode, uniform float4 uFog, uniform float4 uAlpha, uniform float4 uScissor) : COLOR\n"
 	    "{\n"
+	    "#if SCISSOR\n"
 	    "	if((wpos.x < uScissor.x) || (wpos.y < uScissor.y) || (wpos.x >= uScissor.z) || (wpos.y >= uScissor.w)) discard;\n"
+	    "#endif\n"
 	    "	float4 t = tex2D(uTex, vTex.xy / vTex.z * uTexXf.xy + uTexXf.zw);\n"
 	    "	float3 rgb = vColor.rgb;\n"
 	    "	if(uMode.x > 1.5) rgb = t.rgb;\n"
@@ -3417,6 +3419,7 @@ namespace
 	    "	rgb = min(rgb, 1.0);\n"
 	    "	a = min(a, 1.0);\n"
 	    "	rgb = lerp(uFog.rgb, rgb, vFog);\n"
+	    "#if ALPHATEST\n"
 	    "	float fail = 0.0;\n"
 	    "	if(uAlpha.x > 0.5)\n"
 	    "	{\n"
@@ -3427,6 +3430,7 @@ namespace
 	    "		else fail = (abs(a - uAlpha.y) >= (0.5 / 255.0)) ? 0.0 : 1.0;\n"
 	    "	}\n"
 	    "	if(fail > 0.5) discard;\n"
+	    "#endif\n"
 	    "	if(uMode.x > 2.5) rgb = float3(1.0, 0.0, 0.0);\n"
 	    "	return float4(rgb, a);\n"
 	    "}\n";
@@ -4126,7 +4130,7 @@ bool CGSH_Hardware::BuildWorldProgram()
 		desc.glslVertex = g_worldVertexShader;
 		desc.glslFragment = g_worldFragmentShader;
 		desc.cgVertex = g_worldVertexCg;
-		desc.cgFragment = g_worldFragmentCg;
+		desc.cgFragment = WorldFragmentCg(3);
 		desc.attributes[0] = {"aP", Gpu::AttribFormat::F32, 4, static_cast<uint16>(offsetof(WORLD_GPU_VERTEX, p))};
 		desc.attributes[1] = {"aT", Gpu::AttribFormat::F32, 4, static_cast<uint16>(offsetof(WORLD_GPU_VERTEX, t))};
 		desc.attributes[2] = {"aC", Gpu::AttribFormat::F32, 4, static_cast<uint16>(offsetof(WORLD_GPU_VERTEX, c))};
@@ -4144,13 +4148,18 @@ bool CGSH_Hardware::BuildWorldProgram()
 		desc.samplers[0] = "uTex";
 		desc.samplerCount = 1;
 		std::string error;
-		m_worldProgram = Dev().CreateProgram(desc, error);
-		if(!m_worldProgram)
+		for(uint32 variant = 0; variant < 4; variant++)
 		{
-			std::fprintf(stderr, "GSH_Hardware: world program: %s\n", error.c_str());
-			m_worldProgramFailed = true;
-			return false;
+			desc.cgFragment = WorldFragmentCg(variant);
+			m_worldVariants[variant] = Dev().CreateProgram(desc, error);
+			if(!m_worldVariants[variant])
+			{
+				std::fprintf(stderr, "GSH_Hardware: world program: %s\n", error.c_str());
+				m_worldProgramFailed = true;
+				return false;
+			}
 		}
+		m_worldProgram = m_worldVariants[3];
 		return true;
 	}
 	GLuint vs = CompileShader(GL_VERTEX_SHADER, g_worldVertexShader);
@@ -4673,6 +4682,37 @@ void CGSH_Hardware::FlushWorld()
 	m_worldSlots = 0;
 }
 
+//The world/retained fragment Cg with its discards chosen (variant: bit 0 scissor test, bit 1 alpha test):
+//a shader that can discard turns the GPU's hidden surface removal off for its draws, used or not
+const char* CGSH_Hardware::WorldFragmentCg(uint32 variant)
+{
+	static std::string sources[4];
+	auto& source = sources[variant & 3];
+	if(source.empty())
+	{
+		source = std::string("#define SCISSOR ") + ((variant & 1) ? "1" : "0") + "\n#define ALPHATEST " + ((variant & 2) ? "1" : "0") + "\n" +
+		         g_worldFragmentCg;
+	}
+	return source.c_str();
+}
+
+//The variant a world/retained draw needs: the scissor tested in the shader unless the rectangle is whole
+//32x32 tiles or the whole target (GXM clips by tiles), the alpha test when there is one
+uint32 CGSH_Hardware::WorldVariant(const float alpha[4]) const
+{
+	const auto& d = m_drawState;
+	const auto& t = *m_currentTarget;
+	bool whole = (d.scissorX <= 0) && (d.scissorY <= 0) && (d.scissorX + d.scissorWidth >= static_cast<int32>(t.width)) &&
+	             (d.scissorY + d.scissorHeight >= static_cast<int32>(t.height));
+	auto aligned = [](int32 v, int32 limit) { return (v <= 0) || (v >= limit) || ((v & 31) == 0); };
+	bool tiles = aligned(d.scissorX, t.width) && aligned(d.scissorY, t.height) && aligned(d.scissorX + d.scissorWidth, t.width) &&
+	             aligned(d.scissorY + d.scissorHeight, t.height);
+	uint32 variant = 0;
+	if(d.scissor && !whole && !tiles) variant |= 1;
+	if(alpha[0] > 0.5f) variant |= 2;
+	return variant;
+}
+
 //The world fragment uniforms' values (uTexXf, uMode, uFog, uAlpha)
 void CGSH_Hardware::WorldFragmentValues(float texXf[4], float mode[4], float fog[4], float alpha[4])
 {
@@ -4729,7 +4769,9 @@ void CGSH_Hardware::FlushWorldDevice()
 	const auto& s = m_state;
 	const auto& target = *m_currentTarget;
 	auto& device = Dev();
-	Gpu::Program program = m_worldProgram;
+	float texXf[4], mode[4], fog[4], alpha[4];
+	WorldFragmentValues(texXf, mode, fog, alpha);
+	Gpu::Program program = m_worldVariants[WorldVariant(alpha)];
 	uint32 slots = g_worldUniformsUsed ? m_worldSlots : static_cast<uint32>(WORLD_SLOTS);
 	device.SetUniform(program, 0, m_worldMatrix, slots * 16);
 	device.SetUniform(program, 1, m_worldColorOffset, slots * 4);
@@ -4740,8 +4782,6 @@ void CGSH_Hardware::FlushWorldDevice()
 	device.SetUniform(program, 4, screen, 4);
 	const float z = static_cast<float>(32.0 / static_cast<double>(ZMaxForPsm(s.zpsm)));
 	device.SetUniform(program, 5, &z, 1);
-	float texXf[4], mode[4], fog[4], alpha[4];
-	WorldFragmentValues(texXf, mode, fog, alpha);
 	device.SetUniform(program, 6, texXf, 4);
 	device.SetUniform(program, 7, mode, 4);
 	device.SetUniform(program, 8, fog, 4);
@@ -4845,7 +4885,6 @@ bool CGSH_Hardware::BuildRetainedProgram()
 		desc.glslVertex = g_retainedVertexShader;
 		desc.glslFragment = g_worldFragmentShader;
 		desc.cgVertex = g_retainedVertexCg;
-		desc.cgFragment = g_worldFragmentCg;
 		desc.attributes[0] = {"aP", Gpu::AttribFormat::F32, 4, 0};
 		desc.attributes[1] = {"aT", Gpu::AttribFormat::F32, 4, 16};
 		desc.attributes[2] = {"aC", Gpu::AttribFormat::F32, 4, 32};
@@ -4862,13 +4901,18 @@ bool CGSH_Hardware::BuildRetainedProgram()
 		desc.samplers[0] = "uTex";
 		desc.samplerCount = 1;
 		std::string error;
-		m_retainedProgram = Dev().CreateProgram(desc, error);
-		if(!m_retainedProgram)
+		for(uint32 variant = 0; variant < 4; variant++)
 		{
-			std::fprintf(stderr, "GSH_Hardware: retained program: %s\n", error.c_str());
-			m_retainedProgramFailed = true;
-			return false;
+			desc.cgFragment = WorldFragmentCg(variant);
+			m_retainedVariants[variant] = Dev().CreateProgram(desc, error);
+			if(!m_retainedVariants[variant])
+			{
+				std::fprintf(stderr, "GSH_Hardware: retained program: %s\n", error.c_str());
+				m_retainedProgramFailed = true;
+				return false;
+			}
 		}
+		m_retainedProgram = m_retainedVariants[3];
 		return true;
 	}
 	GLuint vs = CompileShader(GL_VERTEX_SHADER, g_retainedVertexShader);
@@ -5079,6 +5123,7 @@ bool CGSH_Hardware::DrawRetainedWorld(const Re4Vu1::WORLD_BATCH& batch)
 		float texXf[4], mode[4], fog[4], alpha[4];
 		WorldFragmentValues(texXf, mode, fog, alpha);
 		auto& device = Dev();
+		m_retainedProgram = m_retainedVariants[WorldVariant(alpha)];
 		device.SetUniform(m_retainedProgram, 4, texXf, 4);
 		device.SetUniform(m_retainedProgram, 5, mode, 4);
 		device.SetUniform(m_retainedProgram, 6, fog, 4);
