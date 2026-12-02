@@ -154,7 +154,7 @@ std::string Gpu::GxmApiSelfTest()
 		gpu.SetTextureImage(resized, 16, 16, nullptr);
 		Target resizedTarget = gpu.CreateTarget(resized, true);
 		gpu.SetTextureImage(resized, 64, 32, nullptr);
-		gpu.BindTarget(resizedTarget, false);
+		gpu.BindTarget(resizedTarget, true);
 		View(64, 32);
 		gpu.ClearColor(Rgba(1, 1, 1, 1));
 		gpu.ClearDepth(0.5f);
@@ -175,7 +175,7 @@ std::string Gpu::GxmApiSelfTest()
 	Texture colorTexture = gpu.CreateTexture(64, 64, TextureFormat::Rgba8, nullptr);
 	Target target = gpu.CreateTarget(colorTexture, true);
 	test.CheckTrue("CreateTarget/TargetColor", target && (gpu.TargetColor(target) == colorTexture));
-	gpu.BindTarget(target, false);
+	gpu.BindTarget(target, true);
 	View(64, 64);
 	gpu.ClearColor(CLEAR);
 	gpu.ClearDepth(0.0f);
@@ -379,15 +379,46 @@ std::string Gpu::GxmApiSelfTest()
 		test.Check("BindTarget loadDepth: 0.58 vs stored 0.6 fails", pixel(target, 20, 4), Rgba(0, 255, 0, 255));
 		test.Check("BindTarget loadDepth: 0.62 passes", pixel(target, 28, 4), Rgba(255, 255, 255, 255));
 		test.Check("other target cleared", pixel(other, 3, 3), Rgba(9, 9, 9, 9));
-		//Without loadDepth the scene starts at the background depth (1.0)
+		//Without loadDepth the target has no depth in use (Gpu.h): a depth-tested draw just draws, and the stored
+		//depth is left as it was (no store)
 		gpu.BindTarget(other, false);
 		gpu.ClearColor(Rgba(9, 9, 9, 9));
 		gpu.BindTarget(target, false);
 		v.clear();
-		Quad(v, 32, 0, 40, 8, Rgba(255, 255, 255, 0x80), 0.9f);
+		Quad(v, 32, 0, 40, 8, Rgba(255, 255, 255, 0x80), 0.1f);
+		Quad(v, 16, 0, 24, 16, Rgba(0, 255, 255, 0x80), 0.1f); //depth write ignored: 0.6 stays stored here
 		draw(state, v);
-		test.Note("info BindTarget without loadDepth, 0.9 GEQUAL: %08X (%s)\n", pixel(target, 34, 4),
-		          (pixel(target, 34, 4) == CLEAR) ? "background depth 1.0" : "drawn");
+		test.Check("BindTarget without loadDepth: no depth test", pixel(target, 34, 4), Rgba(255, 255, 255, 255));
+		gpu.BindTarget(other, false);
+		gpu.ClearColor(Rgba(9, 9, 9, 9));
+		gpu.BindTarget(target, true);
+		v.clear();
+		Quad(v, 16, 0, 24, 16, Rgba(255, 0, 255, 0x80), 0.58f);
+		draw(state, v);
+		test.Check("depth stored before kept through a binding without loadDepth", pixel(target, 20, 4), Rgba(0, 255, 255, 255));
+		//ClearDepth before the scene's first draw: the scene starts at that depth (no load)
+		gpu.BindTarget(other, false);
+		gpu.ClearColor(Rgba(9, 9, 9, 9));
+		gpu.BindTarget(target, true);
+		gpu.ClearDepth(0.7f);
+		v.clear();
+		Quad(v, 40, 0, 48, 8, Rgba(255, 0, 0, 0x80), 0.65f);
+		Quad(v, 48, 0, 56, 8, Rgba(0, 0, 255, 0x80), 0.75f);
+		draw(state, v);
+		test.Check("ClearDepth first in a scene: 0.65 vs 0.7 fails", pixel(target, 44, 4), CLEAR);
+		test.Check("ClearDepth first in a scene: 0.75 passes", pixel(target, 52, 4), Rgba(0, 0, 255, 255));
+		//A ClearDepth with no draw after it, then another target: the cleared depth is stored all the same
+		gpu.BindTarget(target, true);
+		gpu.ClearDepth(0.3f);
+		gpu.BindTarget(other, false);
+		gpu.ClearColor(Rgba(9, 9, 9, 9));
+		gpu.BindTarget(target, true);
+		v.clear();
+		Quad(v, 56, 8, 60, 16, Rgba(255, 0, 0, 0x80), 0.25f);
+		Quad(v, 60, 8, 64, 16, Rgba(0, 0, 255, 0x80), 0.35f);
+		draw(state, v);
+		test.Check("ClearDepth alone, stored for the next binding: 0.25 vs 0.3 fails", pixel(target, 57, 12), CLEAR);
+		test.Check("ClearDepth alone, stored for the next binding: 0.35 passes", pixel(target, 61, 12), Rgba(0, 0, 255, 255));
 		//Depth test off, depth write: ignored as GL (no test, no write)
 		gpu.BindTarget(target, true);
 		gpu.DestroyTarget(other);
@@ -682,7 +713,7 @@ std::string Gpu::GxmApiSelfTest()
 		states[3].alphaTest.enabled = true;
 		states[3].alphaTest.func = Compare::Greater;
 		states[3].alphaTest.reference = 0.1f;
-		gpu.BindTarget(big, false);
+		gpu.BindTarget(big, true);
 		View(512, 512);
 		gpu.ClearColor(0);
 		gpu.ClearDepth(0);
@@ -833,8 +864,9 @@ std::string Gpu::GxmApiSelfTest()
 			bool depth, load;
 			uint8_t heap; //target memory: 0 LPDDR, 2 CDRAM
 			uint32_t height; //448: 512x448, RE4's frame
+			bool clear; //ClearDepth first in each scene (depth stored, not loaded)
 		};
-		const SCENE_CASE sceneCases[] = {{1, true, true, 0, 256}, {8, true, true, 0, 256}, {8, true, true, 2, 256}, {8, false, false, 2, 256}, {8, true, true, 2, 448}};
+		const SCENE_CASE sceneCases[] = {{8, true, false, 2, 448, false}, {8, true, true, 2, 448, false}, {8, true, true, 2, 448, true}, {8, true, true, 0, 448, false}, {8, false, false, 2, 448, false}};
 		uint32_t caseIndex = 0;
 		for(const auto& sc : sceneCases)
 		{
@@ -853,6 +885,7 @@ std::string Gpu::GxmApiSelfTest()
 				for(Target t : {a, b})
 				{
 					gpu.BindTarget(t, sc.load);
+					if(sc.clear) gpu.ClearDepth(0);
 					View(width, height);
 					std::vector<BATCH_VERTEX> v;
 					Quad(v, 0, 0, static_cast<float>(width), static_cast<float>(height), Rgba(n, 0, 0, 0x80));
@@ -862,8 +895,8 @@ std::string Gpu::GxmApiSelfTest()
 			gpu.BindTarget(0, false);
 			uint64_t submitted = NowUs();
 			gpu.Finish();
-			test.Note("info 80 scenes %ux%u (one render target object), scenesPerFrame %u, depth %d, loaded %d, %s: CPU %llu us, GPU done %llu us later\n", width, height, spf,
-			          sc.depth ? 1 : 0, sc.load ? 1 : 0, sc.heap ? "CDRAM" : "LPDDR",
+			test.Note("info 80 scenes %ux%u (one render target object), scenesPerFrame %u, depth target %d, bound with loadDepth %d, ClearDepth first %d, %s: CPU %llu us, GPU done %llu us later\n", width, height, spf,
+			          sc.depth ? 1 : 0, sc.load ? 1 : 0, sc.clear ? 1 : 0, sc.heap ? "CDRAM" : "LPDDR",
 			          static_cast<unsigned long long>(submitted - begin), static_cast<unsigned long long>(NowUs() - submitted));
 			gpu.DestroyTarget(a);
 			gpu.DestroyTarget(b);
@@ -880,7 +913,7 @@ std::string Gpu::GxmApiSelfTest()
 			for(int mode = 0; mode < 3; mode++)
 			{
 				gpu.m_copySubSurface = (mode == 1);
-				gpu.BindTarget(main, false);
+				gpu.BindTarget(main, true);
 				View(512, 448);
 				gpu.ClearColor(0);
 				gpu.ClearDepth(0);
