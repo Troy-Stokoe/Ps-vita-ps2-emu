@@ -735,7 +735,8 @@ private:
 	void SetWorldFragmentUniforms(GLint tex, GLint texXf, GLint mode, GLint fog, GLint alpha);
 	void TrimRetainedWorld();
 	void ReleaseRetainedWorld();
-	bool m_retainedRun = false; //W2: the retained program and streams are set up (EndRetainedRun undoes it)
+	bool m_retainedRun = false;
+	Gpu::PIPELINE m_retainedPipeline; //a run's pipeline (devices other than GL) //W2: the retained program and streams are set up (EndRetainedRun undoes it)
 	void EndRetainedRun();
 	// Alpha test as ApplyState set it (GL function, reference), for the shader
 	GLenum m_alphaTestFunc = GL_ALWAYS;
@@ -751,6 +752,7 @@ private:
 	{
 		GLuint texture = 0;
 		GLuint framebuffer = 0;
+		Gpu::Target gpuTarget = 0; //devices other than GL
 		// What it holds (alpha_clut_reuse): made at m_alphaEpoch 'epoch' (0: nothing)
 		uint64 epoch = 0;
 		uint64 sourceAlphaVersion = 0;
@@ -948,6 +950,16 @@ private:
 		return m_boundTex[(m_activeUnit == GL_TEXTURE1) ? 1 : 0];
 	}
 	GLuint NewTexture();
+	struct SCRATCH_TEXTURE
+	{
+		GLuint texture;
+		uint32 width, height;
+		uint64 frame; //released then
+	};
+	enum : uint32 { SCRATCH_AGE = 3 };
+	std::vector<SCRATCH_TEXTURE> m_scratchTextures;
+	GLuint AcquireScratchTexture(uint32 width, uint32 height, const void* pixels);
+	void ReleaseScratchTexture(GLuint texture, uint32 width, uint32 height);
 	std::unordered_map<GLuint, Gpu::SAMPLER> m_samplers;
 	GLenum m_blendEquation = GL_FUNC_ADD, m_blendSrc = GL_ONE, m_blendDst = GL_ZERO;
 	Gpu::CDevice& Dev();
