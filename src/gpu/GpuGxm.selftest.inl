@@ -974,6 +974,125 @@ std::string Gpu::GxmApiSelfTest()
 			gpu.DestroyTexture(mainColor);
 			gpu.DestroyTexture(feedback);
 		}
+		//Texture sampling, linear against swizzled: 100 full-target draws on 512x512 sampling a 256x256 texture
+		//rotated and minified (as world geometry samples)
+		{
+			Texture color = gpu.CreateTexture(512, 512, TextureFormat::Rgba8, nullptr);
+			Target t = gpu.CreateTarget(color, false);
+			std::vector<uint32_t> texels(256 * 256);
+			for(uint32_t n = 0; n < texels.size(); n++) texels[n] = n * 2654435761u;
+			for(int swizzled = 0; swizzled < 2; swizzled++)
+			{
+				for(int scale = 1; scale <= 4; scale *= 4)
+				{
+					Texture texture = gpu.CreateTexture(256, 256, TextureFormat::Rgba8, texels.data());
+					DRAW_STATE state;
+					state.textured = true;
+					state.texture = texture;
+					state.sampler.wrapS = state.sampler.wrapT = Wrap::Repeat;
+					state.blend.enabled = true; //every layer shaded (opaque layers are hidden-surface removed)
+					state.blend.colorSrc = BlendFactor::SrcAlpha;
+					state.blend.colorDst = BlendFactor::OneMinusSrcAlpha;
+					if(swizzled) gpu.ForceSwizzled(texture);
+					gpu.BindTarget(t, false);
+					View(512, 512);
+					gpu.Finish();
+					uint64_t begin = NowUs();
+					for(uint32_t n = 0; n < 100; n++)
+					{
+						//A quad whose texture coordinates are rotated 30 degrees and scaled (2: one texel a pixel; 8: minified 4x)
+						float c = 0.866f * scale * 2, s = 0.5f * scale * 2;
+						std::vector<BATCH_VERTEX> v;
+						Quad(v, 0, 0, 512, 512, Rgba(0x80, 0x80, 0x80, 0x80));
+						for(auto& vertex : v)
+						{
+							float u = (vertex.x + 1) / 2, w = (vertex.y + 1) / 2;
+							vertex.s = u * c - w * s + n * 0.01f;
+							vertex.t = u * s + w * c;
+						}
+						draw(state, v);
+					}
+					gpu.BindTarget(0, false);
+					uint64_t submitted = NowUs();
+					gpu.Finish();
+					test.Note("info 100 draws 512x512 sampling 256x256 %s, %s: GPU %.2f ms in all\n", swizzled ? "swizzled" : "linear",
+					          (scale == 1) ? "about one texel a pixel" : "minified 4x", (NowUs() - begin) / 1000.0);
+					(void)submitted;
+					gpu.DestroyTexture(texture);
+				}
+			}
+			//Shader precision: the same modulate (texture * color * 2, saturated, alpha blended) in float and in half
+			const char* vertexCg =
+			    "void main(float2 aPosition, float2 aTex, float4 aColor, out float4 oPosition : POSITION, out float2 vTex : TEXCOORD0, out float4 vColor : TEXCOORD1)\n"
+			    "{\n"
+			    "	oPosition = float4(aPosition, 0.5, 1.0);\n"
+			    "	vTex = aTex;\n"
+			    "	vColor = aColor;\n"
+			    "}\n";
+			const char* fragments[] = {
+			    "float4 main(float2 vTex : TEXCOORD0, float4 vColor : TEXCOORD1, uniform sampler2D uTex) : COLOR\n"
+			    "{\n"
+			    "	float4 t = tex2D(uTex, vTex);\n"
+			    "	return float4(min(t.rgb * vColor.rgb * 2.0, 1.0), min(vColor.a * 2.0, 1.0));\n"
+			    "}\n",
+			    "half4 main(half2 vTex : TEXCOORD0, half4 vColor : TEXCOORD1, uniform sampler2D uTex) : COLOR\n"
+			    "{\n"
+			    "	half4 t = (half4)tex2D(uTex, vTex);\n"
+			    "	return half4(min(t.rgb * vColor.rgb * 2.0h, 1.0h), min(vColor.a * 2.0h, 1.0h));\n"
+			    "}\n"};
+			Texture texture = gpu.CreateTexture(256, 256, TextureFormat::Rgba8, texels.data());
+			for(int precision = 0; precision < 2; precision++)
+			{
+				PROGRAM_DESC desc;
+				desc.name = precision ? "half" : "float";
+				desc.cgVertex = vertexCg;
+				desc.cgFragment = fragments[precision];
+				desc.attributes[0] = {"aPosition", AttribFormat::F32, 2, 0};
+				desc.attributes[1] = {"aTex", AttribFormat::F32, 2, 8};
+				desc.attributes[2] = {"aColor", AttribFormat::U8N, 4, 16};
+				desc.attributeCount = 3;
+				desc.stride = 20;
+				desc.samplers[0] = "uTex";
+				desc.samplerCount = 1;
+				Program program = gpu.CreateProgram(desc, error);
+				if(!program)
+				{
+					test.Note("info %s program: %s\n", desc.name, error.c_str());
+					continue;
+				}
+				struct V
+				{
+					float x, y, s, t;
+					uint32_t color;
+				};
+				const uint32_t c = Rgba(0x80, 0x80, 0x80, 0x40);
+				V quad[6] = {{-1, -1, 0, 0, c}, {1, -1, 1.7f, 1, c}, {-1, 1, -1, 1.7f, c}, {1, -1, 1.7f, 1, c}, {1, 1, 0.7f, 2.7f, c}, {-1, 1, -1, 1.7f, c}};
+				PIPELINE pipeline;
+				pipeline.blend.enabled = true;
+				pipeline.blend.colorSrc = BlendFactor::SrcAlpha;
+				pipeline.blend.colorDst = BlendFactor::OneMinusSrcAlpha;
+				pipeline.textures[0] = texture;
+				pipeline.samplers[0].wrapS = pipeline.samplers[0].wrapT = Wrap::Repeat;
+				gpu.BindTarget(t, false);
+				View(512, 512);
+				gpu.Finish();
+				uint64_t begin = NowUs();
+				for(uint32_t n = 0; n < 100; n++)
+				{
+					VERTICES pv;
+					pv.cpu = quad;
+					pv.count = 6;
+					gpu.Draw(program, pipeline, Primitive::Triangles, pv);
+				}
+				gpu.BindTarget(0, false);
+				gpu.Finish();
+				test.Note("info 100 blended draws 512x512, modulate shader in %s: GPU %.2f ms in all\n", desc.name, (NowUs() - begin) / 1000.0);
+				gpu.DestroyProgram(program);
+			}
+			gpu.DestroyTexture(texture);
+			gpu.DestroyTarget(t);
+			gpu.DestroyTexture(color);
+		}
 		test.Note("info render target refused: %08X with %u scenes a frame\n", gpu.m_firstRenderTargetError, gpu.m_refusedScenesPerFrame);
 		gpu.m_scenesPerFrame = 8;
 		gpu.m_targetHeap = 2;
