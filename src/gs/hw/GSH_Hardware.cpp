@@ -469,6 +469,8 @@ void CGSH_Hardware::ReleaseImpl()
 			owned.reset();
 		}
 	} releaseDevice{m_ownedDevice};
+	for(const auto& scratch : m_scratchTextures) Dev().DestroyTexture(scratch.texture);
+	m_scratchTextures.clear();
 	if(!m_gpuInitialized) return;
 	m_gpuInitialized = false;
 	FlushBatch();
@@ -484,7 +486,7 @@ void CGSH_Hardware::ReleaseImpl()
 	// The GPU idle before the deletes: twice (R21w, R30b) the Vita crashed inside glDeleteTextures
 	// here at session end, with vitaGL's garbage collector thread freeing deleted objects alongside
 	// (a mitigation; not shown to be the cause)
-	glFinish();
+	Dev().Finish();
 	for(auto& target : m_targets)
 	{
 		DeleteTarget(*target);
@@ -505,6 +507,7 @@ void CGSH_Hardware::ReleaseImpl()
 		for(auto& entry : ring)
 		{
 			glDeleteFramebuffers(1, &entry.framebuffer);
+			if(entry.gpuTarget) Dev().DestroyTarget(entry.gpuTarget);
 			Dev().DestroyTexture(entry.texture);
 		}
 	}
@@ -628,14 +631,14 @@ void CGSH_Hardware::DeleteTarget(TARGET& target)
 	}
 	if(m_currentTarget == &target) m_currentTarget = nullptr;
 	if(m_lastDisplayedTarget == &target) m_lastDisplayedTarget = nullptr;
-	if(g_targetPool && g_targetPoolLru && target.framebuffer && target.colorTexture && target.depthBuffer && (m_targetPool.size() >= TARGET_POOL_SIZE))
+	if(g_targetPool && g_targetPoolLru && target.gpuTarget && target.colorTexture && (m_targetPool.size() >= TARGET_POOL_SIZE))
 	{
 		//target_pool_lru: room for this one, the oldest goes (entries are in release order)
 		DeletePooledTarget(m_targetPool.front());
 		m_targetPool.erase(m_targetPool.begin());
 		g_targetPoolEvictions++;
 	}
-	if(g_targetPool && target.framebuffer && target.colorTexture && target.depthBuffer && (m_targetPool.size() < TARGET_POOL_SIZE))
+	if(g_targetPool && target.gpuTarget && target.colorTexture && (m_targetPool.size() < TARGET_POOL_SIZE))
 	{
 		//W1: keep the GL objects for the next target of this size (a new one costs ~19 ms on the Vita)
 		m_targetPool.push_back({target.width, target.height, target.framebuffer, target.colorTexture, target.depthBuffer, m_frameNumber, target.gpuTarget});
@@ -1492,7 +1495,9 @@ void CGSH_Hardware::AllocateTargetGl(TARGET& target)
 		//target_pool_lru: only objects released a few frames ago (the GPU is done with them; writing
 		//a texture still in use makes vitaGL copy all of it). The pool is in release order: the
 		//first match is the oldest.
-		if(g_targetPoolLru && (m_frameNumber - it->releasedFrame < g_targetPoolMinAge)) continue;
+		//GXM: a pooled target is reused at once (GPU work on it stays ordered; no vitaGL copy to avoid)
+		bool gl = Dev().GetBackend() == Gpu::Backend::Gl;
+		if(gl && g_targetPoolLru && (m_frameNumber - it->releasedFrame < g_targetPoolMinAge)) continue;
 		target.framebuffer = it->framebuffer;
 		target.colorTexture = it->colorTexture;
 		target.depthBuffer = it->depthBuffer;
@@ -1753,12 +1758,7 @@ void CGSH_Hardware::UploadTarget(TARGET& target, uint32 x0, uint32 y0, uint32 wi
 			}
 			uint32 block[64];
 			std::fill(block, block + 64, pixel);
-			GLuint scratch = 0;
-			scratch = NewTexture();
-			BindTex(scratch);
-			TexParam(GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-			TexParam(GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-			Dev().SetTextureImage(CurrentTex(), 8, 8, block);
+			GLuint scratch = AcquireScratchTexture(8, 8, block);
 			auto vertex = [&](uint32 px, uint32 py) {
 				BATCH_VERTEX v = {};
 				v.x = static_cast<float>(px) / static_cast<float>(target.width) * 2.0f - 1.0f;
@@ -1772,7 +1772,7 @@ void CGSH_Hardware::UploadTarget(TARGET& target, uint32 x0, uint32 y0, uint32 wi
 			auto tl = vertex(x0, y0), tr = vertex(x0 + width, y0), bl = vertex(x0, y0 + height), br = vertex(x0 + width, y0 + height);
 			std::vector<BATCH_VERTEX> quad = {tl, tr, bl, tr, br, bl};
 			DrawCopyQuads(scratch, target.gpuTarget, target.width, target.height, quad);
-			Dev().DestroyTexture(scratch);
+			ReleaseScratchTexture(scratch, 8, 8);
 			g_solidUploads++;
 			g_solidUploadPixels += width * height;
 			m_depthSceneValid = false;
@@ -1800,12 +1800,7 @@ void CGSH_Hardware::UploadTarget(TARGET& target, uint32 x0, uint32 y0, uint32 wi
 		// frames makes vitaGL copy the whole texture first (1 MB for a 512x512 target) to change
 		// a few rows. The scratch texture is deleted after the draw (vitaGL frees it when the GPU
 		// is done with it).
-		GLuint scratch = 0;
-		scratch = NewTexture();
-		BindTex(scratch);
-		TexParam(GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-		TexParam(GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-		Dev().SetTextureImage(CurrentTex(), width, height, pixels);
+		GLuint scratch = AcquireScratchTexture(width, height, pixels);
 		auto vertex = [&](uint32 px, uint32 py) {
 			BATCH_VERTEX v = {};
 			v.x = static_cast<float>(px) / static_cast<float>(target.width) * 2.0f - 1.0f;
@@ -1819,7 +1814,7 @@ void CGSH_Hardware::UploadTarget(TARGET& target, uint32 x0, uint32 y0, uint32 wi
 		auto tl = vertex(x0, y0), tr = vertex(x0 + width, y0), bl = vertex(x0, y0 + height), br = vertex(x0 + width, y0 + height);
 		std::vector<BATCH_VERTEX> quad = {tl, tr, bl, tr, br, bl};
 		DrawCopyQuads(scratch, target.gpuTarget, target.width, target.height, quad);
-		Dev().DestroyTexture(scratch);
+		ReleaseScratchTexture(scratch, width, height);
 		g_gpuUploads++;
 	}
 	else
@@ -1864,7 +1859,8 @@ void CGSH_Hardware::SyncForReadback()
 	// Resident Evil 4's 0x310000 target read right after its clear gave zeros in a 512x1 read
 	// (and correct pixels in a full read just after). Wait for the GPU first.
 #ifdef __vita__
-	if(g_readbackFinish) Dev().Finish();
+	//GXM: ReadPixels waits for the target's own scenes, a whole-GPU wait is not needed
+	if(g_readbackFinish && (Dev().GetBackend() == Gpu::Backend::Gl)) Dev().Finish();
 #endif
 }
 
@@ -2096,7 +2092,7 @@ void CGSH_Hardware::DownloadTarget(TARGET& target, uint32 rowBegin, uint32 rowEn
 		// Learning reads what the GPU stores once it has finished (on the Vita a read-back of a
 		// target drawn before the last one rendered to can come before the GPU is done: all zeros)
 #ifdef __vita__
-		if(learn) Dev().Finish();
+		if(learn && (Dev().GetBackend() == Gpu::Backend::Gl)) Dev().Finish();
 #endif
 		ReadTargetPixels(target, x0, y0, width, height, pixels);
 		if(learn)
@@ -2979,6 +2975,23 @@ namespace
 	    "}\n";
 	// Target alpha is stored doubled (GS 0x80 -> 255): GS alpha = (stored + 1) / 2.
 	// uMode: 0 PSMT8H (index = alpha), 1 PSMT4HL (low nibble), 2 PSMT4HH (high nibble).
+	// The alpha CLUT pass in Cg (native GXM): the same arithmetic as the GLSL
+	const char* g_alphaClutVertexCg =
+	    "void main(float4 aPosition, float2 aTexCoord, out float4 oPos : POSITION, out float2 vTexCoord : TEXCOORD0)\n"
+	    "{\n"
+	    "	oPos = aPosition;\n"
+	    "	vTexCoord = aTexCoord;\n"
+	    "}\n";
+	const char* g_alphaClutFragmentCg =
+	    "float4 main(float2 vTexCoord : TEXCOORD0, uniform sampler2D uSource, uniform sampler2D uClut, uniform float uMode) : COLOR\n"
+	    "{\n"
+	    "	float stored = floor(tex2D(uSource, vTexCoord).a * 255.0 + 0.5);\n"
+	    "	float alpha = floor((stored + 1.0) * 0.5);\n"
+	    "	float index = alpha;\n"
+	    "	if(uMode > 1.5) index = floor(alpha / 16.0);\n"
+	    "	else if(uMode > 0.5) index = alpha - floor(alpha / 16.0) * 16.0;\n"
+	    "	return tex2D(uClut, float2((index + 0.5) / 256.0, 0.5));\n"
+	    "}\n";
 	const char* g_alphaClutFragmentShader =
 	    "uniform sampler2D uSource;\n"
 	    "uniform sampler2D uClut;\n"
@@ -3039,6 +3052,36 @@ bool CGSH_Hardware::BindAlphaClutTexture()
 	}
 	// Alpha not drawn by the GPU: GS memory is current, the usual decode (cached) is cheaper.
 	if(!source || !source->alphaDirty) return false;
+	bool device = Dev().GetBackend() != Gpu::Backend::Gl;
+	if(!m_alphaClutProgram && device)
+	{
+		if(m_alphaClutFailed) return false;
+		Gpu::PROGRAM_DESC desc;
+		desc.name = "alpha clut";
+		desc.glslVertex = g_alphaClutVertexShader;
+		desc.glslFragment = g_alphaClutFragmentShader;
+		desc.cgVertex = g_alphaClutVertexCg;
+		desc.cgFragment = g_alphaClutFragmentCg;
+		desc.attributes[0] = {"aPosition", Gpu::AttribFormat::F32, 4, 0};
+		desc.attributes[1] = {"aTexCoord", Gpu::AttribFormat::F32, 2, 16};
+		desc.attributeCount = 2;
+		desc.stride = 24;
+		desc.uniforms[0] = "uMode";
+		desc.uniformSizes[0] = 1;
+		desc.uniformCount = 1;
+		desc.samplers[0] = "uSource";
+		desc.samplers[1] = "uClut";
+		desc.samplerCount = 2;
+		std::string error;
+		m_alphaClutProgram = Dev().CreateProgram(desc, error);
+		if(!m_alphaClutProgram)
+		{
+			std::fprintf(stderr, "GSH_Hardware: alpha CLUT program: %s\n", error.c_str());
+			m_alphaClutFailed = true;
+			return false;
+		}
+		m_alphaClutTexture = NewTexture();
+	}
 	if(!m_alphaClutProgram)
 	{
 		if(m_alphaClutFailed) return false;
@@ -3159,6 +3202,7 @@ bool CGSH_Hardware::BindAlphaClutTexture()
 		entry.texture = NewTexture();
 		BindTex(entry.texture);
 		Dev().SetTextureImage(CurrentTex(), width, height, nullptr);
+		if(device) entry.gpuTarget = Dev().CreateTarget(entry.texture, false);
 		glGenFramebuffers(1, &entry.framebuffer);
 		glBindFramebuffer(GL_FRAMEBUFFER, entry.framebuffer);
 		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, entry.texture, 0);
@@ -3178,6 +3222,24 @@ bool CGSH_Hardware::BindAlphaClutTexture()
 	const float vertices[6][6] = {
 	    {-1, -1, 0, 1, s0, t0}, {1, -1, 0, 1, s1, t0}, {-1, 1, 0, 1, s0, t1},
 	    {1, -1, 0, 1, s1, t0}, {1, 1, 0, 1, s1, t1}, {-1, 1, 0, 1, s0, t1}};
+	if(device)
+	{
+		auto& d = Dev();
+		EndRetainedRun();
+		d.BindTarget(entry.gpuTarget, false);
+		d.Viewport(0, 0, width, height);
+		const float modeValue = static_cast<float>(mode);
+		d.SetUniform(m_alphaClutProgram, 0, &modeValue, 1);
+		Gpu::PIPELINE pipeline; //no depth, no blending, every channel
+		pipeline.textures[0] = source->colorTexture;
+		pipeline.textures[1] = m_alphaClutTexture;
+		Gpu::VERTICES quad;
+		quad.cpu = vertices;
+		quad.count = 6;
+		d.Draw(m_alphaClutProgram, pipeline, Gpu::Primitive::Triangles, quad);
+	}
+	else
+	{
 	glBindFramebuffer(GL_FRAMEBUFFER, entry.framebuffer);
 	glViewport(0, 0, width, height);
 	glDisable(GL_SCISSOR_TEST);
@@ -3212,6 +3274,7 @@ bool CGSH_Hardware::BindAlphaClutTexture()
 	ActiveUnit(GL_TEXTURE1);
 	BindTex(0);
 	ActiveUnit(GL_TEXTURE0);
+	}
 	m_depthSceneValid = false;
 	m_stateApplied = false;
 	m_stats.alphaClutPasses++;
@@ -6288,6 +6351,42 @@ void CGSH_Hardware::BindTex(GLuint texture)
 	glBindTexture(GL_TEXTURE_2D, texture);
 	m_boundTex[(m_activeUnit == GL_TEXTURE1) ? 1 : 0] = texture;
 	if(m_activeUnit == GL_TEXTURE0) m_unit0Texture = texture;
+}
+
+//Upload sources drawn into targets: GL makes and deletes one each time (vitaGL frees it once the GPU is done);
+//other devices reuse them by size once SCRATCH_AGE frames have passed (the GPU done reading them)
+GLuint CGSH_Hardware::AcquireScratchTexture(uint32 width, uint32 height, const void* pixels)
+{
+	GLuint texture = 0;
+	if(Dev().GetBackend() != Gpu::Backend::Gl)
+	{
+		uint64 frame = Dev().FrameNumber();
+		for(auto it = m_scratchTextures.begin(); it != m_scratchTextures.end(); ++it)
+		{
+			if((it->width != width) || (it->height != height) || (frame - it->frame < SCRATCH_AGE)) continue;
+			texture = it->texture;
+			m_scratchTextures.erase(it);
+			Dev().UpdateTexture(texture, 0, 0, width, height, pixels, 0);
+			BindTex(texture);
+			return texture;
+		}
+	}
+	texture = NewTexture();
+	BindTex(texture);
+	TexParam(GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	TexParam(GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	Dev().SetTextureImage(CurrentTex(), width, height, pixels);
+	return texture;
+}
+
+void CGSH_Hardware::ReleaseScratchTexture(GLuint texture, uint32 width, uint32 height)
+{
+	if((Dev().GetBackend() == Gpu::Backend::Gl) || (m_scratchTextures.size() >= 32))
+	{
+		Dev().DestroyTexture(texture);
+		return;
+	}
+	m_scratchTextures.push_back({texture, width, height, Dev().FrameNumber()});
 }
 
 //A new texture from the device (nearest, clamped), the binding left as it was
