@@ -68,6 +68,34 @@ namespace
 		if(size) std::memcpy(d, s, size);
 	}
 
+	//Copies out of uncached GPU memory: 128 bytes a vldm/vstm (much faster than memcpy's loads there)
+	void CopyFromGpu(void* destination, const void* source, uint32_t size)
+	{
+		auto* d = static_cast<uint8_t*>(destination);
+		auto* s = static_cast<const uint8_t*>(source);
+		uint32_t blocks = size / 128;
+		for(uint32_t i = 0; i < blocks; i++)
+		{
+			asm volatile("vldm %[s]!, {d0-d15}\n\tvstm %[d]!, {d0-d15}\n\t"
+			             : [s] "+r"(s), [d] "+r"(d)
+			             :
+			             : "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15", "memory");
+		}
+		if(size % 128) std::memcpy(d, s, size % 128);
+	}
+
+	//Rows into GPU memory: one copy when both sides are contiguous
+	void CopyRows(uint8_t* destination, uint32_t destinationStride, const void* source, uint32_t sourceStride, uint32_t rowBytes, uint32_t rows)
+	{
+		if((destinationStride == rowBytes) && (sourceStride == rowBytes))
+		{
+			CopyToGpu(destination, source, rowBytes * rows);
+			return;
+		}
+		for(uint32_t row = 0; row < rows; row++)
+			CopyToGpu(destination + row * destinationStride, static_cast<const uint8_t*>(source) + row * sourceStride, rowBytes);
+	}
+
 	uint64_t NowUs()
 	{
 		return sceKernelGetProcessTimeWide();
@@ -102,6 +130,7 @@ namespace
 		int32_t chunk = -1;
 		uint32_t offset = 0, size = 0;
 		uint8_t* cpu = nullptr;
+		uint8_t heap = 0; //CGxmDevice::m_heaps index
 		explicit operator bool() const
 		{
 			return cpu != nullptr;
@@ -111,6 +140,15 @@ namespace
 	class CHeap
 	{
 	public:
+		void Init(Gxm::MemKind kind, uint8_t index)
+		{
+			m_kind = kind;
+			m_index = index;
+		}
+		SceUID Uid(int32_t chunk) const
+		{
+			return m_chunks[chunk].memory.uid;
+		}
 		ALLOCATION Alloc(uint32_t size, uint32_t alignment)
 		{
 			size = AlignUp(std::max<uint32_t>(size, 1), 16);
@@ -135,6 +173,7 @@ namespace
 						allocation.offset = start;
 						allocation.size = size;
 						allocation.cpu = static_cast<uint8_t*>(chunk.memory.base) + start;
+						allocation.heap = m_index;
 						m_used += size;
 						return allocation;
 					}
@@ -142,7 +181,7 @@ namespace
 				if(pass == 1) break;
 				//A new chunk (a large allocation gets its own)
 				CHUNK chunk;
-				chunk.memory = Gxm::Alloc(Gxm::MemKind::Lpddr, std::max(HEAP_CHUNK_SIZE, AlignUp(size + alignment, 4096)));
+				chunk.memory = Gxm::Alloc(m_kind, std::max(HEAP_CHUNK_SIZE, AlignUp(size + alignment, 4096)));
 				if(!chunk.memory) return ALLOCATION();
 				chunk.free[0] = chunk.memory.size;
 				m_total += chunk.memory.size;
@@ -182,7 +221,7 @@ namespace
 
 		void Term()
 		{
-			for(auto& chunk : m_chunks) Gxm::Free(chunk.memory, Gxm::MemKind::Lpddr);
+			for(auto& chunk : m_chunks) Gxm::Free(chunk.memory, m_kind);
 			m_chunks.clear();
 			m_total = m_used = 0;
 		}
@@ -194,6 +233,8 @@ namespace
 			std::map<uint32_t, uint32_t> free;
 		};
 		std::vector<CHUNK> m_chunks;
+		Gxm::MemKind m_kind = Gxm::MemKind::Lpddr;
+		uint8_t m_index = 0;
 		uint64_t m_total = 0, m_used = 0;
 	};
 
@@ -526,10 +567,76 @@ namespace
 		uint64_t FreeGpuMemory() const override;
 
 		std::string Diagnostics() const;
+		//Costs since the last profile line (gxm_profile_on.txt next to the shader cache folder: gxm_profile.txt every 120 frames)
+		struct STATS
+		{
+			uint64_t waitUs = 0, waits = 0, readUs = 0, readBytes = 0, reads = 0;
+			uint64_t uploadUs = 0, uploadBytes = 0, updates = 0, setImages = 0, orphans = 0, textures = 0;
+			uint64_t allocUs = 0, allocs = 0, renderTargetUs = 0, renderTargets = 0, targets = 0;
+			uint64_t finishUs = 0, finishes = 0, copyBytes = 0, scenes = 0;
+			uint64_t beginUs = 0, endUs = 0, drawPrepareUs = 0, drawUniformUs = 0, drawIssueUs = 0, uniformBytes = 0;
+		};
+		STATS m_stats;
+		enum CALL
+		{
+			CALL_CreateTexture,
+			CALL_SetTextureImage,
+			CALL_UpdateTexture,
+			CALL_DestroyTexture,
+			CALL_TextureData,
+			CALL_CreateTarget,
+			CALL_DestroyTarget,
+			CALL_BindTarget,
+			CALL_ClearColor,
+			CALL_ClearDepth,
+			CALL_CopyTargetToTexture,
+			CALL_ReadPixels,
+			CALL_SyncTarget,
+			CALL_CreateBuffer,
+			CALL_MapBuffer,
+			CALL_DestroyBuffer,
+			CALL_AllocTransient,
+			CALL_DrawBatch,
+			CALL_Draw,
+			CALL_SetUniform,
+			CALL_Present,
+			CALL_COUNT
+		};
+		uint64_t m_callUs[CALL_COUNT] = {}, m_calls[CALL_COUNT] = {};
+		//Time in a public call (profile on only; nested calls count in both)
+		struct CALL_TIMER
+		{
+			CGxmDevice* device;
+			uint32_t call;
+			uint64_t start;
+			CALL_TIMER(CGxmDevice* d, uint32_t c)
+			    : device(d->m_profileFile ? d : nullptr)
+			    , call(c)
+			    , start(d->m_profileFile ? NowUs() : 0)
+			{
+			}
+			~CALL_TIMER()
+			{
+				if(!device) return;
+				device->m_callUs[call] += NowUs() - start;
+				device->m_calls[call]++;
+			}
+		};
+		FILE* m_profileFile = nullptr;
+		uint64_t m_profileStart = 0;
+		void WriteProfile();
 		//Self test: scissors by region clip only (true) or with the discard variant where not tile aligned (false)
 		bool m_regionClipExact = false;
 		uint32_t m_errors = 0;
 		//Self test: DrawBatch time by stage (geometry and scene, programs and state, texture and uniforms, draws)
+		//Where target colors and depth buffers live: 0 uncached LPDDR, 1 cached LPDDR (read-backs synced by
+		//sceKernelSyncVMDomain: correct, but a 1 MB read took 17.6 ms, 5.6 uncached), 2 CDRAM (the GPU's fast memory)
+		uint8_t m_targetHeap = 2;
+		//Where textures live (same numbering; CDRAM: GPU reads off the LPDDR bus the CPU uses)
+		uint8_t m_textureHeap = 0; //CDRAM measured no faster in RE4 (3.95 against 4.12 fps): CDRAM kept for targets
+		//scenesPerFrame of render target objects (a scene more than these in flight on one waits for the GPU)
+		uint32_t m_scenesPerFrame = 8; //16 refused (805B0003)
+		uint32_t m_firstRenderTargetError = 0, m_refusedScenesPerFrame = 0; //GXM refused a render target with this many scenes
 		bool m_profileOn = false;
 		//Self test: us a call of sceGxmSetFragmentProgram alternating between the cached batch programs (0 when fewer than 2)
 		double BenchFragmentSwitch()
@@ -568,6 +675,7 @@ namespace
 			SceGxmTexture desc;
 			SAMPLER descSampler;
 			bool descValid = false;
+			bool defined = false; //contents written (else nothing to keep when moved)
 		};
 		struct TARGET
 		{
@@ -637,7 +745,7 @@ namespace
 		{
 			return (static_cast<int32_t>(a - b) >= 0) ? a : b;
 		}
-		ALLOCATION HeapAlloc(uint32_t size, uint32_t alignment);
+		ALLOCATION HeapAlloc(uint32_t size, uint32_t alignment, uint8_t heap = 0);
 		uint8_t* DrawRingAlloc(uint32_t size, uint32_t alignment);
 		SceGxmRenderTarget* RenderTargetFor(uint32_t width, uint32_t height);
 
@@ -709,7 +817,22 @@ namespace
 		std::deque<uint32_t> m_frameFences;
 
 		//Memory
-		CHeap m_heap;
+		CHeap m_heaps[3]; //0: LPDDR uncached; 1: LPDDR cached (kept coherent with sceKernelSyncVMDomain); 2: CDRAM
+		uint64_t HeapFreeBytes() const
+		{
+			return m_heaps[0].FreeBytes() + m_heaps[1].FreeBytes() + m_heaps[2].FreeBytes();
+		}
+		void HeapFree(const ALLOCATION& allocation)
+		{
+			m_heaps[allocation.heap].Free(allocation);
+		}
+		//Cached memory and the GPU: CPU writes written back, stale lines dropped (no-op for uncached memory)
+		void SyncCpu(const ALLOCATION& allocation, uint32_t offset, uint32_t size)
+		{
+			if((allocation.heap != 1) || !size) return;
+			int result = sceKernelSyncVMDomain(m_heaps[1].Uid(allocation.chunk), allocation.cpu + offset, size);
+			if(result < 0) Fail("sceKernelSyncVMDomain", result);
+		}
 		RING m_frameRing, m_drawRing;
 		ALLOCATION m_sequence;
 		std::vector<std::pair<uint32_t, ALLOCATION>> m_deferred;
@@ -798,12 +921,42 @@ namespace
 		}
 	}
 
+	void CGxmDevice::WriteProfile()
+	{
+		uint64_t now = NowUs();
+		double frames = 120.0;
+		auto ms = [&](uint64_t us) { return static_cast<double>(us) / 1000.0 / frames; };
+		auto per = [&](uint64_t count) { return static_cast<double>(count) / frames; };
+		const auto& s = m_stats;
+		std::fprintf(m_profileFile,
+		             "frame %llu (%.1f ms a frame), per frame: wait %.2f ms (%.1f), read %.2f ms (%.1f, %.0f KB), upload %.2f ms (%.0f KB; update %.1f, setImage %.1f, "
+		             "orphan %.1f, create %.1f), alloc %.2f ms (%.1f), render targets %.2f ms (%.2f), targets %.2f, finish %.2f ms (%.2f), client copies %.0f KB, "
+		             "scenes %.1f, heap free %llu KB\n",
+		             static_cast<unsigned long long>(m_frame), ms(now - m_profileStart), ms(s.waitUs), per(s.waits), ms(s.readUs), per(s.reads),
+		             per(s.readBytes) / 1024, ms(s.uploadUs), per(s.uploadBytes) / 1024, per(s.updates), per(s.setImages), per(s.orphans), per(s.textures),
+		             ms(s.allocUs), per(s.allocs), ms(s.renderTargetUs), per(s.renderTargets), per(s.targets), ms(s.finishUs), per(s.finishes),
+		             per(s.copyBytes) / 1024, per(m_scenes - s.scenes), static_cast<unsigned long long>(HeapFreeBytes() / 1024));
+		std::fprintf(m_profileFile, "  scenes: begin %.2f ms, end %.2f ms; Draw: geometry %.2f ms, uniforms %.2f ms (%.0f KB), issue %.2f ms\n", ms(s.beginUs), ms(s.endUs),
+		             ms(s.drawPrepareUs), ms(s.drawUniformUs), per(s.uniformBytes) / 1024, ms(s.drawIssueUs));
+		static const char* callNames[] = {"CreateTexture", "SetTextureImage", "UpdateTexture", "DestroyTexture", "TextureData", "CreateTarget", "DestroyTarget", "BindTarget", "ClearColor", "ClearDepth", "CopyTargetToTexture", "ReadPixels", "SyncTarget", "CreateBuffer", "MapBuffer", "DestroyBuffer", "AllocTransient", "DrawBatch", "Draw", "SetUniform", "Present"};
+		std::fprintf(m_profileFile, "  calls, ms a frame (count):");
+		for(uint32_t n = 0; n < CALL_COUNT; n++)
+			if(m_calls[n]) std::fprintf(m_profileFile, " %s %.2f (%.1f)", callNames[n], ms(m_callUs[n]), per(m_calls[n]));
+		std::fprintf(m_profileFile, "\n");
+		std::memset(m_callUs, 0, sizeof(m_callUs));
+		std::memset(m_calls, 0, sizeof(m_calls));
+		std::fflush(m_profileFile);
+		m_stats = STATS();
+		m_stats.scenes = m_scenes;
+		m_profileStart = now;
+	}
+
 	std::string CGxmDevice::Diagnostics() const
 	{
 		char text[320];
 		std::snprintf(text, sizeof(text), "errors %u%s%s, shaders compiled %u, from cache %u, scenes %u, frames %llu, heap free %llu KB\n", m_errors,
 		              m_firstError.empty() ? "" : " (first: ", m_firstError.empty() ? "" : (m_firstError + ")").c_str(), m_compiled, m_cacheLoaded, m_scenes,
-		              static_cast<unsigned long long>(m_frame), static_cast<unsigned long long>(m_heap.FreeBytes() / 1024));
+		              static_cast<unsigned long long>(m_frame), static_cast<unsigned long long>(HeapFreeBytes() / 1024));
 		return text;
 	}
 
@@ -825,10 +978,19 @@ namespace
 		m_nextScene = 1;
 		m_lastSubmitted = 0;
 		sceIoMkdir(g_cacheDir.c_str(), 0777);
+		{
+			std::string data = g_cacheDir.substr(0, g_cacheDir.find_last_of('/'));
+			SceIoStat stat;
+			if(sceIoGetstat((data + "/gxm_profile_on.txt").c_str(), &stat) >= 0) m_profileFile = std::fopen((data + "/gxm_profile.txt").c_str(), "w");
+			m_profileStart = NowUs();
+		}
 
 		m_frameRing.memory = Gxm::Alloc(Gxm::MemKind::Lpddr, FRAME_RING_SIZE);
 		m_drawRing.memory = Gxm::Alloc(Gxm::MemKind::Lpddr, DRAW_RING_SIZE);
-		m_sequence = m_heap.Alloc(SEQUENCE_COUNT * 2, 16);
+		m_heaps[0].Init(Gxm::MemKind::Lpddr, 0);
+		m_heaps[1].Init(Gxm::MemKind::LpddrCached, 1);
+		m_heaps[2].Init(Gxm::MemKind::Cdram, 2);
+		m_sequence = m_heaps[0].Alloc(SEQUENCE_COUNT * 2, 16);
 		if(!m_frameRing.memory || !m_drawRing.memory || !m_sequence)
 		{
 			error = "ring memory";
@@ -859,10 +1021,15 @@ namespace
 				return false;
 			}
 		}
-		m_screenTarget = RenderTargetFor(screenWidth, screenHeight);
+		{
+			uint32_t spf = m_scenesPerFrame;
+			m_scenesPerFrame = 1; //the screen: one scene a frame (the UI)
+			m_screenTarget = RenderTargetFor(screenWidth, screenHeight);
+			m_scenesPerFrame = spf;
+		}
 		if(!m_screenTarget)
 		{
-			error = "screen render target";
+			error = "screen render target: " + m_firstError;
 			return false;
 		}
 		m_front = 0;
@@ -940,6 +1107,11 @@ namespace
 		m_viewX = m_viewY = 0;
 		m_viewWidth = screenWidth;
 		m_viewHeight = screenHeight;
+		if(m_profileFile)
+		{
+			std::fprintf(m_profileFile, "init ok %s", Diagnostics().c_str());
+			std::fflush(m_profileFile);
+		}
 		return true;
 	}
 
@@ -975,7 +1147,9 @@ namespace
 		}
 		Gxm::Free(m_frameRing.memory, Gxm::MemKind::Lpddr);
 		Gxm::Free(m_drawRing.memory, Gxm::MemKind::Lpddr);
-		m_heap.Term();
+		m_heaps[0].Term();
+		m_heaps[1].Term();
+		m_heaps[2].Term();
 		m_textures.assign(1, TEXTURE());
 		m_targets.assign(1, TARGET());
 		m_buffers.assign(1, BUFFER());
@@ -983,6 +1157,8 @@ namespace
 		m_deferred.clear();
 		m_core.Term();
 		m_initialized = false;
+		if(m_profileFile) std::fclose(m_profileFile);
+		m_profileFile = nullptr;
 	}
 
 	void CGxmDevice::WaitFence(uint32_t fence)
@@ -990,7 +1166,11 @@ namespace
 		if(fence == 0) return;
 		if(m_sceneOpen && (fence == m_nextScene)) EndScene();
 		if(static_cast<int32_t>(fence - m_lastSubmitted) > 0) return; //never submitted
+		if(IsComplete(fence)) return;
+		uint64_t start = NowUs();
 		while(!IsComplete(fence)) sceKernelDelayThread(50);
+		m_stats.waitUs += NowUs() - start;
+		m_stats.waits++;
 	}
 
 	void CGxmDevice::ProcessDeferred()
@@ -999,7 +1179,7 @@ namespace
 		for(size_t n = 0; n < m_deferred.size(); n++)
 		{
 			if(IsComplete(m_deferred[n].first))
-				m_heap.Free(m_deferred[n].second);
+				HeapFree(m_deferred[n].second);
 			else
 				m_deferred[kept++] = m_deferred[n];
 		}
@@ -1010,20 +1190,28 @@ namespace
 	{
 		if(!allocation) return;
 		if(IsComplete(fence))
-			m_heap.Free(allocation);
+			HeapFree(allocation);
 		else
 			m_deferred.emplace_back(fence, allocation);
 	}
 
-	ALLOCATION CGxmDevice::HeapAlloc(uint32_t size, uint32_t alignment)
+	ALLOCATION CGxmDevice::HeapAlloc(uint32_t size, uint32_t alignment, uint8_t heap)
 	{
-		ProcessDeferred();
-		ALLOCATION allocation = m_heap.Alloc(size, alignment);
+		uint64_t start = NowUs();
+		ALLOCATION allocation = m_heaps[heap].Alloc(size, alignment);
+		if(!allocation && !m_deferred.empty())
+		{
+			ProcessDeferred();
+			allocation = m_heaps[heap].Alloc(size, alignment);
+		}
 		if(!allocation && !m_deferred.empty())
 		{
 			Finish();
-			allocation = m_heap.Alloc(size, alignment);
+			allocation = m_heaps[heap].Alloc(size, alignment);
 		}
+		m_stats.allocUs += NowUs() - start;
+		m_stats.allocs++;
+		if(!allocation && (heap == 2)) allocation = m_heaps[0].Alloc(size, alignment); //CDRAM full: LPDDR
 		if(!allocation) Fail("GPU memory", static_cast<int>(size));
 		return allocation;
 	}
@@ -1048,11 +1236,21 @@ namespace
 		std::memset(&params, 0, sizeof(params));
 		params.width = static_cast<uint16_t>(width);
 		params.height = static_cast<uint16_t>(height);
-		params.scenesPerFrame = 1;
+		params.scenesPerFrame = m_scenesPerFrame;
 		params.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
 		params.driverMemBlock = -1;
 		SceGxmRenderTarget* target = nullptr;
+		uint64_t start = NowUs();
 		int result = sceGxmCreateRenderTarget(&params, &target);
+		//Fewer scenes in flight when GXM refuses (driver memory)
+		while((result < 0) && (params.scenesPerFrame > 1))
+		{
+			if(m_firstRenderTargetError == 0) m_firstRenderTargetError = static_cast<uint32_t>(result), m_refusedScenesPerFrame = params.scenesPerFrame;
+			params.scenesPerFrame /= 2;
+			result = sceGxmCreateRenderTarget(&params, &target);
+		}
+		m_stats.renderTargetUs += NowUs() - start;
+		m_stats.renderTargets++;
 		if(result < 0)
 		{
 			Fail("sceGxmCreateRenderTarget", result);
@@ -1068,7 +1266,7 @@ namespace
 		std::memset(&info, 0, sizeof(info));
 		info.size = sizeof(info);
 		sceKernelGetFreeMemorySize(&info);
-		return m_heap.FreeBytes() + info.size_user;
+		return HeapFreeBytes() + info.size_user;
 	}
 
 	//---------------------------------------------------------------------------------------------
@@ -1210,7 +1408,9 @@ namespace
 
 	bool CGxmDevice::BeginScene(const SceGxmColorSurface* color, SceGxmDepthStencilSurface* depth, SceGxmRenderTarget* renderTarget, SceGxmSyncObject* sync)
 	{
+		uint64_t start = m_profileFile ? NowUs() : 0;
 		int result = sceGxmBeginScene(m_context, 0, renderTarget, nullptr, nullptr, sync, color, depth);
+		if(m_profileFile) m_stats.beginUs += NowUs() - start;
 		if(result < 0)
 		{
 			Fail("sceGxmBeginScene", result);
@@ -1271,7 +1471,9 @@ namespace
 		SceGxmNotification notification;
 		notification.address = m_notify;
 		notification.value = m_nextScene;
+		uint64_t start = m_profileFile ? NowUs() : 0;
 		int result = sceGxmEndScene(m_context, nullptr, &notification);
+		if(m_profileFile) m_stats.endUs += NowUs() - start;
 		if(result < 0) Fail("sceGxmEndScene", result);
 		m_drawRing.Close(m_nextScene);
 		m_lastSubmitted = m_nextScene;
@@ -1374,6 +1576,7 @@ namespace
 
 	void CGxmDevice::Present(bool waitVblank)
 	{
+		CALL_TIMER callTimer(this, CALL_Present);
 		//The screen's scene ends here (an empty frame still shows the back buffer)
 		if(m_sceneOpen) EndScene();
 		DISPLAY_DATA data = {m_screen[m_back].memory.base, m_screenWidth, m_screenHeight, m_screenStride, waitVblank ? 1u : 0u};
@@ -1392,13 +1595,17 @@ namespace
 		}
 		ProcessDeferred();
 		m_frame++;
+		if(m_profileFile && ((m_frame % 120) == 0)) WriteProfile();
 		if(m_bound == 0) m_boundFirstScene = true;
 	}
 
 	void CGxmDevice::Finish()
 	{
+		uint64_t start = NowUs();
 		if(m_sceneOpen) EndScene();
 		sceGxmFinish(m_context);
+		m_stats.finishUs += NowUs() - start;
+		m_stats.finishes++;
 		ProcessDeferred();
 	}
 
@@ -1407,6 +1614,7 @@ namespace
 
 	Texture CGxmDevice::CreateTexture(uint32_t width, uint32_t height, TextureFormat format, const void* pixels)
 	{
+		CALL_TIMER callTimer(this, CALL_CreateTexture);
 		if(!width || !height) return 0;
 		uint32_t bpp = (format == TextureFormat::R8) ? 1 : 4;
 		TEXTURE texture;
@@ -1415,17 +1623,17 @@ namespace
 		texture.height = height;
 		texture.format = format;
 		texture.stride = AlignUp(width, 8) * bpp; //GXM's linear texture stride
-		texture.memory = HeapAlloc(texture.stride * height, 256);
+		texture.memory = HeapAlloc(texture.stride * height, 256, m_textureHeap);
 		if(!texture.memory) return 0;
+		texture.defined = pixels != nullptr;
 		if(pixels)
 		{
-			for(uint32_t y = 0; y < height; y++)
-				std::memcpy(texture.memory.cpu + y * texture.stride, static_cast<const uint8_t*>(pixels) + y * width * bpp, width * bpp);
+			uint64_t start = NowUs();
+			CopyRows(texture.memory.cpu, texture.stride, pixels, width * bpp, width * bpp, height);
+			m_stats.uploadUs += NowUs() - start;
+			m_stats.uploadBytes += width * height * bpp;
 		}
-		else
-		{
-			std::memset(texture.memory.cpu, 0, texture.stride * height);
-		}
+		m_stats.textures++;
 		for(size_t n = 1; n < m_textures.size(); n++)
 		{
 			if(!m_textures[n].used)
@@ -1440,16 +1648,25 @@ namespace
 
 	void CGxmDevice::SetTextureImage(Texture handle, uint32_t width, uint32_t height, const void* pixels)
 	{
+		CALL_TIMER callTimer(this, CALL_SetTextureImage);
 		TEXTURE* texture = GetTexture(handle);
 		if(!texture || !width || !height) return;
 		if(m_sceneOpen && (m_sceneColor == handle)) EndScene();
 		uint32_t bpp = (texture->format == TextureFormat::R8) ? 1 : 4;
 		uint32_t stride = AlignUp(width, 8) * bpp;
-		ALLOCATION memory = HeapAlloc(stride * height, 256);
-		if(!memory) return;
-		//The old storage goes once the GPU is done with it; the new one has no GPU work pending
-		FreeLater(texture->memory, Later(texture->lastRead, texture->lastWrite));
-		texture->memory = memory;
+		uint64_t start = NowUs();
+		m_stats.setImages++;
+		bool idle = IsComplete(texture->lastRead) && IsComplete(texture->lastWrite);
+		if(!idle || (texture->memory.size < stride * height) || (texture->memory.size > 4 * stride * height + 65536))
+		{
+			//New storage; the old goes once the GPU is done with it
+			ALLOCATION memory = HeapAlloc(stride * height, 256, texture->memory.heap);
+			if(!memory) return;
+			FreeLater(texture->memory, Later(texture->lastRead, texture->lastWrite));
+			texture->memory = memory;
+			if(!idle) m_stats.orphans++;
+		}
+		ALLOCATION memory = texture->memory;
 		texture->width = width;
 		texture->height = height;
 		texture->stride = stride;
@@ -1457,12 +1674,17 @@ namespace
 		texture->descValid = false;
 		if(pixels)
 		{
-			for(uint32_t y = 0; y < height; y++) CopyToGpu(memory.cpu + y * stride, static_cast<const uint8_t*>(pixels) + y * width * bpp, width * bpp);
+			CopyRows(memory.cpu, stride, pixels, width * bpp, width * bpp, height);
 		}
+		if(pixels) SyncCpu(memory, 0, stride * height);
+		texture->defined = pixels != nullptr;
+		m_stats.uploadUs += NowUs() - start;
+		if(pixels) m_stats.uploadBytes += width * height * bpp;
 	}
 
 	void CGxmDevice::UpdateTexture(Texture handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height, const void* pixels, uint32_t strideBytes)
 	{
+		CALL_TIMER callTimer(this, CALL_UpdateTexture);
 		TEXTURE* texture = GetTexture(handle);
 		if(!texture || !pixels) return;
 		if((x >= texture->width) || (y >= texture->height)) return;
@@ -1470,15 +1692,20 @@ namespace
 		height = std::min(height, texture->height - y);
 		uint32_t bpp = (texture->format == TextureFormat::R8) ? 1 : 4;
 		if(!strideBytes) strideBytes = width * bpp;
+		uint64_t start = NowUs();
+		m_stats.updates++;
 		if(!IsComplete(texture->lastWrite)) WaitFence(texture->lastWrite);
 		if(!IsComplete(texture->lastRead))
 		{
 			//The GPU still reads the old texels: new memory (the rest copied over), the old freed after the reads
-			ALLOCATION memory = HeapAlloc(texture->stride * texture->height, 256);
+			ALLOCATION memory = HeapAlloc(texture->stride * texture->height, 256, texture->memory.heap);
 			if(memory)
 			{
 				bool whole = (x == 0) && (y == 0) && (width == texture->width) && (height == texture->height);
-				if(!whole) std::memcpy(memory.cpu, texture->memory.cpu, texture->stride * texture->height);
+				if(!whole) SyncCpu(texture->memory, 0, texture->stride * texture->height);
+				if(!whole) CopyFromGpu(memory.cpu, texture->memory.cpu, texture->stride * texture->height);
+				if(!whole) SyncCpu(memory, 0, texture->stride * texture->height);
+				m_stats.orphans++;
 				FreeLater(texture->memory, texture->lastRead);
 				texture->memory = memory;
 				texture->descValid = false;
@@ -1488,12 +1715,16 @@ namespace
 				WaitFence(texture->lastRead);
 			}
 		}
-		for(uint32_t row = 0; row < height; row++)
-			std::memcpy(texture->memory.cpu + (y + row) * texture->stride + x * bpp, static_cast<const uint8_t*>(pixels) + row * strideBytes, width * bpp);
+		CopyRows(texture->memory.cpu + y * texture->stride + x * bpp, texture->stride, pixels, strideBytes, width * bpp, height);
+		SyncCpu(texture->memory, y * texture->stride, height * texture->stride);
+		texture->defined = true;
+		m_stats.uploadUs += NowUs() - start;
+		m_stats.uploadBytes += width * height * bpp;
 	}
 
 	void CGxmDevice::DestroyTexture(Texture handle)
 	{
+		CALL_TIMER callTimer(this, CALL_DestroyTexture);
 		TEXTURE* texture = GetTexture(handle);
 		if(!texture) return;
 		if(m_sceneOpen && (m_sceneColor == handle)) EndScene();
@@ -1509,9 +1740,11 @@ namespace
 
 	void* CGxmDevice::TextureData(Texture handle, uint32_t& strideBytes)
 	{
+		CALL_TIMER callTimer(this, CALL_TextureData);
 		TEXTURE* texture = GetTexture(handle);
 		if(!texture) return nullptr;
 		PrepareCpuAccess(*texture);
+		SyncCpu(texture->memory, 0, texture->stride * texture->height);
 		strideBytes = texture->stride;
 		return texture->memory.cpu;
 	}
@@ -1522,9 +1755,8 @@ namespace
 	bool CGxmDevice::AllocDepth(TARGET& target, uint32_t width, uint32_t height)
 	{
 		uint32_t depthWidth = AlignUp(width, SCE_GXM_TILE_SIZEX), depthHeight = AlignUp(height, SCE_GXM_TILE_SIZEY);
-		ALLOCATION memory = HeapAlloc(depthWidth * depthHeight * 4, 4096);
+		ALLOCATION memory = HeapAlloc(depthWidth * depthHeight * 4, 4096, (m_targetHeap == 2) ? 2 : 0);
 		if(!memory) return false;
-		std::memset(memory.cpu, 0, depthWidth * depthHeight * 4);
 		if(target.depthMemory) FreeLater(target.depthMemory, target.lastScene);
 		target.depthMemory = memory;
 		target.depthWidth = depthWidth;
@@ -1538,8 +1770,26 @@ namespace
 
 	Target CGxmDevice::CreateTarget(Texture colorHandle, bool depth)
 	{
+		CALL_TIMER callTimer(this, CALL_CreateTarget);
+		m_stats.targets++;
 		TEXTURE* color = GetTexture(colorHandle);
 		if(!color || (color->format != TextureFormat::Rgba8)) return 0;
+		if(m_targetHeap && (color->memory.heap != m_targetHeap))
+		{
+			ALLOCATION memory = HeapAlloc(color->stride * color->height, 256, m_targetHeap);
+			if(memory)
+			{
+				if(color->defined)
+				{
+					PrepareCpuAccess(*color);
+					CopyFromGpu(memory.cpu, color->memory.cpu, color->stride * color->height);
+					SyncCpu(memory, 0, color->stride * color->height);
+				}
+				FreeLater(color->memory, Later(color->lastRead, color->lastWrite));
+				color->memory = memory;
+				color->descValid = false;
+			}
+		}
 		TARGET target;
 		target.used = true;
 		target.color = colorHandle;
@@ -1560,6 +1810,7 @@ namespace
 
 	void CGxmDevice::DestroyTarget(Target handle)
 	{
+		CALL_TIMER callTimer(this, CALL_DestroyTarget);
 		TARGET* target = GetTarget(handle);
 		if(!target) return;
 		if(m_bound == handle)
@@ -1579,6 +1830,7 @@ namespace
 
 	void CGxmDevice::BindTarget(Target handle, bool loadDepth)
 	{
+		CALL_TIMER callTimer(this, CALL_BindTarget);
 		if(handle && !GetTarget(handle)) return;
 		if(handle == m_bound)
 		{
@@ -1641,11 +1893,13 @@ namespace
 
 	void CGxmDevice::ClearColor(uint32_t rgba)
 	{
+		CALL_TIMER callTimer(this, CALL_ClearColor);
 		ClearQuad(rgba, true, 0);
 	}
 
 	void CGxmDevice::ClearDepth(float depth)
 	{
+		CALL_TIMER callTimer(this, CALL_ClearDepth);
 		if(m_bound == 0) return;
 		TARGET* target = GetTarget(m_bound);
 		if(!target || !target->depth) return;
@@ -1676,6 +1930,7 @@ namespace
 
 	void CGxmDevice::CopyTargetToTexture(Target sourceHandle, int32_t sx, int32_t sy, Texture destinationHandle, int32_t dx, int32_t dy, uint32_t width, uint32_t height)
 	{
+		CALL_TIMER callTimer(this, CALL_CopyTargetToTexture);
 		TEXTURE* destination = GetTexture(destinationHandle);
 		if(!destination || (destination->format != TextureFormat::Rgba8) || !width || !height) return;
 		//Vertices first: an allocation may end the open scene
@@ -1748,6 +2003,7 @@ namespace
 
 	void CGxmDevice::SyncTarget(Target handle)
 	{
+		CALL_TIMER callTimer(this, CALL_SyncTarget);
 		if(handle == 0)
 		{
 			if(m_sceneOpen && (m_bound == 0)) EndScene();
@@ -1762,6 +2018,7 @@ namespace
 
 	void CGxmDevice::ReadPixels(Target handle, int32_t x, int32_t y, uint32_t width, uint32_t height, void* pixels)
 	{
+		CALL_TIMER callTimer(this, CALL_ReadPixels);
 		SyncTarget(handle);
 		const uint8_t* base = nullptr;
 		uint32_t stride = 0, targetWidth = 0, targetHeight = 0;
@@ -1782,8 +2039,19 @@ namespace
 			targetHeight = color->height;
 		}
 		if((x < 0) || (y < 0) || (static_cast<uint32_t>(x) + width > targetWidth) || (static_cast<uint32_t>(y) + height > targetHeight)) return;
-		for(uint32_t row = 0; row < height; row++)
-			std::memcpy(static_cast<uint8_t*>(pixels) + row * width * 4, base + (y + row) * stride + x * 4, width * 4);
+		if(handle != 0)
+		{
+			TEXTURE* color = GetTexture(TargetColor(handle));
+			SyncCpu(color->memory, y * stride, height * stride);
+		}
+		uint64_t start = NowUs();
+		if((x == 0) && (width * 4 == stride))
+			CopyFromGpu(pixels, base + y * stride, height * stride);
+		else
+			for(uint32_t row = 0; row < height; row++) CopyFromGpu(static_cast<uint8_t*>(pixels) + row * width * 4, base + (y + row) * stride + x * 4, width * 4);
+		m_stats.readUs += NowUs() - start;
+		m_stats.readBytes += width * height * 4;
+		m_stats.reads++;
 	}
 
 	//---------------------------------------------------------------------------------------------
@@ -1791,6 +2059,7 @@ namespace
 
 	Buffer CGxmDevice::CreateBuffer(uint32_t size)
 	{
+		CALL_TIMER callTimer(this, CALL_CreateBuffer);
 		BUFFER buffer;
 		buffer.used = true;
 		buffer.memory = HeapAlloc(size, 256);
@@ -1809,6 +2078,7 @@ namespace
 
 	void* CGxmDevice::MapBuffer(Buffer handle)
 	{
+		CALL_TIMER callTimer(this, CALL_MapBuffer);
 		BUFFER* buffer = GetBuffer(handle);
 		if(!buffer) return nullptr;
 		if(!IsComplete(buffer->lastRead)) WaitFence(buffer->lastRead);
@@ -1822,6 +2092,7 @@ namespace
 
 	void CGxmDevice::DestroyBuffer(Buffer handle)
 	{
+		CALL_TIMER callTimer(this, CALL_DestroyBuffer);
 		BUFFER* buffer = GetBuffer(handle);
 		if(!buffer) return;
 		FreeLater(buffer->memory, buffer->lastRead);
@@ -1830,6 +2101,7 @@ namespace
 
 	TRANSIENT CGxmDevice::AllocTransient(uint32_t size)
 	{
+		CALL_TIMER callTimer(this, CALL_AllocTransient);
 		TRANSIENT transient;
 		for(;;)
 		{
@@ -1871,6 +2143,7 @@ namespace
 			uint8_t* copy = DrawRingAlloc(size, 16);
 			if(!copy) return false;
 			CopyToGpu(copy, static_cast<const uint8_t*>(v.cpu) + v.baseVertex * static_cast<int32_t>(stride), size);
+			m_stats.copyBytes += size;
 			stream = copy;
 		}
 		else
@@ -1995,6 +2268,7 @@ namespace
 
 	void CGxmDevice::DrawBatch(const DRAW_STATE& state, Primitive primitive, const VERTICES& vertices)
 	{
+		CALL_TIMER callTimer(this, CALL_DrawBatch);
 		uint64_t profile0 = m_profileOn ? NowUs() : 0;
 		if(state.alphaTest.enabled && (state.alphaTest.func == Compare::Never)) return; //nothing passes
 		if(!PrepareGeometry(primitive, vertices, sizeof(BATCH_VERTEX)) || m_parts.empty()) return;
@@ -2237,6 +2511,7 @@ namespace
 
 	void CGxmDevice::SetUniform(Program handle, uint32_t index, const float* values, uint32_t count)
 	{
+		CALL_TIMER callTimer(this, CALL_SetUniform);
 		PROGRAM* program = GetProgram(handle);
 		if(!program || (index >= program->uniforms.size()) || !values) return;
 		auto& uniform = program->uniforms[index];
@@ -2246,9 +2521,13 @@ namespace
 
 	void CGxmDevice::Draw(Program handle, const PIPELINE& pipeline, Primitive primitive, const VERTICES& vertices)
 	{
+		CALL_TIMER callTimer(this, CALL_Draw);
 		PROGRAM* program = GetProgram(handle);
 		if(!program) return;
+		uint64_t t0 = m_profileFile ? NowUs() : 0;
 		if(!PrepareGeometry(primitive, vertices, program->stride) || m_parts.empty()) return;
+		uint64_t t1 = m_profileFile ? NowUs() : 0;
+		if(m_profileFile) m_stats.drawPrepareUs += t1 - t0;
 		if(!EnsureScene()) return;
 		uint32_t x0 = 0, y0 = 0, x1 = m_sceneWidth, y1 = m_sceneHeight;
 		if(pipeline.scissor)
@@ -2281,6 +2560,7 @@ namespace
 		void* fragmentUniforms = nullptr;
 		m_vertexUniformOwner = m_fragmentUniformOwner = nullptr;
 		m_batchTextureUnit = -1;
+		uint64_t t2 = m_profileFile ? NowUs() : 0;
 		if(program->vertexUniforms) sceGxmReserveVertexDefaultUniformBuffer(m_context, &vertexUniforms);
 		if(program->fragmentUniforms) sceGxmReserveFragmentDefaultUniformBuffer(m_context, &fragmentUniforms);
 		for(const auto& uniform : program->uniforms)
@@ -2288,7 +2568,14 @@ namespace
 			if(uniform.vertex && vertexUniforms) sceGxmSetUniformDataF(vertexUniforms, uniform.vertex, 0, uniform.count, uniform.values.data());
 			if(uniform.fragment && fragmentUniforms) sceGxmSetUniformDataF(fragmentUniforms, uniform.fragment, 0, uniform.count, uniform.values.data());
 		}
+		uint64_t t3 = m_profileFile ? NowUs() : 0;
 		IssueGeometry(vertices);
+		if(m_profileFile)
+		{
+			m_stats.drawUniformUs += t3 - t2;
+			m_stats.drawIssueUs += NowUs() - t3;
+			for(const auto& uniform : program->uniforms) m_stats.uniformBytes += uniform.count * 4;
+		}
 	}
 }
 

@@ -60,6 +60,10 @@ Gxm::MEMORY Gxm::Alloc(MemKind kind, uint32_t size, uint32_t gpuAttribs)
 	case MemKind::LpddrCached:
 		type = SCE_KERNEL_MEMBLOCK_TYPE_USER_RW;
 		break;
+	case MemKind::PhyContNc:
+		type = SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW;
+		alignment = 1024 * 1024;
+		break;
 	case MemKind::Cdram:
 		type = SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW;
 		alignment = 256 * 1024;
