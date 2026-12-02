@@ -29,6 +29,7 @@ namespace Gxm
 		Lpddr,        //USER_RW_UNCACHE: CPU reads and writes, GPU reads and writes
 		LpddrCached,  //USER_RW: CPU cached (write then flush before the GPU reads)
 		Cdram,        //USER_CDRAM_RW: video memory
+		PhyContNc,    //USER_MAIN_PHYCONT_NC_RW: physically contiguous, uncached
 		VertexUsse,   //vertex shader code (sceGxmMapVertexUsseMemory)
 		FragmentUsse, //fragment shader code (sceGxmMapFragmentUsseMemory)
 	};

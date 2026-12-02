@@ -351,6 +351,19 @@ std::string Gpu::GxmApiSelfTest()
 		Quad(v, 16, 0, 32, 16, Rgba(0, 0, 255, 0x80), 0.55f); //0.55 < 0.6: fails if the depth came back
 		draw(state, v);
 		test.Check("depth kept after a read-back (scene resumed)", pixel(target, 20, 4), Rgba(0, 255, 0, 255));
+		//Read, draw over the same pixels, read again: the second read must not see the first (cached target memory)
+		for(uint32_t round = 0; round < 3; round++)
+		{
+			const uint32_t colors[3] = {Rgba(200, 0, 0, 0x80), Rgba(0, 0, 200, 0x80), Rgba(0, 200, 0, 0x80)};
+			v.clear();
+			Quad(v, 40, 8, 48, 16, colors[round]);
+			draw(DRAW_STATE(), v);
+			uint32_t row[64];
+			gpu.ReadPixels(target, 0, 12, 64, 1, row);
+			uint32_t expected = (colors[round] & 0x00FFFFFF) | 0xFF000000;
+			std::snprintf(what, sizeof(what), "read after drawing over a read row, round %u", round);
+			test.Check(what, row[44], expected);
+		}
 		//Another target in between, then back with loadDepth
 		Texture otherColor = gpu.CreateTexture(32, 32, TextureFormat::Rgba8, nullptr);
 		Target other = gpu.CreateTarget(otherColor, false);
@@ -488,7 +501,8 @@ std::string Gpu::GxmApiSelfTest()
 	}
 	//Copies and read-backs: CopyTargetToTexture into a plain texture (own scene) and into the bound target (same scene)
 	{
-		Texture copy = gpu.CreateTexture(32, 32, TextureFormat::Rgba8, nullptr);
+		std::vector<uint32_t> zeros(32 * 32, 0);
+		Texture copy = gpu.CreateTexture(32, 32, TextureFormat::Rgba8, zeros.data());
 		gpu.CopyTargetToTexture(target, 30, 2, copy, 1, 1, 12, 10); //(40,8) -> (11,7)
 		uint32_t stride = 0;
 		auto data = static_cast<const uint8_t*>(gpu.TextureData(copy, stride));
@@ -748,6 +762,88 @@ std::string Gpu::GxmApiSelfTest()
 		gpu.BindTarget(big, true);
 		test.Note("info sceGxmSetFragmentProgram alone, programs alternating: %.2f us a call\n", gpu.BenchFragmentSwitch());
 		gpu.Finish();
+		{
+			std::vector<uint32_t> pixels(512 * 512);
+			uint64_t begin = NowUs();
+			gpu.ReadPixels(big, 0, 0, 512, 512, pixels.data());
+			uint64_t whole = NowUs() - begin;
+			begin = NowUs();
+			for(uint32_t row = 0; row < 64; row++) gpu.ReadPixels(big, 100, row * 8, 300, 1, pixels.data());
+			test.Note("info ReadPixels 512x512 (GPU idle): %llu us; 64 reads of 300x1: %llu us\n", static_cast<unsigned long long>(whole),
+			          static_cast<unsigned long long>(NowUs() - begin));
+		}
+		//CPU reads by memory type (1 MB, 128-byte NEON blocks)
+		{
+			std::vector<uint8_t> out(1024 * 1024);
+			const Gxm::MemKind kinds[] = {Gxm::MemKind::Lpddr, Gxm::MemKind::Cdram, Gxm::MemKind::PhyContNc, Gxm::MemKind::LpddrCached};
+			const char* names[] = {"LPDDR uncached", "CDRAM", "LPDDR phycont uncached", "LPDDR cached (no sync)"};
+			for(uint32_t k = 0; k < 4; k++)
+			{
+				Gxm::MEMORY memory = Gxm::Alloc(kinds[k], 1024 * 1024);
+				if(!memory)
+				{
+					test.Note("info read %s: no memory\n", names[k]);
+					continue;
+				}
+				std::memset(memory.base, 0x5A, 1024 * 1024);
+				//Writes: 16 times the same 64 KB (hot in the cache), as uploads of a batch or texture just made
+				uint64_t begin = NowUs();
+				for(uint32_t n = 0; n < 16; n++) CopyToGpu(static_cast<uint8_t*>(memory.base) + n * 65536, out.data(), 65536);
+				test.Note("info write 1 MB to %s: NEON %llu us\n", names[k], static_cast<unsigned long long>(NowUs() - begin));
+				begin = NowUs();
+				CopyFromGpu(out.data(), memory.base, 1024 * 1024);
+				uint64_t neon = NowUs() - begin;
+				begin = NowUs();
+				std::memcpy(out.data(), memory.base, 1024 * 1024);
+				test.Note("info read 1 MB from %s: NEON %llu us, memcpy %llu us\n", names[k], static_cast<unsigned long long>(neon),
+				          static_cast<unsigned long long>(NowUs() - begin));
+				Gxm::Free(memory, kinds[k]);
+			}
+		}
+		//Scenes: 80 scenes alternating between two targets of one size (one render target object)
+		struct SCENE_CASE
+		{
+			uint32_t spf;
+			bool depth, load;
+			uint8_t heap; //target memory: 0 LPDDR, 2 CDRAM
+		};
+		const SCENE_CASE sceneCases[] = {{1, true, true, 0}, {8, true, true, 0}, {8, false, false, 0}, {8, true, true, 2}, {8, false, false, 2}};
+		uint32_t caseIndex = 0;
+		for(const auto& sc : sceneCases)
+		{
+			uint32_t spf = sc.spf;
+			gpu.m_scenesPerFrame = spf;
+			gpu.m_targetHeap = sc.heap;
+			uint32_t width = 256 + 8 * caseIndex++; //a size of its own: a render target object made with this setting
+			Texture colorA = gpu.CreateTexture(width, 256, TextureFormat::Rgba8, nullptr), colorB = gpu.CreateTexture(width, 256, TextureFormat::Rgba8, nullptr);
+			Target a = gpu.CreateTarget(colorA, sc.depth), b = gpu.CreateTarget(colorB, sc.depth);
+			gpu.Finish();
+			uint64_t begin = NowUs();
+			for(uint32_t n = 0; n < 40; n++)
+			{
+				for(Target t : {a, b})
+				{
+					gpu.BindTarget(t, sc.load);
+					View(width, 256);
+					std::vector<BATCH_VERTEX> v;
+					Quad(v, 0, 0, static_cast<float>(width), 256, Rgba(n, 0, 0, 0x80));
+					draw(DRAW_STATE(), v);
+				}
+			}
+			gpu.BindTarget(0, false);
+			uint64_t submitted = NowUs();
+			gpu.Finish();
+			test.Note("info 80 scenes on one render target object, scenesPerFrame %u, depth %d, loaded %d, %s: CPU %llu us, GPU done %llu us later\n", spf,
+			          sc.depth ? 1 : 0, sc.load ? 1 : 0, sc.heap ? "CDRAM" : "LPDDR",
+			          static_cast<unsigned long long>(submitted - begin), static_cast<unsigned long long>(NowUs() - submitted));
+			gpu.DestroyTarget(a);
+			gpu.DestroyTarget(b);
+			gpu.DestroyTexture(colorA);
+			gpu.DestroyTexture(colorB);
+		}
+		test.Note("info render target refused: %08X with %u scenes a frame\n", gpu.m_firstRenderTargetError, gpu.m_refusedScenesPerFrame);
+		gpu.m_scenesPerFrame = 8;
+		gpu.m_targetHeap = 2;
 		gpu.DestroyBuffer(prewritten);
 		gpu.DestroyTarget(big);
 		gpu.DestroyTexture(bigColor);
