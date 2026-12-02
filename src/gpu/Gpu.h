@@ -285,8 +285,10 @@ namespace Gpu
 		virtual Target CreateTarget(Texture color, bool depth) = 0;
 		virtual void DestroyTarget(Target) = 0;
 		virtual Texture TargetColor(Target) const = 0;
-		//Later draws go to this target (0: the screen). Depth is kept from the target's previous draws
-		//when 'loadDepth' (GXM loads it at the scene start; vitaGL cannot: see ApplyState)
+		//Later draws go to this target (0: the screen). 'loadDepth': the target's depth matters (kept from its
+		//previous draws: GXM loads it at the scene start and stores it at the end; vitaGL cannot load it: see
+		//ApplyState). false: depth is not used until the target is bound again with true, and its contents may be
+		//lost (GXM neither loads nor stores it; a later scene with depth starts undefined: clear it first)
 		virtual void BindTarget(Target, bool loadDepth) = 0;
 		virtual void Viewport(int32_t x, int32_t y, uint32_t width, uint32_t height) = 0;
 		virtual void ClearColor(uint32_t rgba) = 0;

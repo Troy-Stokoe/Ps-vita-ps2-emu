@@ -631,6 +631,8 @@ void CGSH_Hardware::DeleteTarget(TARGET& target)
 	}
 	if(m_currentTarget == &target) m_currentTarget = nullptr;
 	if(m_lastDisplayedTarget == &target) m_lastDisplayedTarget = nullptr;
+	if(m_feedbackSource == &target) m_feedbackSource = nullptr;
+	if(m_feedbackPending == &target) m_feedbackPending = nullptr;
 	if(g_targetPool && g_targetPoolLru && target.gpuTarget && target.colorTexture && (m_targetPool.size() >= TARGET_POOL_SIZE))
 	{
 		//target_pool_lru: room for this one, the oldest goes (entries are in release order)
@@ -981,7 +983,10 @@ void CGSH_Hardware::DrawCopyQuads(GLuint texture, Gpu::Target destination, uint3
 		if(t->gpuTarget == destination) t->solid = false; //solid_readback
 	EndRetainedRun(); //W2: other GL work ends a run of retained world draws
 	auto& device = Dev();
-	device.BindTarget(destination, true);
+	bool depth = true;
+	for(auto& t : m_targets)
+		if(t->gpuTarget == destination) depth = DepthNeeded(*t);
+	device.BindTarget(destination, depth);
 	device.Viewport(0, 0, width, height);
 	//The texture's texels as they are (nearest, no blending, no depth, no fog, every channel)
 	Gpu::DRAW_STATE state;
@@ -1317,7 +1322,7 @@ void CGSH_Hardware::ReadBackBlocks(TARGET& target, const std::vector<uint32>& bl
 	FlushBatch();
 	const auto& layout = TargetPixels::GetBlockLayout(target.psm);
 	uint32 bw = layout.width, bh = layout.height, blocksW = target.width / bw;
-	Dev().BindTarget(target.gpuTarget, target.depthKept);
+	Dev().BindTarget(target.gpuTarget, DepthNeeded(target));
 	SyncForReadback();
 	for(uint32 index : blocks)
 	{
@@ -1513,9 +1518,12 @@ void CGSH_Hardware::AllocateTargetGl(TARGET& target)
 		}
 		// As a new one: texture and framebuffer bound, depth cleared
 		BindTex(target.colorTexture);
-		Dev().BindTarget(target.gpuTarget, false);
-		Dev().ClearDepth(0.0f);
 		target.depthKept = (Dev().GetBackend() != Gpu::Backend::Gl); //GXM loads depth at scene starts
+		if(Dev().GetBackend() == Gpu::Backend::Gl)
+		{
+			Dev().BindTarget(target.gpuTarget, false);
+			Dev().ClearDepth(0.0f);
+		}
 		return;
 	}
 	if(m_diagFile && (m_diagUploads.size() < 60000))
@@ -1547,9 +1555,12 @@ void CGSH_Hardware::AllocateTargetGl(TARGET& target)
 		target.framebuffer = GpuGl::FramebufferName(target.gpuTarget);
 		target.depthBuffer = GpuGl::DepthBufferName(target.gpuTarget);
 	}
-	Dev().BindTarget(target.gpuTarget, false);
-	Dev().ClearDepth(0.0f);
 	target.depthKept = (Dev().GetBackend() != Gpu::Backend::Gl); //GXM loads depth at scene starts
+	if(Dev().GetBackend() == Gpu::Backend::Gl)
+	{
+		Dev().BindTarget(target.gpuTarget, false);
+		Dev().ClearDepth(0.0f);
+	}
 }
 
 void CGSH_Hardware::ShrinkTarget(TARGET& target, uint32 rows)
@@ -2059,7 +2070,7 @@ void CGSH_Hardware::DownloadTarget(TARGET& target, uint32 rowBegin, uint32 rowEn
 		else
 			learn = true;
 	}
-	Dev().BindTarget(target.gpuTarget, target.depthKept);
+	Dev().BindTarget(target.gpuTarget, DepthNeeded(target));
 	SyncForReadback();
 	if(solid)
 	{
@@ -2678,6 +2689,7 @@ void CGSH_Hardware::BindTexture()
 	m_texOffsetS = m_texOffsetT = 0.0f;
 	m_textureAlphaDoubled = false;
 	m_boundFeedback = false;
+	m_feedbackPending = nullptr;
 
 	if(!s.textured)
 	{
@@ -2729,20 +2741,19 @@ void CGSH_Hardware::BindTexture()
 				m_feedbackGpuTarget = Dev().CreateTarget(m_feedbackTexture, false);
 				m_feedbackFramebuffer = (Dev().GetBackend() == Gpu::Backend::Gl) ? GpuGl::FramebufferName(m_feedbackGpuTarget) : 0;
 			}
-			uint32 copyW = std::min(s.tw, target->width - std::min(offsetX, target->width));
-			uint32 copyH = std::min(s.th, target->height - offsetY);
-			CPartTimer copyTimer(GPU_PART_FEEDBACK_COPY);
-			if(g_feedbackDraw)
+			if(g_feedbackReuse && (Dev().GetBackend() != Gpu::Backend::Gl))
 			{
-				// Drawn on the GPU into the copy (glCopyTexSubImage2D waits for the GPU
-				// on the Vita: Resident Evil 4 grades its colours in 16 strips, each one
-				// sampling the frame it draws on).
-				CopyRegionOnGpu(target->colorTexture, target->width, target->height, m_feedbackGpuTarget, offsetX, offsetY, copyW, copyH);
+				//feedback_reuse (GXM: depth is kept across scenes): the copy is made or reused when the batch is
+				//drawn, from the rectangle its texture coordinates reach (ResolveFeedback)
+				m_feedbackPending = target.get();
 			}
 			else
 			{
-				Dev().CopyTargetToTexture(target->gpuTarget, offsetX, offsetY, m_feedbackTexture, offsetX, offsetY, copyW, copyH);
-				BindTex(m_feedbackTexture);
+				uint32 copyW = std::min(s.tw, target->width - std::min(offsetX, target->width));
+				uint32 copyH = std::min(s.th, target->height - offsetY);
+				CPartTimer copyTimer(GPU_PART_FEEDBACK_COPY);
+				CopyFeedback(*target, offsetX, offsetY, copyW, copyH);
+				m_feedbackSource = nullptr;
 			}
 			m_depthSceneValid = false;
 			texture = m_feedbackTexture;
@@ -4547,6 +4558,9 @@ void CGSH_Hardware::FlushWorld()
 	CPartTimer timer(GPU_PART_DRAW_WORLD);
 	const auto& s = m_state;
 	const auto& target = *m_currentTarget;
+	if(m_feedbackPending && (m_feedbackPending == m_currentTarget) && (m_unit0Texture == m_feedbackTexture))
+		ResolveFeedback(0, 0, static_cast<int32>(target.width), static_cast<int32>(target.height));
+	if(m_feedbackSource == m_currentTarget) m_feedbackSource = nullptr; //feedback_reuse: drawn anywhere
 	if(Dev().GetBackend() != Gpu::Backend::Gl)
 	{
 		FlushWorldDevice();
@@ -5146,6 +5160,9 @@ void CGSH_Hardware::FlushRetainedDraw()
 	auto& pending = m_retainedPending;
 	if(!pending.active) return;
 	pending.active = false;
+	if(m_feedbackPending && (m_feedbackPending == m_currentTarget) && (m_unit0Texture == m_feedbackTexture))
+		ResolveFeedback(0, 0, static_cast<int32>(m_currentTarget->width), static_cast<int32>(m_currentTarget->height));
+	if(m_feedbackSource == m_currentTarget) m_feedbackSource = nullptr; //feedback_reuse: drawn anywhere
 	CPartTimer timer(GPU_PART_DRAW_RETAINED);
 	GetTimes().partUs[GPU_PART_DRAWS_RETAINED] += 1000;
 	const float* u = pending.uniforms;
@@ -5441,6 +5458,7 @@ void CGSH_Hardware::ApplyState()
 	m_currentTarget = target;
 	// Depth tested or written: the target's depth buffer matters.
 	bool depthActive = s.zte && !((s.ztst == DEPTH_TEST_ALWAYS) && s.zmsk);
+	bool depthFirstUse = depthActive && !target->depthUsed && (Dev().GetBackend() != Gpu::Backend::Gl);
 	if(depthActive) target->depthUsed = true;
 	// Points that just write their color (see AddDirectPoint).
 	m_pointsDirect = !s.textured && !s.alphaBlend && !s.fog && (s.fbmsk == 0) && !s.date && !s.fba && !depthActive &&
@@ -5451,8 +5469,9 @@ void CGSH_Hardware::ApplyState()
 	BindTexture();
 	applySplit(1); //texture
 
-	Dev().BindTarget(target->gpuTarget, target->depthKept);
+	Dev().BindTarget(target->gpuTarget, DepthNeeded(*target));
 	Dev().Viewport(0, 0, target->width, target->height);
+	if(depthFirstUse) Dev().ClearDepth(0.0f); //its value at creation (GXM: depth not kept until now)
 #ifdef __vita__
 	// On the Vita a new GPU scene does not load the depth buffer (vitaGL stores it
 	// but never loads it): it starts at the surface's background depth, 1.0, which
@@ -6262,6 +6281,7 @@ void CGSH_Hardware::AddDirectPoint(const CSoftwareRasterizer::VERTEX& v)
 void CGSH_Hardware::FlushPoints()
 {
 	if(m_points.empty()) return;
+	if(m_feedbackSource == m_pointTarget) m_feedbackSource = nullptr; //feedback_reuse: written
 	EndRetainedRun(); //W2: other GL work ends a run of retained world draws
 	TARGET& target = *m_pointTarget;
 	uint32 width = m_pointX1 - m_pointX0 + 1, height = m_pointY1 - m_pointY0 + 1;
@@ -6478,6 +6498,47 @@ void CGSH_Hardware::FillDrawState()
 	d.fogColor = s.fogColor;
 }
 
+//A copy of a target's rectangle into the feedback texture
+void CGSH_Hardware::CopyFeedback(TARGET& target, uint32 x, uint32 y, uint32 width, uint32 height)
+{
+	g_feedbackCopies++;
+	if(g_feedbackDraw)
+	{
+		// Drawn on the GPU into the copy (glCopyTexSubImage2D waits for the GPU on the Vita: Resident Evil 4
+		// grades its colours in 16 strips, each one sampling the frame it draws on).
+		CopyRegionOnGpu(target.colorTexture, target.width, target.height, m_feedbackGpuTarget, x, y, width, height);
+	}
+	else
+	{
+		Dev().CopyTargetToTexture(target.gpuTarget, x, y, m_feedbackTexture, x, y, width, height);
+		BindTex(m_feedbackTexture);
+	}
+}
+
+//feedback_reuse: the feedback copy for a draw sampling rectangle [x0, x1) x [y0, y1) of the pending target:
+//the copy made earlier when nothing has been drawn there since, else a new copy of the whole target. The
+//draw's target and viewport are bound again after a copy
+void CGSH_Hardware::ResolveFeedback(int32 x0, int32 y0, int32 x1, int32 y1)
+{
+	TARGET& target = *m_feedbackPending;
+	bool reuse = (m_feedbackSource == &target) && (m_feedbackEpoch == m_alphaEpoch);
+	if(reuse)
+		for(const auto& r : m_feedbackDrawn)
+			if((r.x0 < x1) && (x0 < r.x1) && (r.y0 < y1) && (y0 < r.y1)) reuse = false;
+	if(reuse)
+	{
+		g_feedbackReuses++;
+		return;
+	}
+	CPartTimer copyTimer(GPU_PART_FEEDBACK_COPY);
+	CopyFeedback(target, 0, 0, target.width, target.height);
+	m_feedbackSource = &target;
+	m_feedbackEpoch = m_alphaEpoch; //after the copy (it counts as a write)
+	m_feedbackDrawn.clear();
+	Dev().BindTarget(target.gpuTarget, DepthNeeded(target));
+	Dev().Viewport(0, 0, target.width, target.height);
+}
+
 void CGSH_Hardware::FlushBatchImpl()
 {
 	GsProfile::CScope gsSection(GsProfile::SECTION_FLUSH);
@@ -6509,6 +6570,51 @@ void CGSH_Hardware::FlushBatchImpl()
 	case GL_TRIANGLE_STRIP: primitive = Gpu::Primitive::TriangleStrip; break;
 	case GL_TRIANGLE_FAN: primitive = Gpu::Primitive::TriangleFan; break;
 	default: break;
+	}
+	if(m_feedbackPending && (m_feedbackPending == m_currentTarget) && (m_unit0Texture == m_feedbackTexture))
+	{
+		//feedback_reuse: the texels this batch samples (its texture coordinates' box, a texel of margin)
+		const auto& t = *m_currentTarget;
+		float minS = 1e9f, minT = 1e9f, maxS = -1e9f, maxT = -1e9f;
+		for(const auto& v : m_batch)
+		{
+			minS = std::min(minS, v.s), maxS = std::max(maxS, v.s);
+			minT = std::min(minT, v.t), maxT = std::max(maxT, v.t);
+		}
+		int32 x0 = static_cast<int32>(std::floor(minS * t.width)) - 1, x1 = static_cast<int32>(std::ceil(maxS * t.width)) + 2;
+		int32 y0 = static_cast<int32>(std::floor(minT * t.height)) - 1, y1 = static_cast<int32>(std::ceil(maxT * t.height)) + 2;
+		ResolveFeedback(x0, y0, x1, y1);
+	}
+	if(m_feedbackSource && (m_feedbackSource == m_currentTarget))
+	{
+		//feedback_reuse: the pixels this batch can touch (its vertices' box, within the scissor)
+		const auto& t = *m_currentTarget;
+		float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
+		bool behind = false;
+		for(const auto& v : m_batch)
+		{
+			if(v.w <= 0) behind = true;
+			float iw = (v.w != 0) ? 1.0f / v.w : 0.0f;
+			float x = (v.x * iw + 1.0f) * 0.5f * t.width, y = (v.y * iw + 1.0f) * 0.5f * t.height;
+			minX = std::min(minX, x), maxX = std::max(maxX, x);
+			minY = std::min(minY, y), maxY = std::max(maxY, y);
+		}
+		const auto& d = m_drawState;
+		FEEDBACK_RECT r;
+		r.x0 = d.scissorX;
+		r.y0 = d.scissorY;
+		r.x1 = d.scissorX + d.scissorWidth;
+		r.y1 = d.scissorY + d.scissorHeight;
+		if(!behind)
+		{
+			r.x0 = std::max(r.x0, static_cast<int32>(std::floor(minX)) - 1);
+			r.y0 = std::max(r.y0, static_cast<int32>(std::floor(minY)) - 1);
+			r.x1 = std::min(r.x1, static_cast<int32>(std::ceil(maxX)) + 2);
+			r.y1 = std::min(r.y1, static_cast<int32>(std::ceil(maxY)) + 2);
+		}
+		if(!d.scissor) r = FEEDBACK_RECT{0, 0, static_cast<int32>(t.width), static_cast<int32>(t.height)};
+		if((r.x1 > r.x0) && (r.y1 > r.y0)) m_feedbackDrawn.push_back(r);
+		if(m_feedbackDrawn.size() > 64) m_feedbackSource = nullptr; //too many to check: copy again next time
 	}
 	Gpu::VERTICES vertices;
 	vertices.cpu = m_batch.data();

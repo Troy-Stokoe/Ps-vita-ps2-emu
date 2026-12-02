@@ -285,6 +285,11 @@ public:
 	static inline uint64 g_stripCoverSkips = 0, g_stripCoverSettles = 0; //strip clears completed, cut short
 	// Copies of the target being drawn made by a draw, not glCopyTexSubImage2D (feedback_draw, on)
 	static inline bool g_feedbackDraw = true;
+	// feedback_reuse (on): a feedback copy (the whole target) is used again while the rectangle sampled has
+	// not been drawn since it was made (RE4 grades its colours in 16 strips, each sampling its own strip:
+	// one copy instead of 16, each of which breaks the GPU scene)
+	static inline bool g_feedbackReuse = true;
+	static inline uint64 g_feedbackCopies = 0, g_feedbackReuses = 0;
 	// Alpha index textures (PSMT8H/4HL/4HH) of render targets converted on the GPU (gpu_alpha_clut, on)
 	static inline bool g_gpuAlphaClut = true;
 	// alpha_clut_reuse (on): an alpha CLUT pass whose inputs are unchanged (the same target
@@ -965,6 +970,11 @@ private:
 	std::unordered_map<GLuint, Gpu::SAMPLER> m_samplers;
 	GLenum m_blendEquation = GL_FUNC_ADD, m_blendSrc = GL_ONE, m_blendDst = GL_ZERO;
 	Gpu::CDevice& Dev();
+	//BindTarget's loadDepth for a target: GL as before (depthKept); others: only once its depth has been used
+	bool DepthNeeded(const TARGET& target)
+	{
+		return (Dev().GetBackend() == Gpu::Backend::Gl) ? target.depthKept : target.depthUsed;
+	}
 	void ActiveUnit(GLenum unit);
 	void BindTex(GLuint texture);
 	void TexParam(GLenum parameter, GLint value);
@@ -1008,6 +1018,18 @@ private:
 	GLuint m_feedbackTexture = 0;
 	GLuint m_feedbackFramebuffer = 0;
 	Gpu::Target m_feedbackGpuTarget = 0;
+	//feedback_reuse: the copy's source, the epoch it was made at, rectangles drawn into the source since
+	struct FEEDBACK_RECT
+	{
+		int32 x0, y0, x1, y1; //pixels, exclusive end
+	};
+	const TARGET* m_feedbackSource = nullptr;
+	TARGET* m_feedbackPending = nullptr; //the bound texture is the copy of this target, made or reused at the draw
+	void CopyFeedback(TARGET& target, uint32 x, uint32 y, uint32 width, uint32 height);
+	void ResolveFeedback(int32 x0, int32 y0, int32 x1, int32 y1);
+	uint64 m_feedbackEpoch = 0;
+	std::vector<FEEDBACK_RECT> m_feedbackDrawn;
+
 	uint32 m_feedbackWidth = 0, m_feedbackHeight = 0;
 	std::vector<uint32> m_frameBuffer;
 	std::vector<uint32> m_transferPixels;

@@ -401,6 +401,7 @@ namespace
 		else if(key == "content_textures") CGSH_Hardware::g_contentTextures = value != 0;
 		else if(key == "gpu_relayout") CGSH_Hardware::g_gpuRelayout = value != 0;
 		else if(key == "feedback_draw") CGSH_Hardware::g_feedbackDraw = value != 0;
+		else if(key == "feedback_reuse") CGSH_Hardware::g_feedbackReuse = value != 0; //a feedback copy used again while the sampled rectangle is not drawn (on)
 		else if(key == "gpu_alpha_clut") CGSH_Hardware::g_gpuAlphaClut = value != 0;
 		else if(key == "target_pixel_blocks") CGSH_Hardware::g_targetPixelBlocks = value != 0; //target uploads and read-backs by GS block
 		else if(key == "depth_force_load") CGSH_Hardware::g_depthForceLoad = value != 0;
@@ -1902,6 +1903,8 @@ namespace
 									if(FILE* diag = std::fopen(VITAPS2_DATA_DIR "/gxm_diag.txt", "w"))
 									{
 										std::fputs(Gpu::GxmDiagnostics(Gpu::Device()).c_str(), diag);
+										std::fprintf(diag, "feedback copies %llu, reuses %llu\n", (unsigned long long)CGSH_Hardware::g_feedbackCopies,
+										             (unsigned long long)CGSH_Hardware::g_feedbackReuses);
 										std::fclose(diag);
 									}
 								}
