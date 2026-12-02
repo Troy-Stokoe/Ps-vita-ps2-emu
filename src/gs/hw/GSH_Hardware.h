@@ -327,6 +327,8 @@ public:
 	//readback_neon_check: each direct copy is also read by glReadPixels and the pixels compared
 	static inline bool g_readbackNeonCheck = false;
 	static inline uint64 g_readbackNeonDiffers = 0;
+	//Texture uploads by cause (perf.csv tex_up_new, tex_up_gen): no GPU copy yet, GS memory changed since
+	static inline uint64 g_texUploadNew = 0, g_texUploadGen = 0;
 	static inline uint64 g_solidReadbacks = 0, g_solidReadbackPixels = 0, g_solidReadbackMismatches = 0, g_solidLearned = 0, g_solidBorderPixels = 0, g_solidLearnFailures = 0;
 	static inline uint32 g_solidFirstMismatch[4] = {}; //x, y, GPU pixel, pixel written (solid_readback_check)
 	static inline uint64 g_alphaClutReuses = 0, g_alphaClutPassesTotal = 0;

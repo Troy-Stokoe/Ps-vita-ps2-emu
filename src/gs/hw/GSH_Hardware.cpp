@@ -2881,6 +2881,8 @@ void CGSH_Hardware::BindTexture()
 	}
 	else if(!glTexture.texture || (glTexture.generation != texture->GetGeneration()))
 	{
+		if(!glTexture.texture) g_texUploadNew++;
+		else g_texUploadGen++;
 		uint64 decodeStart = NowUs();
 		texture->DecodeAll();
 		GetTimes().texDecodeUs += NowUs() - decodeStart;
