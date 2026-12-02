@@ -612,7 +612,7 @@ namespace
 			uint64_t uploadUs = 0, uploadBytes = 0, updates = 0, setImages = 0, orphans = 0, textures = 0;
 			uint64_t allocUs = 0, allocs = 0, renderTargetUs = 0, renderTargets = 0, targets = 0;
 			uint64_t finishUs = 0, finishes = 0, copyBytes = 0, scenes = 0;
-			uint64_t allocWaits = 0;
+			uint64_t allocWaits = 0, readMoves = 0;
 			uint64_t beginUs = 0, endUs = 0, drawPrepareUs = 0, drawUniformUs = 0, drawIssueUs = 0, uniformBytes = 0;
 		};
 		STATS m_stats;
@@ -678,6 +678,10 @@ namespace
 		uint32_t m_scenesPerFrame = 8; //16 refused (805B0003)
 		//CopyTargetToTexture's own scene covers the copied rectangle only (a sub-surface; false: the whole destination)
 		bool m_copySubSurface = true;
+		//A target read back moves its color to LPDDR (read 200 MB/s against 170 from CDRAM), once
+		bool m_readBackToLpddr = true;
+		//Fence waits spin this long before sleeping (us)
+		uint64_t m_spinUs = 2000;
 		uint32_t m_firstRenderTargetError = 0, m_refusedScenesPerFrame = 0; //GXM refused a render target with this many scenes
 		bool m_profileOn = false;
 		//Self test: us a call of sceGxmSetFragmentProgram alternating between the cached batch programs (0 when fewer than 2)
@@ -1220,7 +1224,11 @@ namespace
 		if(static_cast<int32_t>(fence - m_lastSubmitted) > 0) return; //never submitted
 		if(IsComplete(fence)) return;
 		uint64_t start = NowUs();
-		while(!IsComplete(fence)) sceKernelDelayThread(50);
+		//Spin first (a thread sleep wakes late), then sleep in short steps
+		while(!IsComplete(fence) && (NowUs() - start < m_spinUs))
+		{
+		}
+		while(!IsComplete(fence)) sceKernelDelayThread(20);
 		m_stats.waitUs += NowUs() - start;
 		m_stats.waits++;
 	}
@@ -2118,6 +2126,25 @@ namespace
 		{
 			TEXTURE* color = GetTexture(TargetColor(handle));
 			if(!color) return;
+			//A target read back goes to LPDDR for good (CPU reads 200 MB/s there, 170 from CDRAM); the GPU is done
+			//with its last scene (SyncTarget), its texels move once
+			if(m_readBackToLpddr && (color->memory.heap == 2))
+			{
+				if(!IsComplete(color->lastRead)) WaitFence(color->lastRead);
+				ALLOCATION memory = HeapAlloc(color->stride * color->height, 256, 0);
+				if(memory && (memory.heap == 0))
+				{
+					CopyFromGpu(memory.cpu, color->memory.cpu, color->stride * color->height);
+					FreeLater(color->memory, Later(color->lastRead, color->lastWrite));
+					color->memory = memory;
+					color->descValid = false;
+					m_stats.readMoves++;
+				}
+				else if(memory)
+				{
+					HeapFree(memory);
+				}
+			}
 			base = color->memory.cpu;
 			stride = color->stride;
 			targetWidth = color->width;
