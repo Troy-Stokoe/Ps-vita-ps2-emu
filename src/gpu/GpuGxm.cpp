@@ -617,6 +617,47 @@ namespace
 			uint64_t beginUs = 0, endUs = 0, drawPrepareUs = 0, drawUniformUs = 0, drawIssueUs = 0, uniformBytes = 0;
 		};
 		STATS m_stats;
+		//Why scenes end (profile): set for the length of a call, read by EndScene
+		enum END_REASON : uint8_t
+		{
+			END_OTHER,
+			END_BIND,        //BindTarget to another target (or depth coming into use)
+			END_READBACK,    //ReadPixels, SyncTarget
+			END_COPY_SOURCE, //CopyTargetToTexture from the open scene's target
+			END_COPY_SCENE,  //CopyTargetToTexture's own scene on the destination
+			END_PRESENT,
+			END_TEXTURE,     //SetTextureImage, UpdateTexture, DestroyTexture, TextureData on a texture in use
+			END_TARGET,      //DestroyTarget
+			END_FINISH,
+			END_RING,        //the copy ring full
+			END_DEPTH_CLEAR, //a ClearDepth with no draw stored
+			END_MEMORY,      //GPU memory waits, MapBuffer
+			END_COUNT
+		};
+		uint8_t m_endReason = END_OTHER;
+		struct END_REASON_SCOPE
+		{
+			uint8_t& reason;
+			uint8_t previous;
+			END_REASON_SCOPE(uint8_t& r, uint8_t value)
+			    : reason(r)
+			    , previous(r)
+			{
+				if(reason == END_OTHER) reason = value;
+			}
+			~END_REASON_SCOPE()
+			{
+				reason = previous;
+			}
+		};
+		uint64_t m_sceneEnds[END_COUNT] = {};
+		uint32_t m_sceneDraws = 0;           //draws (and clears, copies) in the open scene
+		uint32_t m_bindToWidth = 0, m_bindToHeight = 0;
+		struct BIND_SWITCH
+		{
+			uint64_t count = 0, draws = 0, few = 0; //few: scenes of 2 draws or fewer
+		};
+		std::map<uint64_t, BIND_SWITCH> m_bindSwitches; //from width, height -> to width, height
 		enum CALL
 		{
 			CALL_CreateTexture,
@@ -901,6 +942,7 @@ namespace
 		void FlushPendingDepthClear()
 		{
 			if(!m_pendingDepthClear || m_sceneOpen) return;
+			END_REASON_SCOPE endReason(m_endReason, END_DEPTH_CLEAR);
 			//A scene with the clear drawn (GXM stores nothing for a scene without draws)
 			float value = m_pendingDepthValue;
 			m_pendingDepthClear = false;
@@ -999,6 +1041,24 @@ namespace
 		std::fprintf(m_profileFile, "  scenes with depth %.1f (started by a clear %.1f); scenes: begin %.2f ms, end %.2f ms; Draw: geometry %.2f ms, uniforms %.2f ms (%.0f KB), issue %.2f ms\n", per(s.depthScenes),
 		             per(s.depthClearsAsBackground), ms(s.beginUs), ms(s.endUs),
 		             ms(s.drawPrepareUs), ms(s.drawUniformUs), per(s.uniformBytes) / 1024, ms(s.drawIssueUs));
+		static const char* endNames[] = {"other", "bind", "readback", "copy source", "copy scene", "present", "texture", "target destroyed", "finish", "copy ring", "depth clear", "memory"};
+		std::fprintf(m_profileFile, "  scene ends a frame:");
+		for(uint32_t n = 0; n < END_COUNT; n++)
+			if(m_sceneEnds[n]) std::fprintf(m_profileFile, " %s %.2f", endNames[n], per(m_sceneEnds[n]));
+		std::fprintf(m_profileFile, "\n  bind switches a frame (from -> to: count, draws a scene, scenes of <= 2 draws):");
+		std::vector<std::pair<uint64_t, BIND_SWITCH>> switches(m_bindSwitches.begin(), m_bindSwitches.end());
+		std::sort(switches.begin(), switches.end(), [](const auto& a, const auto& b) { return a.second.count > b.second.count; });
+		for(size_t n = 0; n < std::min<size_t>(switches.size(), 10); n++)
+		{
+			uint64_t key = switches[n].first;
+			const auto& entry = switches[n].second;
+			std::fprintf(m_profileFile, " %ux%u->%ux%u: %.2f, %.1f, %.2f;", static_cast<unsigned>(key >> 48), static_cast<unsigned>((key >> 32) & 0xFFFF),
+			             static_cast<unsigned>((key >> 16) & 0xFFFF), static_cast<unsigned>(key & 0xFFFF), per(entry.count),
+			             static_cast<double>(entry.draws) / std::max<uint64_t>(entry.count, 1), per(entry.few));
+		}
+		std::fprintf(m_profileFile, "\n");
+		std::memset(m_sceneEnds, 0, sizeof(m_sceneEnds));
+		m_bindSwitches.clear();
 		static const char* callNames[] = {"CreateTexture", "SetTextureImage", "UpdateTexture", "DestroyTexture", "TextureData", "CreateTarget", "DestroyTarget", "BindTarget", "ClearColor", "ClearDepth", "CopyTargetToTexture", "ReadPixels", "SyncTarget", "CreateBuffer", "MapBuffer", "DestroyBuffer", "AllocTransient", "DrawBatch", "Draw", "SetUniform", "Present"};
 		std::fprintf(m_profileFile, "  calls, ms a frame (count):");
 		for(uint32_t n = 0; n < CALL_COUNT; n++)
@@ -1272,6 +1332,7 @@ namespace
 
 	ALLOCATION CGxmDevice::HeapAlloc(uint32_t size, uint32_t alignment, uint8_t heap)
 	{
+		END_REASON_SCOPE endReason(m_endReason, END_MEMORY);
 		uint64_t start = NowUs();
 		ALLOCATION allocation = m_heaps[heap].Alloc(size, alignment);
 		if(!allocation && !m_deferred.empty())
@@ -1565,6 +1626,16 @@ namespace
 	void CGxmDevice::EndScene()
 	{
 		if(!m_sceneOpen) return;
+		m_sceneEnds[m_endReason]++;
+		if(m_profileFile && (m_endReason == END_BIND))
+		{
+			uint64_t key = (static_cast<uint64_t>(m_sceneWidth) << 48) | (static_cast<uint64_t>(m_sceneHeight) << 32) | (m_bindToWidth << 16) | m_bindToHeight;
+			auto& entry = m_bindSwitches[key];
+			entry.count++;
+			entry.draws += m_sceneDraws;
+			if(m_sceneDraws <= 2) entry.few++;
+		}
+		m_sceneDraws = 0;
 		SceGxmNotification notification;
 		notification.address = m_notify;
 		notification.value = m_nextScene;
@@ -1673,6 +1744,7 @@ namespace
 
 	void CGxmDevice::Present(bool waitVblank)
 	{
+		END_REASON_SCOPE endReason(m_endReason, END_PRESENT);
 		CALL_TIMER callTimer(this, CALL_Present);
 		FlushPendingDepthClear();
 		//The screen's scene ends here (an empty frame still shows the back buffer)
@@ -1699,6 +1771,7 @@ namespace
 
 	void CGxmDevice::Finish()
 	{
+		END_REASON_SCOPE endReason(m_endReason, END_FINISH);
 		uint64_t start = NowUs();
 		FlushPendingDepthClear();
 		if(m_sceneOpen) EndScene();
@@ -1747,6 +1820,7 @@ namespace
 
 	void CGxmDevice::SetTextureImage(Texture handle, uint32_t width, uint32_t height, const void* pixels)
 	{
+		END_REASON_SCOPE endReason(m_endReason, END_TEXTURE);
 		CALL_TIMER callTimer(this, CALL_SetTextureImage);
 		TEXTURE* texture = GetTexture(handle);
 		if(!texture || !width || !height) return;
@@ -1783,6 +1857,7 @@ namespace
 
 	void CGxmDevice::UpdateTexture(Texture handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height, const void* pixels, uint32_t strideBytes)
 	{
+		END_REASON_SCOPE endReason(m_endReason, END_TEXTURE);
 		CALL_TIMER callTimer(this, CALL_UpdateTexture);
 		TEXTURE* texture = GetTexture(handle);
 		if(!texture || !pixels) return;
@@ -1823,6 +1898,7 @@ namespace
 
 	void CGxmDevice::DestroyTexture(Texture handle)
 	{
+		END_REASON_SCOPE endReason(m_endReason, END_TEXTURE);
 		CALL_TIMER callTimer(this, CALL_DestroyTexture);
 		TEXTURE* texture = GetTexture(handle);
 		if(!texture) return;
@@ -1839,6 +1915,7 @@ namespace
 
 	void* CGxmDevice::TextureData(Texture handle, uint32_t& strideBytes)
 	{
+		END_REASON_SCOPE endReason(m_endReason, END_TEXTURE);
 		CALL_TIMER callTimer(this, CALL_TextureData);
 		TEXTURE* texture = GetTexture(handle);
 		if(!texture) return nullptr;
@@ -1909,6 +1986,7 @@ namespace
 
 	void CGxmDevice::DestroyTarget(Target handle)
 	{
+		END_REASON_SCOPE endReason(m_endReason, END_TARGET);
 		CALL_TIMER callTimer(this, CALL_DestroyTarget);
 		TARGET* target = GetTarget(handle);
 		if(!target) return;
@@ -1930,6 +2008,18 @@ namespace
 
 	void CGxmDevice::BindTarget(Target handle, bool loadDepth)
 	{
+		END_REASON_SCOPE endReason(m_endReason, END_BIND);
+		m_bindToWidth = m_bindToHeight = 0;
+		if(handle == 0)
+		{
+			m_bindToWidth = m_screenWidth;
+			m_bindToHeight = m_screenHeight;
+		}
+		else if(TEXTURE* to = GetTexture(TargetColor(handle)))
+		{
+			m_bindToWidth = to->width;
+			m_bindToHeight = to->height;
+		}
 		CALL_TIMER callTimer(this, CALL_BindTarget);
 		if(handle && !GetTarget(handle)) return;
 		if(handle == m_bound)
@@ -1996,6 +2086,7 @@ namespace
 		sceGxmSetUniformDataF(uniforms, m_clearColorParam, 0, 4, colorValues);
 		sceGxmSetVertexStream(m_context, 0, vertices);
 		sceGxmDraw(m_context, SCE_GXM_PRIMITIVE_TRIANGLE_STRIP, SCE_GXM_INDEX_FORMAT_U16, m_sequence.cpu, 4);
+		m_sceneDraws++;
 	}
 
 	void CGxmDevice::ClearColor(uint32_t rgba)
@@ -2040,10 +2131,12 @@ namespace
 		sceGxmSetFragmentTexture(m_context, m_copyTextureUnit, source);
 		sceGxmSetVertexStream(m_context, 0, vertices);
 		sceGxmDraw(m_context, SCE_GXM_PRIMITIVE_TRIANGLE_STRIP, SCE_GXM_INDEX_FORMAT_U16, m_sequence.cpu, 4);
+		m_sceneDraws++;
 	}
 
 	void CGxmDevice::CopyTargetToTexture(Target sourceHandle, int32_t sx, int32_t sy, Texture destinationHandle, int32_t dx, int32_t dy, uint32_t width, uint32_t height)
 	{
+		END_REASON_SCOPE endReason(m_endReason, END_COPY_SOURCE);
 		CALL_TIMER callTimer(this, CALL_CopyTargetToTexture);
 		TEXTURE* destination = GetTexture(destinationHandle);
 		if(!destination || (destination->format != TextureFormat::Rgba8) || !width || !height) return;
@@ -2128,6 +2221,7 @@ namespace
 			destination->lastWrite = m_nextScene;
 			CopyQuad(quad, sourceDesc, u0, v0, u1, v1, x0, y0, x1, y1);
 			if(source) source->lastRead = m_nextScene;
+			m_endReason = END_COPY_SCENE;
 			EndScene();
 			return;
 		}
@@ -2136,6 +2230,7 @@ namespace
 
 	void CGxmDevice::SyncTarget(Target handle)
 	{
+		END_REASON_SCOPE endReason(m_endReason, END_READBACK);
 		CALL_TIMER callTimer(this, CALL_SyncTarget);
 		if(handle == 0)
 		{
@@ -2151,6 +2246,7 @@ namespace
 
 	void CGxmDevice::ReadPixels(Target handle, int32_t x, int32_t y, uint32_t width, uint32_t height, void* pixels)
 	{
+		END_REASON_SCOPE endReason(m_endReason, END_READBACK);
 		CALL_TIMER callTimer(this, CALL_ReadPixels);
 		SyncTarget(handle);
 		const uint8_t* base = nullptr;
@@ -2230,6 +2326,7 @@ namespace
 
 	void* CGxmDevice::MapBuffer(Buffer handle)
 	{
+		END_REASON_SCOPE endReason(m_endReason, END_MEMORY);
 		CALL_TIMER callTimer(this, CALL_MapBuffer);
 		BUFFER* buffer = GetBuffer(handle);
 		if(!buffer) return nullptr;
@@ -2397,6 +2494,7 @@ namespace
 
 	bool CGxmDevice::PrepareGeometry(Primitive primitive, const VERTICES& v, uint32_t stride)
 	{
+		END_REASON_SCOPE endReason(m_endReason, END_RING);
 		if(TryPrepareGeometry(primitive, v, stride)) return true;
 		//The copy ring is full with this scene's data: end the scene (it resumes) and try again
 		EndScene();
@@ -2408,6 +2506,7 @@ namespace
 
 	void CGxmDevice::IssueGeometry(const VERTICES&)
 	{
+		m_sceneDraws++;
 		for(auto handle : m_partBuffers)
 			if(BUFFER* buffer = GetBuffer(handle)) buffer->lastRead = m_nextScene;
 		for(const auto& part : m_parts)
