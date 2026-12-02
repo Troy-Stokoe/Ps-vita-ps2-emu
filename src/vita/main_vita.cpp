@@ -1903,6 +1903,14 @@ namespace
 									if(FILE* diag = std::fopen(VITAPS2_DATA_DIR "/gxm_diag.txt", "w"))
 									{
 										std::fputs(Gpu::GxmDiagnostics(Gpu::Device()).c_str(), diag);
+										for(int d = 0; d < 2; d++)
+										{
+											std::fprintf(diag, "%s pixels by cause:", d ? "uploaded" : "read back");
+											for(int cause = 0; cause < 16; cause++)
+												if(CGSH_Hardware::g_roundTripPixels[d][cause])
+													std::fprintf(diag, " %d:%llu", cause, (unsigned long long)CGSH_Hardware::g_roundTripPixels[d][cause]);
+											std::fprintf(diag, "\n");
+										}
 										std::fprintf(diag, "feedback copies %llu, reuses %llu\n", (unsigned long long)CGSH_Hardware::g_feedbackCopies,
 										             (unsigned long long)CGSH_Hardware::g_feedbackReuses);
 										std::fclose(diag);

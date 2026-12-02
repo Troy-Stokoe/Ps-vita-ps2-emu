@@ -1322,7 +1322,7 @@ void CGSH_Hardware::ReadBackBlocks(TARGET& target, const std::vector<uint32>& bl
 	FlushBatch();
 	const auto& layout = TargetPixels::GetBlockLayout(target.psm);
 	uint32 bw = layout.width, bh = layout.height, blocksW = target.width / bw;
-	Dev().BindTarget(target.gpuTarget, DepthNeeded(target));
+	if(Dev().GetBackend() == Gpu::Backend::Gl) Dev().BindTarget(target.gpuTarget, DepthNeeded(target)); //GXM: ReadPixels takes the target (no scene break)
 	SyncForReadback();
 	for(uint32 index : blocks)
 	{
@@ -2070,7 +2070,7 @@ void CGSH_Hardware::DownloadTarget(TARGET& target, uint32 rowBegin, uint32 rowEn
 		else
 			learn = true;
 	}
-	Dev().BindTarget(target.gpuTarget, DepthNeeded(target));
+	if(Dev().GetBackend() == Gpu::Backend::Gl) Dev().BindTarget(target.gpuTarget, DepthNeeded(target)); //GXM: ReadPixels takes the target (no scene break)
 	SyncForReadback();
 	if(solid)
 	{
