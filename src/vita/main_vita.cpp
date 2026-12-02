@@ -74,6 +74,7 @@
 #include "JitCacheSetup.h"
 #include "GxmCore.h"
 #include "GpuGxm.h"
+#include "GpuGlDevice.h"
 #include "ee/PS2OS.h"
 #include "iop/IopBios.h"
 #include "Theme.h"
@@ -244,7 +245,10 @@ namespace
 	{
 		Gfx::Flush();
 		CGSH_Hardware::g_bufferSwaps++; //world_scratch: scratch memory taken before this swap is not used after it
-		vglSwapBuffers(GL_FALSE);
+		if(GpuGl::g_active)
+			vglSwapBuffers(GL_FALSE);
+		else
+			Gpu::Device().Present(false);
 	}
 
 	bool HasShaderCompiler()
@@ -2139,7 +2143,8 @@ namespace
 			if(g_drainEvery != 0 && (++g_drainPresents % g_drainEvery) == 0)
 			{
 				uint64_t drainStart = sceKernelGetProcessTimeWide();
-				glFinish();
+				if(GpuGl::g_active) glFinish();
+				else Gpu::Device().Finish();
 				uint64_t drainUs = sceKernelGetProcessTimeWide() - drainStart;
 				g_drainUs += drainUs;
 				g_drainMaxUs = std::max(g_drainMaxUs, drainUs);
@@ -2402,12 +2407,40 @@ int main()
 			}
 		}
 	}
-	// Compiled fixed-function shaders are cached so they are only built once.
-	sceIoMkdir(VITAPS2_DATA_DIR "/shaders", 0777);
-	vglSetShaderCachePath(VITAPS2_DATA_DIR "/shaders/");
-	CGSH_Hardware::g_glObjectDumpPath = VITAPS2_DATA_DIR "/globjects.txt";
-	vglInitExtended(0x80000, SCREEN_WIDTH, SCREEN_HEIGHT, GL_RAM_LEFT_FREE, SCE_GXM_MULTISAMPLE_NONE);
-	vglWaitVblankStart(GL_TRUE);
+	//GPU back end (docs/GXM_RENDERER.md): native GXM when ux0:data/VitaPS2/gpu_gxm.txt is present, else vitaGL.
+	//GXM and vitaGL cannot share the process: with GXM no GL call may run (GpuGl::g_active)
+	static std::unique_ptr<Gpu::CDevice> gxmDevice;
+	{
+		SceIoStat stat;
+		if(sceIoGetstat(VITAPS2_DATA_DIR "/gpu_gxm.txt", &stat) >= 0)
+		{
+			sceIoMkdir(VITAPS2_DATA_DIR "/gxp", 0777);
+			Gpu::SetGxmShaderCacheDir(VITAPS2_DATA_DIR "/gxp");
+			gxmDevice = Gpu::CreateGxm();
+			std::string error;
+			if(gxmDevice->Init(SCREEN_WIDTH, SCREEN_HEIGHT, error))
+			{
+				Gpu::SetDevice(gxmDevice.get());
+				GpuGl::g_active = false;
+				std::printf("gpu: native GXM\n");
+			}
+			else
+			{
+				std::printf("gpu: GXM failed (%s), vitaGL\n", error.c_str());
+				gxmDevice->Shutdown();
+				gxmDevice.reset();
+			}
+		}
+	}
+	if(GpuGl::g_active)
+	{
+		// Compiled fixed-function shaders are cached so they are only built once.
+		sceIoMkdir(VITAPS2_DATA_DIR "/shaders", 0777);
+		vglSetShaderCachePath(VITAPS2_DATA_DIR "/shaders/");
+		CGSH_Hardware::g_glObjectDumpPath = VITAPS2_DATA_DIR "/globjects.txt";
+		vglInitExtended(0x80000, SCREEN_WIDTH, SCREEN_HEIGHT, GL_RAM_LEFT_FREE, SCE_GXM_MULTISAMPLE_NONE);
+		vglWaitVblankStart(GL_TRUE);
+	}
 	if(!Gfx::Init())
 	{
 		CpuScreen_ShowMessage("Graphics initialization failed", "vitaGL could not create the UI textures.\nPlease report this with log.txt.");
@@ -2429,7 +2462,7 @@ int main()
 	//Read-back self test (glReadPixels against the texture's memory): ux0:data/VitaPS2/readback_test.txt present
 	{
 		SceIoStat stat;
-		if(sceIoGetstat(VITAPS2_DATA_DIR "/readback_test.txt", &stat) >= 0)
+		if(GpuGl::g_active && (sceIoGetstat(VITAPS2_DATA_DIR "/readback_test.txt", &stat) >= 0))
 		{
 			sceIoRemove(VITAPS2_DATA_DIR "/readback_test_result.txt");
 			CGSH_Hardware::RunReadbackSelfTest(VITAPS2_DATA_DIR "/readback_test_result.txt");
@@ -2438,7 +2471,7 @@ int main()
 	//Shader self test (vitaGL's GLSL translation): ux0:data/VitaPS2/shader_test.txt present
 	{
 		SceIoStat stat;
-		if(sceIoGetstat(VITAPS2_DATA_DIR "/shader_test.txt", &stat) >= 0)
+		if(GpuGl::g_active && (sceIoGetstat(VITAPS2_DATA_DIR "/shader_test.txt", &stat) >= 0))
 		{
 			sceIoRemove(VITAPS2_DATA_DIR "/shader_test_result.txt");
 			CGSH_Hardware::RunShaderSelfTest(VITAPS2_DATA_DIR "/shader_test_result.txt");
