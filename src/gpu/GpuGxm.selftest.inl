@@ -795,8 +795,34 @@ std::string Gpu::GxmApiSelfTest()
 				uint64_t neon = NowUs() - begin;
 				begin = NowUs();
 				std::memcpy(out.data(), memory.base, 1024 * 1024);
-				test.Note("info read 1 MB from %s: NEON %llu us, memcpy %llu us\n", names[k], static_cast<unsigned long long>(neon),
-				          static_cast<unsigned long long>(NowUs() - begin));
+				uint64_t plain = NowUs() - begin;
+				//256-byte blocks (d0-d31)
+				begin = NowUs();
+				{
+					const uint8_t* s = static_cast<const uint8_t*>(memory.base);
+					uint8_t* d = out.data();
+					for(uint32_t i = 0; i < 4096; i++)
+						asm volatile("vldm %[s]!, {d0-d15}\n\tvldm %[s]!, {d16-d31}\n\tvstm %[d]!, {d0-d15}\n\tvstm %[d]!, {d16-d31}\n\t"
+						             : [s] "+r"(s), [d] "+r"(d)
+						             :
+						             : "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15", "d16", "d17", "d18",
+						               "d19", "d20", "d21", "d22", "d23", "d24", "d25", "d26", "d27", "d28", "d29", "d30", "d31", "memory");
+				}
+				uint64_t wide = NowUs() - begin;
+				//32-byte ldm/stm of 8 registers
+				begin = NowUs();
+				{
+					const uint32_t* s = static_cast<const uint32_t*>(memory.base);
+					uint32_t* d = reinterpret_cast<uint32_t*>(out.data());
+					for(uint32_t i = 0; i < 32768; i++, s += 8, d += 8)
+					{
+						uint32_t a = s[0], b = s[1], c = s[2], e = s[3], f = s[4], g = s[5], h = s[6], j = s[7];
+						d[0] = a, d[1] = b, d[2] = c, d[3] = e, d[4] = f, d[5] = g, d[6] = h, d[7] = j;
+					}
+				}
+				test.Note("info read 1 MB from %s: NEON 128 B %llu us, NEON 256 B %llu us, 32 B words %llu us, memcpy %llu us\n", names[k],
+				          static_cast<unsigned long long>(neon), static_cast<unsigned long long>(wide), static_cast<unsigned long long>(NowUs() - begin),
+				          static_cast<unsigned long long>(plain));
 				Gxm::Free(memory, kinds[k]);
 			}
 		}
@@ -806,16 +832,19 @@ std::string Gpu::GxmApiSelfTest()
 			uint32_t spf;
 			bool depth, load;
 			uint8_t heap; //target memory: 0 LPDDR, 2 CDRAM
+			uint32_t height; //448: 512x448, RE4's frame
 		};
-		const SCENE_CASE sceneCases[] = {{1, true, true, 0}, {8, true, true, 0}, {8, false, false, 0}, {8, true, true, 2}, {8, false, false, 2}};
+		const SCENE_CASE sceneCases[] = {{1, true, true, 0, 256}, {8, true, true, 0, 256}, {8, true, true, 2, 256}, {8, false, false, 2, 256}, {8, true, true, 2, 448}};
 		uint32_t caseIndex = 0;
 		for(const auto& sc : sceneCases)
 		{
 			uint32_t spf = sc.spf;
 			gpu.m_scenesPerFrame = spf;
 			gpu.m_targetHeap = sc.heap;
-			uint32_t width = 256 + 8 * caseIndex++; //a size of its own: a render target object made with this setting
-			Texture colorA = gpu.CreateTexture(width, 256, TextureFormat::Rgba8, nullptr), colorB = gpu.CreateTexture(width, 256, TextureFormat::Rgba8, nullptr);
+			uint32_t height = sc.height;
+			uint32_t width = (height == 448) ? 512 : 256 + 8 * caseIndex; //a size of its own: a render target object made with this setting
+			caseIndex++;
+			Texture colorA = gpu.CreateTexture(width, height, TextureFormat::Rgba8, nullptr), colorB = gpu.CreateTexture(width, height, TextureFormat::Rgba8, nullptr);
 			Target a = gpu.CreateTarget(colorA, sc.depth), b = gpu.CreateTarget(colorB, sc.depth);
 			gpu.Finish();
 			uint64_t begin = NowUs();
@@ -824,22 +853,93 @@ std::string Gpu::GxmApiSelfTest()
 				for(Target t : {a, b})
 				{
 					gpu.BindTarget(t, sc.load);
-					View(width, 256);
+					View(width, height);
 					std::vector<BATCH_VERTEX> v;
-					Quad(v, 0, 0, static_cast<float>(width), 256, Rgba(n, 0, 0, 0x80));
+					Quad(v, 0, 0, static_cast<float>(width), static_cast<float>(height), Rgba(n, 0, 0, 0x80));
 					draw(DRAW_STATE(), v);
 				}
 			}
 			gpu.BindTarget(0, false);
 			uint64_t submitted = NowUs();
 			gpu.Finish();
-			test.Note("info 80 scenes on one render target object, scenesPerFrame %u, depth %d, loaded %d, %s: CPU %llu us, GPU done %llu us later\n", spf,
+			test.Note("info 80 scenes %ux%u (one render target object), scenesPerFrame %u, depth %d, loaded %d, %s: CPU %llu us, GPU done %llu us later\n", width, height, spf,
 			          sc.depth ? 1 : 0, sc.load ? 1 : 0, sc.heap ? "CDRAM" : "LPDDR",
 			          static_cast<unsigned long long>(submitted - begin), static_cast<unsigned long long>(NowUs() - submitted));
 			gpu.DestroyTarget(a);
 			gpu.DestroyTarget(b);
 			gpu.DestroyTexture(colorA);
 			gpu.DestroyTexture(colorB);
+		}
+		//RE4's feedback copies: 16 strips of a 512x448 target with depth, each drawn, copied to a texture and sampled
+		//back; the copy as CopyTargetToTexture (whole-texture scene, sub-surface scene) or as the renderer's
+		//BindTarget + quad into a feedback target
+		{
+			Texture mainColor = gpu.CreateTexture(512, 448, TextureFormat::Rgba8, nullptr), feedback = gpu.CreateTexture(512, 448, TextureFormat::Rgba8, nullptr);
+			Target main = gpu.CreateTarget(mainColor, true), feedbackTarget = gpu.CreateTarget(feedback, false);
+			const char* names[] = {"CopyTargetToTexture, whole-texture scene", "CopyTargetToTexture, sub-surface scene", "BindTarget + quad (renderer)"};
+			for(int mode = 0; mode < 3; mode++)
+			{
+				gpu.m_copySubSurface = (mode == 1);
+				gpu.BindTarget(main, false);
+				View(512, 448);
+				gpu.ClearColor(0);
+				gpu.ClearDepth(0);
+				gpu.Finish();
+				uint64_t begin = NowUs();
+				for(int frame = 0; frame < 4; frame++)
+				{
+					for(uint32_t strip = 0; strip < 16; strip++)
+					{
+						uint32_t y = strip * 28;
+						std::vector<BATCH_VERTEX> v;
+						Quad(v, 0, static_cast<float>(y), 512, static_cast<float>(y + 28), Rgba(strip * 8, 0x40, 0, 0x80));
+						draw(DRAW_STATE(), v);
+						if(mode < 2)
+						{
+							gpu.CopyTargetToTexture(main, 0, y, feedback, 0, y, 512, 28);
+						}
+						else
+						{
+							gpu.BindTarget(feedbackTarget, false);
+							View(512, 448);
+							DRAW_STATE copy;
+							copy.textured = copy.decal = copy.textureAlpha = copy.textureAlphaDoubled = true;
+							copy.texture = mainColor;
+							v.clear();
+							Quad(v, 0, static_cast<float>(y), 512, static_cast<float>(y + 28), 0xFFFFFFFF, 0.5f, 0, y / 448.0f, 1, (y + 28) / 448.0f);
+							draw(copy, v);
+							gpu.BindTarget(main, true);
+							View(512, 448);
+						}
+						DRAW_STATE sample;
+						sample.textured = sample.decal = sample.textureAlpha = sample.textureAlphaDoubled = true;
+						sample.texture = feedback;
+						v.clear();
+						Quad(v, 0, static_cast<float>(y), 64, static_cast<float>(y + 28), 0xFFFFFFFF, 0.5f, 0, y / 448.0f, 0.125f, (y + 28) / 448.0f);
+						draw(sample, v);
+					}
+				}
+				gpu.BindTarget(0, false);
+				uint64_t submitted = NowUs();
+				gpu.Finish();
+				uint64_t finished = NowUs();
+				test.Note("info 4 frames of 16 feedback strips (512x448), %s: CPU %.2f ms a frame, GPU done %.2f ms later in all\n", names[mode],
+				          (submitted - begin) / 4000.0, (finished - submitted) / 1000.0);
+				//The copy is right: strip 5's color in the texture
+				uint32_t stride = 0;
+				auto data = static_cast<const uint8_t*>(gpu.TextureData(feedback, stride));
+				std::snprintf(what, sizeof(what), "feedback strip copied, %s", names[mode]);
+				test.Check(what, data ? *reinterpret_cast<const uint32_t*>(data + (5 * 28 + 3) * stride + 200 * 4) : 0, Rgba(5 * 8, 0x40, 0, 0xFF));
+				//Clear the texture's strip for the next mode
+				std::vector<uint32_t> zero(512 * 28, 0);
+				gpu.UpdateTexture(feedback, 0, 5 * 28, 512, 28, zero.data(), 0);
+				gpu.BindTarget(main, true);
+			}
+			gpu.m_copySubSurface = true;
+			gpu.DestroyTarget(main);
+			gpu.DestroyTarget(feedbackTarget);
+			gpu.DestroyTexture(mainColor);
+			gpu.DestroyTexture(feedback);
 		}
 		test.Note("info render target refused: %08X with %u scenes a frame\n", gpu.m_firstRenderTargetError, gpu.m_refusedScenesPerFrame);
 		gpu.m_scenesPerFrame = 8;

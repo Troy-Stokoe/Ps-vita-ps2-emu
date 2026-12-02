@@ -154,40 +154,78 @@ namespace
 			size = AlignUp(std::max<uint32_t>(size, 1), 16);
 			for(uint32_t pass = 0; pass < 2; pass++)
 			{
+				//Best fit: the smallest free block that holds it (keeps large blocks for large textures)
+				int32_t bestChunk = -1;
+				uint32_t bestKey = 0, bestWaste = 0xFFFFFFFFu;
 				for(size_t c = 0; c < m_chunks.size(); c++)
 				{
 					auto& chunk = m_chunks[c];
 					if(!chunk.memory) continue;
-					for(auto it = chunk.free.begin(); it != chunk.free.end(); ++it)
+					for(const auto& block : chunk.free)
 					{
-						uint32_t start = AlignUp(it->first, alignment);
-						uint32_t end = it->first + it->second;
+						uint32_t start = AlignUp(block.first, alignment);
+						uint32_t end = block.first + block.second;
 						if(start + size > end) continue;
-						uint32_t before = start - it->first, after = end - (start + size);
-						uint32_t freeStart = it->first;
-						chunk.free.erase(it);
-						if(before) chunk.free[freeStart] = before;
-						if(after) chunk.free[start + size] = after;
-						ALLOCATION allocation;
-						allocation.chunk = static_cast<int32_t>(c);
-						allocation.offset = start;
-						allocation.size = size;
-						allocation.cpu = static_cast<uint8_t*>(chunk.memory.base) + start;
-						allocation.heap = m_index;
-						m_used += size;
-						return allocation;
+						uint32_t waste = block.second - size;
+						if(waste < bestWaste)
+						{
+							bestWaste = waste;
+							bestChunk = static_cast<int32_t>(c);
+							bestKey = block.first;
+							if(waste == 0) break;
+						}
 					}
+					if(bestWaste == 0) break;
+				}
+				if(bestChunk >= 0)
+				{
+					auto& chunk = m_chunks[bestChunk];
+					auto it = chunk.free.find(bestKey);
+					uint32_t start = AlignUp(it->first, alignment);
+					uint32_t end = it->first + it->second;
+					uint32_t before = start - it->first, after = end - (start + size);
+					uint32_t freeStart = it->first;
+					chunk.free.erase(it);
+					if(before) chunk.free[freeStart] = before;
+					if(after) chunk.free[start + size] = after;
+					ALLOCATION allocation;
+					allocation.chunk = bestChunk;
+					allocation.offset = start;
+					allocation.size = size;
+					allocation.cpu = static_cast<uint8_t*>(chunk.memory.base) + start;
+					allocation.heap = m_index;
+					m_used += size;
+					return allocation;
 				}
 				if(pass == 1) break;
-				//A new chunk (a large allocation gets its own)
+				//A new chunk: 16 MB, else smaller ones down to what this needs (the system may have no 16 MB block left)
 				CHUNK chunk;
-				chunk.memory = Gxm::Alloc(m_kind, std::max(HEAP_CHUNK_SIZE, AlignUp(size + alignment, 4096)));
+				uint32_t needed = AlignUp(size + alignment, 4096);
+				for(uint32_t chunkSize = std::max(HEAP_CHUNK_SIZE, needed); !chunk.memory; chunkSize /= 2)
+				{
+					if(chunkSize < needed) chunkSize = needed;
+					chunk.memory = Gxm::Alloc(m_kind, chunkSize);
+					if(chunk.memory || (chunkSize == needed)) break;
+				}
 				if(!chunk.memory) return ALLOCATION();
 				chunk.free[0] = chunk.memory.size;
 				m_total += chunk.memory.size;
 				m_chunks.push_back(std::move(chunk));
 			}
 			return ALLOCATION();
+		}
+		//Diagnostics: chunks, total and largest free block
+		void Describe(char* text, size_t size) const
+		{
+			uint32_t largest = 0, blocks = 0;
+			for(const auto& chunk : m_chunks)
+				for(const auto& block : chunk.free)
+				{
+					largest = std::max(largest, block.second);
+					blocks++;
+				}
+			std::snprintf(text, size, "%u chunks %llu KB, free %llu KB in %u blocks (largest %u KB)", static_cast<unsigned>(m_chunks.size()),
+			              static_cast<unsigned long long>(m_total / 1024), static_cast<unsigned long long>((m_total - m_used) / 1024), blocks, largest / 1024);
 		}
 
 		void Free(const ALLOCATION& allocation)
@@ -574,6 +612,7 @@ namespace
 			uint64_t uploadUs = 0, uploadBytes = 0, updates = 0, setImages = 0, orphans = 0, textures = 0;
 			uint64_t allocUs = 0, allocs = 0, renderTargetUs = 0, renderTargets = 0, targets = 0;
 			uint64_t finishUs = 0, finishes = 0, copyBytes = 0, scenes = 0;
+			uint64_t allocWaits = 0;
 			uint64_t beginUs = 0, endUs = 0, drawPrepareUs = 0, drawUniformUs = 0, drawIssueUs = 0, uniformBytes = 0;
 		};
 		STATS m_stats;
@@ -628,6 +667,7 @@ namespace
 		//Self test: scissors by region clip only (true) or with the discard variant where not tile aligned (false)
 		bool m_regionClipExact = false;
 		uint32_t m_errors = 0;
+		uint32_t m_allocFailures = 0;
 		//Self test: DrawBatch time by stage (geometry and scene, programs and state, texture and uniforms, draws)
 		//Where target colors and depth buffers live: 0 uncached LPDDR, 1 cached LPDDR (read-backs synced by
 		//sceKernelSyncVMDomain: correct, but a 1 MB read took 17.6 ms, 5.6 uncached), 2 CDRAM (the GPU's fast memory)
@@ -636,6 +676,8 @@ namespace
 		uint8_t m_textureHeap = 0; //CDRAM measured no faster in RE4 (3.95 against 4.12 fps): CDRAM kept for targets
 		//scenesPerFrame of render target objects (a scene more than these in flight on one waits for the GPU)
 		uint32_t m_scenesPerFrame = 8; //16 refused (805B0003)
+		//CopyTargetToTexture's own scene covers the copied rectangle only (a sub-surface; false: the whole destination)
+		bool m_copySubSurface = true;
 		uint32_t m_firstRenderTargetError = 0, m_refusedScenesPerFrame = 0; //GXM refused a render target with this many scenes
 		bool m_profileOn = false;
 		//Self test: us a call of sceGxmSetFragmentProgram alternating between the cached batch programs (0 when fewer than 2)
@@ -957,7 +999,17 @@ namespace
 		std::snprintf(text, sizeof(text), "errors %u%s%s, shaders compiled %u, from cache %u, scenes %u, frames %llu, heap free %llu KB\n", m_errors,
 		              m_firstError.empty() ? "" : " (first: ", m_firstError.empty() ? "" : (m_firstError + ")").c_str(), m_compiled, m_cacheLoaded, m_scenes,
 		              static_cast<unsigned long long>(m_frame), static_cast<unsigned long long>(HeapFreeBytes() / 1024));
-		return text;
+		std::string result = text;
+		const char* names[] = {"LPDDR", "LPDDR cached", "CDRAM"};
+		for(uint32_t n = 0; n < 3; n++)
+		{
+			char heap[200];
+			m_heaps[n].Describe(heap, sizeof(heap));
+			result += std::string("  heap ") + names[n] + ": " + heap + "\n";
+		}
+		char more[160];
+		std::snprintf(more, sizeof(more), "  allocation failures %u, deferred frees pending %u\n", m_allocFailures, static_cast<unsigned>(m_deferred.size()));
+		return result + more;
 	}
 
 	//---------------------------------------------------------------------------------------------
@@ -1201,18 +1253,32 @@ namespace
 		ALLOCATION allocation = m_heaps[heap].Alloc(size, alignment);
 		if(!allocation && !m_deferred.empty())
 		{
+			//Storage freed late (renamed or destroyed textures still read by the GPU): what is done goes back
 			ProcessDeferred();
 			allocation = m_heaps[heap].Alloc(size, alignment);
 		}
+		//The other GPU memory (cached LPDDR stays where it was asked for)
+		if(!allocation && (heap != 1)) allocation = m_heaps[(heap == 2) ? 0 : 2].Alloc(size, alignment);
 		if(!allocation && !m_deferred.empty())
 		{
-			Finish();
-			allocation = m_heaps[heap].Alloc(size, alignment);
+			//Wait for the deferred frees in fence order, only until the allocation fits
+			m_stats.allocWaits++;
+			std::sort(m_deferred.begin(), m_deferred.end(), [this](const auto& a, const auto& b) { return static_cast<int32_t>(a.first - b.first) < 0; });
+			while(!allocation && !m_deferred.empty())
+			{
+				WaitFence(m_deferred.front().first);
+				ProcessDeferred();
+				allocation = m_heaps[heap].Alloc(size, alignment);
+				if(!allocation && (heap != 1)) allocation = m_heaps[(heap == 2) ? 0 : 2].Alloc(size, alignment);
+			}
 		}
 		m_stats.allocUs += NowUs() - start;
 		m_stats.allocs++;
-		if(!allocation && (heap == 2)) allocation = m_heaps[0].Alloc(size, alignment); //CDRAM full: LPDDR
-		if(!allocation) Fail("GPU memory", static_cast<int>(size));
+		if(!allocation)
+		{
+			m_allocFailures++;
+			Fail("GPU memory", static_cast<int>(size));
+		}
 		return allocation;
 	}
 
@@ -1983,13 +2049,32 @@ namespace
 		{
 			//A scene of its own on the destination; the bound target resumes afterwards (color and depth loaded)
 			if(m_sceneOpen) EndScene();
-			auto renderTarget = RenderTargetFor(destination->width, destination->height);
+			//The scene covers the copied rectangle only (a color surface from its first pixel, a render target
+			//object of its size): the GPU loads and stores those tiles, not the whole texture
+			int32_t cx0 = std::max(dx, 0), cy0 = std::max(dy, 0);
+			int32_t cx1 = std::min(dx + static_cast<int32_t>(width), static_cast<int32_t>(destination->width));
+			int32_t cy1 = std::min(dy + static_cast<int32_t>(height), static_cast<int32_t>(destination->height));
+			if((cx1 <= cx0) || (cy1 <= cy0)) return;
+			uint32_t surfaceX = 0, surfaceY = 0, surfaceWidth = destination->width, surfaceHeight = destination->height;
+			if(m_copySubSurface)
+			{
+				surfaceX = cx0;
+				surfaceY = cy0;
+				surfaceWidth = cx1 - cx0;
+				surfaceHeight = cy1 - cy0;
+				x0 = static_cast<float>(dx - cx0) / surfaceWidth * 2 - 1;
+				y0 = static_cast<float>(dy - cy0) / surfaceHeight * 2 - 1;
+				x1 = static_cast<float>(dx + static_cast<int32_t>(width) - cx0) / surfaceWidth * 2 - 1;
+				y1 = static_cast<float>(dy + static_cast<int32_t>(height) - cy0) / surfaceHeight * 2 - 1;
+			}
+			auto renderTarget = RenderTargetFor(surfaceWidth, surfaceHeight);
 			if(!renderTarget) return;
 			sceGxmColorSurfaceInit(&m_colorSurface, SCE_GXM_COLOR_FORMAT_A8B8G8R8, SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
-			                       SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, destination->width, destination->height, destination->stride / 4, destination->memory.cpu);
+			                       SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, surfaceWidth, surfaceHeight, destination->stride / 4,
+			                       destination->memory.cpu + surfaceY * destination->stride + surfaceX * 4);
 			if(!BeginScene(&m_colorSurface, nullptr, renderTarget, nullptr)) return;
-			m_sceneWidth = destination->width;
-			m_sceneHeight = destination->height;
+			m_sceneWidth = surfaceWidth;
+			m_sceneHeight = surfaceHeight;
 			m_sceneDepth = false;
 			m_sceneColor = destinationHandle;
 			destination->lastWrite = m_nextScene;
