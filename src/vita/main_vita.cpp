@@ -424,6 +424,7 @@ namespace
 		else if(key == "gpu_world_cache_mb") CGSH_Hardware::g_retainedBudgetMb = value; //W2 (24)
 		else if(key == "gpu_world_runs") CGSH_Hardware::g_retainedRunsOn = value != 0; //W2 (on)
 		else if(key == "gpu_world_merge") CGSH_Hardware::g_retainedMerge = value != 0; //consecutive retained batches with the same uniforms as one draw (on)
+		else if(key == "direct_ring_ref") CVpu::g_directRingRef = value != 0; //threaded VU1: DIRECT packets stay in the VIF1 ring, the GS keeps its image data there (off)
 		else if(key == "vu1_idle_wait") Ee::CSubSystem::g_idleVu1Wait = value != 0; //threaded VU1: the EE idle waits for the worker instead of running emulated time on (off)
 		else if(key == "vu1_vblank_sync") Ee::CSubSystem::g_vblankVu1Sync = value != 0; //threaded VU1: wait for the worker at each vblank (off since 28 Nov: +9% RE4)
 		else if(key == "gif_fast_packed") CGIF::g_fastPacked = value != 0; //GIF PACKED data by the loop with its state in registers (on)
@@ -1757,6 +1758,8 @@ namespace
 								for(int d = 0; d < 2; d++)
 									for(int r = 0; r < 256; r++)
 										if(CVpu::g_quietByRegister[d][r]) std::fprintf(syncFile, "VIF %s 0x%X0 waited for the worker: %llu\n", d ? "write" : "read", r, static_cast<unsigned long long>(CVpu::g_quietByRegister[d][r].load()));
+								std::fprintf(syncFile, "DIRECT ring refs %llu kicks, %.1f MB, %llu table full; ring waits on holds %llu, to overflow %llu (in a relay %llu, GS %llu), detached %llu\n",
+								             (unsigned long long)CVpu::g_ringRefKicks, CVpu::g_ringRefBytes / 1048576.0, (unsigned long long)CVpu::g_ringRefFull, (unsigned long long)CVpu::g_ringRefWaits, (unsigned long long)CVpu::g_ringRefOverflows, (unsigned long long)CVpu::g_ringRefOverflowsInRelay, (unsigned long long)CVpu::g_ringRefOverflowsGs, (unsigned long long)CVpu::g_ringRefDetached);
 								std::fprintf(syncFile, "idle VU1 waits %llu of %llu idle checks, %llu ms\n", (unsigned long long)CVpu::g_idleWaits, (unsigned long long)CVpu::g_idleChecks, (unsigned long long)(CVpu::g_idleWaitUs / 1000));
 								std::fprintf(syncFile, "quiet waits %llu (%llu ms)\n", static_cast<unsigned long long>(CVpu::g_asyncStats.quietWaits.load()), static_cast<unsigned long long>(CVpu::g_asyncStats.quietWaitUs.load() / 1000));
 								std::fprintf(syncFile, "DBF scan: predicted %llu, verified %llu, mismatches %llu (last %08X vs %08X), unsafe %llu, resyncs %llu, lost %llu; DMA end holds %llu, end waits %llu, hold waits %llu, stall releases %llu, zero copy %llu bytes\n",

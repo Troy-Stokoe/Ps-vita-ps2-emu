@@ -1,0 +1,310 @@
+--- a/Source/ee/Vpu.h
++++ b/Source/ee/Vpu.h
+@@ -207,6 +207,16 @@
+ 	static inline bool g_directPrefetch = false;
+ 	static inline bool g_directPool = true; //on since 27 Nov 2026: Vita worker VIFdirect 20 to 17.3 ms a game frame (RE4)
+ 	static inline uint64 g_directPoolHits = 0, g_directPoolMisses = 0;
++	//direct_ring_ref: a DIRECT packet read in place from the VIF1 ring is not copied out of it. The
++	//kick (and the GS thread, for its image data) refers to the ring, which keeps that part of it
++	//until the last reference goes; the EE thread does not write over it (it waits for the GS
++	//thread, or uses the overflow queue)
++	static inline bool g_directRingRef = false;
++	static inline uint64 g_ringRefKicks = 0, g_ringRefBytes = 0, g_ringRefFull = 0; //worker
++	static inline uint64 g_ringRefWaits = 0, g_ringRefOverflows = 0; //EE thread
++	static inline bool g_overflowAtOnce = false; //test: a full ring goes to the overflow queue without waiting
++	static inline uint64 g_ringRefOverflowsInRelay = 0, g_ringRefOverflowsGs = 0; //EE thread: why (else the worker)
++	static inline uint64 g_ringRefDetached = 0; //EE thread: kicks copied out of the ring for room
+ 	//vif_publish_batch: the EE thread publishes ring records to the worker (the queued count, the
+ 	//write position, a wake check: barriers and an atomic add on a line the worker also writes)
+ 	//once per this many records instead of for each one (RE4: ~9,000 records a game frame). Also
+@@ -408,7 +418,26 @@
+ 		uint32 flags;
+ 		uint32 reserved[2];
+ 	};
+-	std::unique_ptr<uint8[]> m_asyncRingMemory;
++	//direct_ring_ref: ring parts DIRECT kicks still refer to, in ring order. The worker adds at the
++	//back, the EE thread drops released ones from the front. Shared with the references' deleters
++	//(the GS thread may release one late), with the ring memory.
++	struct RING_HOLDS
++	{
++		static constexpr uint32 COUNT = 16384;
++		struct ENTRY
++		{
++			uint32 start = 0;                //ring position of the record start
++			std::atomic<uint8> state = 0;    //2: its kick not yet relayed, 1: relayed (the GS may hold it), 0: released
++		};
++		std::unique_ptr<uint8[]> memory; //the ring
++		ENTRY entries[COUNT];
++		std::atomic<uint32> back = 0; //worker
++		std::atomic<uint32> front = 0; //EE thread
++	};
++	std::shared_ptr<RING_HOLDS> m_ringHolds;
++	uint32 m_asyncCurrentStart = 0; //worker only: ring position of the record in progress
++	uint32 LoadRingRead(bool& heldByKick); //EE thread: m_asyncRead, or the oldest held ring part before it
++	void DetachRingKicks();                //EE thread: kicks not yet relayed copy their data out of the ring
+ 	uint8* m_asyncRing = nullptr;
+ 	uint32 m_asyncRingSize = ASYNC_RING_SIZE; //fixed when the ring is made
+ 	std::atomic<uint32> m_asyncWrite = 0; //EE thread
+@@ -460,6 +489,10 @@
+ 		std::vector<uint8> packet;
+ 		std::shared_ptr<std::vector<uint8>> shared; //image_no_copy: a DIRECT packet's storage, 0x10 bytes of padding after it
+ 		std::shared_ptr<void> custom; //from g_programReplacement
++		std::shared_ptr<void> ringHold; //direct_ring_ref: the data is in the ring (ringData), this keeps it
++		const uint8* ringData = nullptr;
++		uint32 ringSize = 0;
++		uint32 ringEntry = 0;
+ 		uint8 path = 1;               //2: VIF1 DIRECT data (asynchronous VIF1)
+ 		int8 mask = -1;               //0 or 1: MSKPATH3 (asynchronous VIF1)
+ 	};
+--- a/Source/ee/Vpu.cpp
++++ b/Source/ee/Vpu.cpp
+@@ -265,6 +265,7 @@
+ 					continue;
+ 				}
+ 				m_asyncCurrentInRing = true;
++				m_asyncCurrentStart = read;
+ 				bool ref = (record->flags & ASYNC_RECORD_REF) != 0;
+ 				m_asyncCurrentEnd = read + sizeof(ASYNC_RECORD) + (ref ? 0 : ((record->size + 15) & ~15u));
+ 				if(CVif::g_unpackPrefetch)
+@@ -282,6 +283,9 @@
+ 			{
+ 				//The ring is empty and its write position frozen: the overflow records come next
+ 				std::lock_guard<std::mutex> lock(m_asyncMutex);
++				//The write position read above may predate ring records the EE thread published just before
++				//it switched to the overflow queue (it does so with this lock held): those go first
++				if(read != m_asyncWrite.load(std::memory_order_acquire)) continue;
+ 				if(m_asyncQueue.empty())
+ 				{
+ 					m_asyncOverflow.store(false, std::memory_order_release);
+@@ -430,8 +434,58 @@
+ 	QueueVifRecord(data, size, tagIncluded, false, true);
+ }
+ 
++uint32 CVpu::LoadRingRead(bool& heldByKick)
++{
++	//m_asyncRead first: the worker adds a hold before it moves m_asyncRead past that record
++	heldByKick = false;
++	uint32 read = m_asyncRead.load(std::memory_order_acquire);
++	if(!m_ringHolds) return read;
++	auto& holds = *m_ringHolds;
++	uint32 back = holds.back.load(std::memory_order_acquire);
++	uint32 front = holds.front.load(std::memory_order_relaxed);
++	uint32 result = read;
++	for(; front != back; front++)
++	{
++		auto& entry = holds.entries[front % RING_HOLDS::COUNT];
++		//Acquire: the GS thread's reads of a released part come before this thread writes over it
++		uint8 state = entry.state.load(std::memory_order_acquire);
++		if(state != 0)
++		{
++			heldByKick = (state == 2);
++			result = entry.start;
++			break;
++		}
++	}
++	holds.front.store(front, std::memory_order_release);
++	return result;
++}
++
++void CVpu::DetachRingKicks()
++{
++	std::lock_guard<std::mutex> lock(m_kickMutex);
++	bool front = true;
++	for(auto& kick : m_pendingKicks)
++	{
++		//In a relay (GIF DMA resumed by it comes here): the kick at the front may be the one being sent
++		bool inUse = front && m_inKickFlush;
++		front = false;
++		if(!kick.ringHold || inUse) continue;
++		auto storage = std::make_shared<std::vector<uint8>>();
++		storage->reserve(kick.ringSize + 0x10);
++		storage->assign(kick.ringData, kick.ringData + kick.ringSize);
++		storage->resize(kick.ringSize + 0x10, 0);
++		kick.shared = std::move(storage);
++		//Only the GS thread may still hold it now (a kick partly relayed); then its release frees it
++		m_ringHolds->entries[kick.ringEntry % RING_HOLDS::COUNT].state.store(1, std::memory_order_relaxed);
++		kick.ringHold.reset();
++		kick.ringData = nullptr;
++		g_ringRefDetached++;
++	}
++}
++
+ void CVpu::QueueVifRecord(const uint8* data, uint32 size, bool tagIncluded, bool path3, bool ref)
+ {
++	bool ringHeld = false;
+ 	if(g_vifSourcePrefetch)
+ 	{
+ 		//This record's later lines and the bytes after it (the chain's next transfer, usually)
+@@ -442,8 +496,10 @@
+ 		uint32 ringSize = g_asyncRingSize;
+ 		if((ringSize < 0x20000) || (ringSize & (ringSize - 1))) ringSize = ASYNC_RING_SIZE;
+ 		m_asyncRingSize = ringSize;
+-		m_asyncRingMemory.reset(new uint8[m_asyncRingSize + 64]);
+-		m_asyncRing = reinterpret_cast<uint8*>((reinterpret_cast<uintptr_t>(m_asyncRingMemory.get()) + 63) & ~uintptr_t(63));
++		//128 bytes more: alignment, and the GS may read 0x10 bytes past image data at the ring's end
++		m_ringHolds = std::make_shared<RING_HOLDS>();
++		m_ringHolds->memory.reset(new uint8[m_asyncRingSize + 128]);
++		m_asyncRing = reinterpret_cast<uint8*>((reinterpret_cast<uintptr_t>(m_ringHolds->memory.get()) + 63) & ~uintptr_t(63));
+ 	}
+ 	if(m_asyncHeld && m_asyncHeldRef)
+ 	{
+@@ -466,7 +522,7 @@
+ 		uint32 recordEnd = m_asyncHeldOffset + sizeof(ASYNC_RECORD) + 0x10;
+ 		if(!ref && !tagIncluded && !path3 && !m_asyncOverflow.load(std::memory_order_acquire) && (recordEnd + dataSize <= m_asyncRingSize) &&
+ 		   (((m_asyncHeldEnd + dataSize - m_asyncReadSeen) <= m_asyncRingSize) ||
+-		    ((m_asyncReadSeen = m_asyncRead.load(std::memory_order_acquire)), ((m_asyncHeldEnd + dataSize - m_asyncReadSeen) <= m_asyncRingSize))))
++		    ((m_asyncReadSeen = LoadRingRead(ringHeld)), ((m_asyncHeldEnd + dataSize - m_asyncReadSeen) <= m_asyncRingSize))))
+ 		{
+ 			{
+ 				EmuProfile::CScope copyScope(EmuProfile::SECTION_VIF_COPY);
+@@ -508,7 +564,7 @@
+ 	uint32 occupied = write + filler + need - m_asyncReadSeen;
+ 	if(occupied > m_asyncRingSize)
+ 	{
+-		m_asyncReadSeen = m_asyncRead.load(std::memory_order_acquire);
++		m_asyncReadSeen = LoadRingRead(ringHeld);
+ 		occupied = write + filler + need - m_asyncReadSeen;
+ 	}
+ 	if(occupied > g_asyncStats.ringPeak.load(std::memory_order_relaxed)) g_asyncStats.ringPeak.store(occupied, std::memory_order_relaxed);
+@@ -520,11 +576,34 @@
+ 		//too long; then the overflow queue
+ 		EmuProfile::CScope waitScope(EmuProfile::SECTION_VIF_LOCK);
+ 		auto start = std::chrono::steady_clock::now();
+-		for(uint32 spins = 0; (write + filler + need - (m_asyncReadSeen = m_asyncRead.load(std::memory_order_acquire))) > m_asyncRingSize; spins++)
++		bool countedRingWait = false;
++		for(uint32 spins = 0; (write + filler + need - (m_asyncReadSeen = LoadRingRead(ringHeld))) > m_asyncRingSize; spins++)
+ 		{
+ 			bool stalled = m_asyncStalled.load(std::memory_order_acquire);
+-			if(stalled || (((spins & 63) == 63) && (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(2))))
++			//direct_ring_ref: the oldest held part waits for this thread to relay its kick
++			if(g_directRingRef && !countedRingWait && (m_asyncReadSeen != m_asyncRead.load(std::memory_order_relaxed)))
++			{
++				countedRingWait = true;
++				g_ringRefWaits++;
++			}
++			if(ringHeld)
+ 			{
++				//The oldest held part's kick waits for this thread to relay it: its data (and that of the
++				//kicks after it) leaves the ring; then only the worker and the GS thread are waited for.
++				//(The overflow queue lets this thread run ahead of the worker, which changed RE4's output.)
++				DetachRingKicks();
++				m_asyncReadSeen = LoadRingRead(ringHeld);
++				if((write + filler + need - m_asyncReadSeen) <= m_asyncRingSize) break;
++			}
++			//Only the GS thread's references in the way (the worker has made room): it releases them as it
++			//goes, so a longer wait (the overflow queue is not exact)
++			bool gsOnly = !ringHeld && ((write + filler + need - m_asyncRead.load(std::memory_order_acquire)) <= m_asyncRingSize);
++			auto limit = gsOnly ? std::chrono::milliseconds(100) : std::chrono::milliseconds(2);
++			if(stalled || ringHeld || g_overflowAtOnce || (((spins & 63) == 63) && (std::chrono::steady_clock::now() - start > limit)))
++			{
++				if(countedRingWait) g_ringRefOverflows++;
++				if(ringHeld) g_ringRefOverflowsInRelay++;
++				else if(gsOnly) g_ringRefOverflowsGs++;
+ 				std::lock_guard<std::mutex> lock(m_asyncMutex);
+ 				m_asyncOverflow.store(true, std::memory_order_release);
+ 				toOverflow();
+@@ -614,6 +693,34 @@
+ void CVpu::QueueDirect(const uint8* data, uint32 size)
+ {
+ 	PENDING_KICK kick;
++	if(g_directRingRef && CGSHandler::g_imageNoCopy && m_asyncInProgress && m_asyncCurrentInRing && m_ringHolds && (data >= m_asyncRing) && (data + size <= m_asyncRing + m_asyncRingSize))
++	{
++		//direct_ring_ref: the kick refers to the ring; a hold keeps that part from the EE thread
++		auto& holds = *m_ringHolds;
++		uint32 back = holds.back.load(std::memory_order_relaxed);
++		if(back - holds.front.load(std::memory_order_acquire) < RING_HOLDS::COUNT)
++		{
++			auto& entry = holds.entries[back % RING_HOLDS::COUNT];
++			entry.start = m_asyncCurrentStart;
++			entry.state.store(2, std::memory_order_relaxed);
++			holds.back.store(back + 1, std::memory_order_release);
++			auto share = m_ringHolds;
++			kick.ringHold = std::shared_ptr<void>(&entry, [share](RING_HOLDS::ENTRY* released) { released->state.store(0, std::memory_order_release); });
++			kick.ringData = data;
++			kick.ringSize = size;
++			kick.ringEntry = back;
++			kick.path = 2;
++			g_ringRefKicks++;
++			g_ringRefBytes += size;
++			g_asyncStats.directs.fetch_add(1, std::memory_order_relaxed);
++			g_asyncStats.directBytes.fetch_add(size, std::memory_order_relaxed);
++			std::lock_guard<std::mutex> lock(m_kickMutex);
++			m_pendingKicks.push_back(std::move(kick));
++			m_hasPendingKicks = true;
++			return;
++		}
++		g_ringRefFull++;
++	}
+ 	if(CGSHandler::g_imageNoCopy)
+ 	{
+ 		//image_no_copy: shared storage the GS thread can keep a reference to (image data in it is not
+@@ -877,14 +984,18 @@
+ 			//VIF1 DIRECT data (asynchronous VIF1)
+ 			EmuProfile::CScope directScope(EmuProfile::SECTION_RELAY_DIRECT);
+ 			CGsPacketMetadata directMetadata(2);
+-			const uint8* bytes = kick->shared ? kick->shared->data() : kick->packet.data();
+-			uint32 size = kick->shared ? static_cast<uint32>(kick->shared->size() - 0x10) : static_cast<uint32>(kick->packet.size());
++			const uint8* bytes = kick->ringHold ? kick->ringData : (kick->shared ? kick->shared->data() : kick->packet.data());
++			uint32 size = kick->ringHold ? kick->ringSize : (kick->shared ? static_cast<uint32>(kick->shared->size() - 0x10) : static_cast<uint32>(kick->packet.size()));
+ 			if(g_reuseScan && (m_kickOffset == 0)) NoteReuse(1, bytes, size, m_gif.GetGsHandler()->HashShadowState());
+ 			if(m_kickOffset < size)
+ 			{
+ 				CGSHandler::g_imageDataOwner = kick->shared ? &kick->shared : nullptr;
++				CGSHandler::g_imageDataHold = kick->ringHold ? &kick->ringHold : nullptr;
++				CGSHandler::g_imageDataHoldBegin = bytes;
++				CGSHandler::g_imageDataHoldSize = size + 0x10; //the ring has at least 0x10 bytes after any record
+ 				m_kickOffset += m_gif.ProcessMultiplePackets(bytes, size, m_kickOffset, size, directMetadata);
+ 				CGSHandler::g_imageDataOwner = nullptr;
++				CGSHandler::g_imageDataHold = nullptr;
+ 				if(m_kickOffset < size)
+ 				{
+ 					g_asyncStats.signalHolds.fetch_add(1, std::memory_order_relaxed);
+@@ -895,6 +1006,8 @@
+ 				}
+ 			}
+ 			m_kickOffset = 0;
++			//Relayed: only the GS thread may still hold its part (the kick's reference keeps it until the pop)
++			if(kick->ringHold) m_ringHolds->entries[kick->ringEntry % RING_HOLDS::COUNT].state.store(1, std::memory_order_relaxed);
+ 			std::lock_guard<std::mutex> lock(m_kickMutex);
+ 			m_pendingKicks.pop_front();
+ 			continue;
+--- a/Source/gs/GSHandler.h
++++ b/Source/gs/GSHandler.h
+@@ -861,6 +861,11 @@
+ 	//image data inside it goes to the GS thread as a reference to it instead of a copy (Resident Evil
+ 	//4: ~1.5 MB of textures a game frame, about 200 allocations)
+ 	static inline const std::shared_ptr<std::vector<uint8>>* g_imageDataOwner = nullptr;
++	//direct_ring_ref: the packet being relayed is in the VIF1 ring; image data in it is kept by this
++	//reference instead of copied (readable 0x10 bytes past g_imageDataHoldSize - 0x10)
++	static inline const std::shared_ptr<void>* g_imageDataHold = nullptr;
++	static inline const uint8* g_imageDataHoldBegin = nullptr;
++	static inline size_t g_imageDataHoldSize = 0;
+ 	static inline bool g_imageNoCopy = true; //on since 27 Nov 2026: Vita emulation thread relayDirect 15.5 to 9 ms a game frame
+ 	static inline uint64 g_imageNoCopyBytes = 0, g_imageCopyBytes = 0;
+ 	//GS thread section times (microseconds, inclusive: draws inside count too) and counts, when
+--- a/Source/gs/GSHandler.cpp
++++ b/Source/gs/GSHandler.cpp
+@@ -687,6 +687,23 @@
+ 			return;
+ 		}
+ 	}
++	if(g_imageNoCopy && g_imageDataHold && *g_imageDataHold)
++	{
++		//direct_ring_ref: inside the VIF1 ring, kept by the hold
++		const uint8* bytes = reinterpret_cast<const uint8*>(data);
++		if((bytes >= g_imageDataHoldBegin) && (bytes + length + 0x10 <= g_imageDataHoldBegin + g_imageDataHoldSize))
++		{
++			std::shared_ptr<const uint8> view(*g_imageDataHold, bytes);
++			g_imageNoCopyBytes += length;
++			SendGSCall(
++			    [this, view, length]() {
++				    uint64 feedStart = g_sectionClock ? g_sectionClock() : 0;
++				    FeedImageDataImpl(view.get(), length);
++				    if(g_sectionClock) { g_feedUs += g_sectionClock() - feedStart; g_feedCalls++; g_feedBytes += length; }
++			    });
++			return;
++		}
++	}
+ 	g_imageCopyBytes += length;
+ 
+ 	//Allocate 0x10 more bytes to allow transfer handlers

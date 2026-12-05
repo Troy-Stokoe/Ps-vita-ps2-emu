@@ -395,3 +395,52 @@ behaviour (not exact). They run on 2-3 GHz cores with far more memory bandwidth.
 3. Measure first: the Cortex-A9 performance counters (cache misses, stall cycles per section)
    need user-mode access, which only kernel code can grant (PMUSERENR). The app's own kernel
    module (core3) could do it.
+
+### 5 Dec (night): performance counters, and DIRECT data kept in the VIF1 ring (patch 0159)
+
+**Performance counters: no way in.** A kernel module (now removed) set PMUSERENR on every core, and
+pmu.txt read 1 on all four. User threads still read 0, so the kernel resets it per thread on a
+switch. `scePerfArmPmon*` (ScePerf) crashed the app: the main thread stopped in a system library
+(0x30004), so retail apps cannot use it. All counter code is reverted. Cache-miss counts per section
+are out of reach without a kernel hook on every thread switch.
+
+**`direct_ring_ref` (patch 0159, off; host `--direct-ring-ref`).** Threaded VU1 only. A DIRECT
+packet that the worker reads in place from the VIF1 ring is no longer copied out of it:
+- The kick points into the ring, and the GS thread takes its image data from there by reference
+  (`CGSHandler::g_imageDataHold`). In RE4 that is 316 of the 348 MB of DIRECT data.
+- A hold table in ring order (`RING_HOLDS`) keeps each part. The worker adds a hold, the kick's and
+  the GS thread's references release it, and the EE thread's ring writer treats the oldest live
+  hold as the read position.
+- When the writer finds the ring full and the oldest hold's kick is not relayed yet (only this
+  thread relays), it copies the data of the waiting kicks out of the ring (`DetachRingKicks`) and
+  waits normally.
+- If only the GS thread's references are in the way, it waits up to 100 ms instead of 2.
+
+Results:
+- **Vita, RE4 gameplay, pair 2 (pair 1's off run is the usual first-run outlier):**
+  - fps went from 5.05 to 5.15 and from 4.97 to 5.10 (+2 to 2.6%).
+  - Worker VIFdirect fell from 17.5 to 8.3 ms per game frame, and the worker is idle 6 ms more.
+  - On the emulation thread, VU1quiet fell from 9.2 to 4.0 ms; the new VIFlock wait is 2.7 ms.
+  - 0 overflows in 65 s; about 160,000 kicks were copied out of the ring for room.
+- **PC with `--mtvu`, normal ring:** exact (shots match off, 0 overflows) in all runs of the final
+  version.
+
+First versions, worse:
+- Going to the overflow queue whenever a hold blocked cost 5.6 ms of VIFqueue: +1% only.
+- Copying when the ring was over 3/4 full: 5.10 to 4.97 fps.
+- The EE relaying kicks itself from the writer's wait: not exact.
+
+**Found on the way: the VIF1 overflow queue is not exact.** With direct_ring_ref off and a test flag
+that sends a full ring straight to the overflow queue (`--vif-overflow-at-once`, host only), a
+256 KB ring under load changes shots 0, 5 or 10 in about half the runs. Without the flag the same
+runs are exact in 8 of 8.
+
+The overflow queue lets the EE run ahead of the worker by more than a ring. Normal RE4 runs never
+use it (0 stalls, every full ring is waited out), so off is not affected today. A possible
+worker-side ordering race (ring records published just before the switch to the overflow queue)
+is closed now, but that was not the cause; the cause is still unknown.
+
+direct_ring_ref still reaches the overflow queue in one case. A GIF DMA resumed inside a relay
+writes to the ring while the kick being relayed holds it, and that kick's data cannot be moved. Only
+the 256 KB stress ring hit it (about 120 times a run, 2 runs of 6 not exact). The 4 MB ring never
+did on the PC or the Vita. Hence off until that case or the overflow queue is fixed.
