@@ -1,0 +1,463 @@
+--- a/Source/ee/Vif.h
++++ b/Source/ee/Vif.h
+@@ -98,6 +98,20 @@
+ 		return m_stream.GetRemainingDmaTransferSize() == 0;
+ 	}
+ 
++	//Asynchronous VIF1, EE thread: follows the VIF commands as they are queued (byte counts, the
++	//DBF bit, interrupt bits). vif_dbf_predict: a VIF1_STAT read answers from it instead of waiting
++	//for the worker (1; 2: waits anyway and counts mismatches). vif_zero_copy uses it to send by
++	//reference only data with no interrupt bit in or before it
++	static inline int g_vifDbfPredict = 0;
++	static inline uint64 g_dbfPredicted = 0, g_dbfVerified = 0, g_dbfMismatches = 0, g_dbfUnsafe = 0, g_scanResyncs = 0, g_scanLost = 0;
++	static inline uint32 g_dbfLastMismatch[2] = {}; //predicted, real
++	void ScanQueued(const uint8* data, uint32 size, bool tagIncluded);
++	bool ScanAllowsRef() const
++	{
++		return !m_scan.blocked;
++	}
++	void ResyncScan();
++
+ protected:
+ 	enum
+ 	{
+@@ -890,6 +904,15 @@
+ 	uint32 m_fifoIndex = 0;
+ 
+ 	STAT m_STAT;
++	struct DBF_SCAN
++	{
++		uint32 skip = 0;     //data bytes of the command in progress still to come
++		uint32 dbf = 0;
++		uint32 cl = 0, wl = 0;
++		bool safe = false;   //the status after the queued work is known: DBF only, nothing else set
++		bool blocked = true; //lost track, or an interrupt bit: no data by reference until in step again
++	};
++	DBF_SCAN m_scan;
+ 	ERR m_ERR;
+ 	CYCLE m_CYCLE;
+ 	CODE m_CODE;
+--- a/Source/ee/Vif.cpp
++++ b/Source/ee/Vif.cpp
+@@ -66,6 +66,7 @@
+ 
+ void CVif::Reset()
+ {
++	m_scan = DBF_SCAN();
+ 	memset(&m_STAT, 0, sizeof(STAT));
+ 	memset(&m_CODE, 0, sizeof(CODE));
+ 	memset(&m_CYCLE, 0, sizeof(CYCLE));
+@@ -89,11 +90,157 @@
+ 	m_interruptDelayTicks = 0;
+ }
+ 
++void CVif::ScanQueued(const uint8* data, uint32 size, bool tagIncluded)
++{
++	auto lose = [&]() {
++		if(!m_scan.blocked) g_scanLost++;
++		m_scan.safe = false;
++		m_scan.blocked = true;
++	};
++	if(m_scan.blocked) return; //back in step at the next quiet resync
++	uint32 pos = tagIncluded ? 8 : 0; //a tag's first 8 bytes are the DMA tag, then 2 VIF codes
++	while(pos < size)
++	{
++		if(m_scan.skip != 0)
++		{
++			uint32 count = std::min<uint32>(m_scan.skip, size - pos);
++			pos += count;
++			m_scan.skip -= count;
++			continue;
++		}
++		if((size - pos) < 4)
++		{
++			lose();
++			return;
++		}
++		uint32 code;
++		memcpy(&code, data + pos, 4);
++		pos += 4;
++		if(code & 0x80000000)
++		{
++			//Interrupt bit: VIF1 stalls after it, the EE resumes it
++			lose();
++			return;
++		}
++		uint32 cmd = (code >> 24) & 0x7F;
++		uint32 num = (code >> 16) & 0xFF;
++		uint32 imm = code & 0xFFFF;
++		if(cmd >= 0x60)
++		{
++			//UNPACK, as Unpack reads it: values of (vn + 1) elements of 32 >> vl bits (V4-5: 16 bits),
++			//WL > CL: CL of each WL writes read data; WL 0: none; then aligned to 4 bytes
++			uint32 vn = (cmd >> 2) & 3, vl = cmd & 3;
++			if((vl == 3) && (vn != 3))
++			{
++				lose();
++				return;
++			}
++			uint32 valueSize = ((vn == 3) && (vl == 3)) ? 2 : ((4u >> vl) * (vn + 1));
++			uint32 count = (num == 0) ? 256 : num;
++			uint32 reads = 0;
++			if(m_scan.wl == 0)
++				reads = 0;
++			else if(m_scan.cl >= m_scan.wl)
++				reads = count;
++			else
++				reads = (count / m_scan.wl) * m_scan.cl + std::min<uint32>(count % m_scan.wl, m_scan.cl);
++			m_scan.skip = (reads * valueSize + 3) & ~3u;
++			continue;
++		}
++		switch(cmd)
++		{
++		case CODE_CMD_NOP:
++		case CODE_CMD_BASE:
++		case CODE_CMD_ITOP:
++		case CODE_CMD_STMOD:
++		case CODE_CMD_MSKPATH3:
++		case CODE_CMD_FLUSHE:
++		case CODE_CMD_FLUSH:
++		case CODE_CMD_FLUSHA:
++			break;
++		case CODE_CMD_STCYCL:
++			m_scan.cl = imm & 0xFF;
++			m_scan.wl = (imm >> 8) & 0xFF;
++			break;
++		case CODE_CMD_OFFSET:
++			m_scan.dbf = 0;
++			break;
++		case CODE_CMD_MSCAL:
++		case CODE_CMD_MSCALF:
++		case CODE_CMD_MSCNT:
++			m_scan.dbf ^= 1; //PrepareMicroProgram
++			break;
++		case CODE_CMD_MARK:
++			m_scan.safe = false; //STAT.MRK
++			break;
++		case CODE_CMD_STMASK:
++			m_scan.skip = 4;
++			break;
++		case CODE_CMD_STROW:
++		case CODE_CMD_STCOL:
++			m_scan.skip = 16;
++			break;
++		case CODE_CMD_MPG:
++			m_scan.skip = ((num == 0) ? 256 : num) * 8;
++			break;
++		case CODE_CMD_DIRECT:
++		case CODE_CMD_DIRECTHL:
++			m_scan.skip = imm * 0x10; //IMM 0: nothing (as Cmd_DIRECT)
++			break;
++		default:
++			lose(); //STAT.ER1
++			return;
++		}
++	}
++}
++
++//EE thread, the worker quiet: the scan takes VIF1's state
++void CVif::ResyncScan()
++{
++	if(m_number != 1) return;
++	g_scanResyncs++;
++	m_scan.skip = 0;
++	m_scan.dbf = m_STAT.nDBF;
++	m_scan.cl = m_CYCLE.nCL;
++	m_scan.wl = m_CYCLE.nWL;
++	//Stalled: queued data waits behind the stall (scanned already, not yet run); a command waiting
++	//for data or any status bit but DBF: not followed
++	bool clean = !m_vpu.IsAsyncStalled() && ((static_cast<uint32>(m_STAT) & ~0x80u) == 0);
++	m_scan.safe = clean;
++	m_scan.blocked = !clean;
++}
++
+ uint32 CVif::GetRegister(uint32 address)
+ {
+ 	//Asynchronous VIF1: its state is the worker's until it has nothing to do or stalls
+ 	if(m_vpu.IsAsync())
+ 	{
++		if(g_vifDbfPredict && (address == VIF1_STAT) && !m_vpu.IsAsyncQuiet())
++		{
++			if(m_scan.safe && !m_scan.blocked && (m_scan.skip == 0))
++			{
++				uint32 predicted = m_scan.dbf ? 0x80 : 0;
++				if(g_vifDbfPredict == 1)
++				{
++					g_dbfPredicted++;
++					CVpu::g_vif1StatReads++;
++					return predicted;
++				}
++				m_vpu.WaitAsyncQuiet();
++				g_dbfVerified++;
++				uint32 real = m_STAT;
++				if(real != predicted)
++				{
++					g_dbfMismatches++;
++					g_dbfLastMismatch[0] = predicted;
++					g_dbfLastMismatch[1] = real;
++				}
++			}
++			else
++			{
++				g_dbfUnsafe++;
++			}
++		}
+ 		if(CVpu::g_vifStatNoWait && ((address == VIF1_STAT) || (address == VIF0_STAT)) && !m_vpu.IsAsyncQuiet())
+ 		{
+ 			//vif_stat_nowait (measurement only, not exact): the status as the worker has it now
+@@ -102,6 +249,7 @@
+ 		}
+ 		if(!m_vpu.IsAsyncQuiet()) CVpu::g_quietByRegister[0][(address >> 4) & 0xFF]++;
+ 		m_vpu.WaitAsyncQuiet();
++		ResyncScan();
+ 	}
+ 	uint32 result = 0;
+ 	switch(address)
+@@ -213,6 +361,7 @@
+ 		if(!m_vpu.IsAsyncQuiet()) CVpu::g_quietByRegister[1][(address >> 4) & 0xFF]++;
+ 		m_vpu.WaitAsyncQuiet();
+ 		SetRegisterImpl(address, value);
++		ResyncScan();
+ 		//A write (FBRST.STC above all) may end the stall the worker waits on
+ 		m_vpu.ResumeAsync();
+ 		return;
+--- a/Source/ee/Vif1.cpp
++++ b/Source/ee/Vif1.cpp
+@@ -119,7 +119,10 @@
+ 			size = std::min<uint32>(size, PS2::EE_RAM_SIZE - address);
+ 			source = m_ram + address;
+ 		}
+-		if(CVpu::g_vifZeroCopy && !(address & 0x80000000) && (source != m_spr + (address & (PS2::EE_SPR_SIZE - 1))) && (source >= m_ram) && (source < m_ram + PS2::EE_RAM_SIZE))
++		if(CVpu::g_vifZeroCopy || g_vifDbfPredict) ScanQueued(source, size, tagIncluded);
++		//vif_zero_copy: EE main RAM data by reference (the DMA's end waits until the worker took it:
++		//CVpu::RefsConsumed); not after an interrupt bit (a stall the EE resolves could hold it), not MFIFO
++		if(CVpu::g_vifZeroCopy && ScanAllowsRef() && m_vpu.RefAllowed() && (source >= m_ram) && (source + size <= m_ram + PS2::EE_RAM_SIZE))
+ 			m_vpu.QueueVifRef(source, size, tagIncluded);
+ 		else
+ 			m_vpu.QueueVifData(source, size, tagIncluded);
+--- a/Source/ee/Vpu.h
++++ b/Source/ee/Vpu.h
+@@ -186,6 +186,22 @@
+ 	static inline std::atomic<uint64> g_quietByRegister[2][256] = {}; //VIF register reads [0] and writes [1] that waited for the worker, by (address >> 4) & 0xFF
+ 	static inline std::atomic<uint64> g_zeroCopyBytes = 0;
+ 	void QueueVifRef(const uint8* data, uint32 size, bool tagIncluded);
++	//EE thread: the worker has taken every record queued by reference (or stalls: then true, counted)
++	bool RefsConsumed(bool wait);
++	bool IsAsyncStalled() const
++	{
++		return m_asyncStalled.load(std::memory_order_acquire);
++	}
++	bool RefAllowed() const
++	{
++		return m_refAllowed;
++	}
++	void SetRefAllowed(bool allowed)
++	{
++		m_refAllowed = allowed;
++	}
++	static inline uint64 g_refHoldWaits = 0, g_refStallReleases = 0;
++	static inline bool g_refHold = true; //vif_ref_hold: off only to measure (the EE may overwrite data the worker has yet to read)
+ 	//direct_prefetch: the worker copies a DIRECT packet out of the ring in 256-byte chunks with the
+ 	//source prefetched 512 bytes ahead (ring data is out of the caches)
+ 	static inline bool g_directPrefetch = false;
+@@ -426,6 +442,9 @@
+ 	uint32 m_asyncUnpublishedWrite = 0;
+ 	std::atomic<uint32> m_asyncQueued = 0; //records queued and not finished
+ 	std::atomic<bool> m_asyncStalled = false;
++	bool m_refOutstanding = false; //vif_zero_copy: records by reference queued, maybe not yet taken
++	uint32 m_lastRefEnd = 0;       //ring position after the last of them
++	bool m_refAllowed = true;
+ 	bool m_asyncInProgress = false; //worker only
+ 	bool m_asyncCurrentInRing = false; //worker only: the record in progress
+ 	uint32 m_asyncCurrentEnd = 0;      //worker only: ring position after it
+--- a/Source/ee/Vpu.cpp
++++ b/Source/ee/Vpu.cpp
+@@ -556,7 +556,11 @@
+ 		record->size = size;
+ 		record->flags = (tagIncluded ? ASYNC_RECORD_TAG : 0) | (path3 ? ASYNC_RECORD_PATH3 : 0) | (ref ? ASYNC_RECORD_REF : 0);
+ 		if(ref)
++		{
+ 			std::memcpy(record->reserved, &data, sizeof(data));
++			m_refOutstanding = true;
++			m_lastRefEnd = write + need;
++		}
+ 		else
+ 			std::memcpy(record + 1, data, size);
+ 		//vif_merge: a tag announcing data (QWC != 0) waits for it
+@@ -686,6 +690,32 @@
+ 	m_hasPendingKicks = true;
+ }
+ 
++bool CVpu::RefsConsumed(bool wait)
++{
++	if(!m_refOutstanding) return true;
++	if(m_asyncHeld) PublishHeld();
++	if(m_asyncUnpublished) PublishPending();
++	EmuProfile::CScope profileScope(EmuProfile::SECTION_VU1_QUIET);
++	for(uint32 spins = 0;; spins++)
++	{
++		if(static_cast<int32>(m_asyncRead.load(std::memory_order_acquire) - m_lastRefEnd) >= 0)
++		{
++			m_refOutstanding = false;
++			return true;
++		}
++		if(m_asyncStalled.load(std::memory_order_acquire))
++		{
++			//Only the EE can resume it: not waited for (ScanQueued keeps references before interrupt bits)
++			g_refStallReleases++;
++			m_refOutstanding = false;
++			return true;
++		}
++		if(!wait) return false;
++		if(spins == 0) g_refHoldWaits++;
++		if((spins & 63) == 63) std::this_thread::yield();
++	}
++}
++
+ void CVpu::WaitAsyncQuiet()
+ {
+ 	if(IsAsyncQuiet()) return;
+--- a/Source/ee/Dmac_Channel.h
++++ b/Source/ee/Dmac_Channel.h
+@@ -102,6 +102,14 @@
+ 
+ 		void ExecuteSourceChainTransfer(bool);
+ 		void ClearSTR();
++	public:
++		//vif_zero_copy: channel 1's end (STR cleared to the EE, D_STAT bit) waits until VIF1 took its data
++		std::function<bool(bool)> m_endReady;
++		bool m_endHeld = false;
++		bool ReleaseHeldEnd(bool wait);
++		static inline uint64 g_endHolds = 0, g_endWaits = 0;
++
++	private:
+ 
+ 		CDMAC& m_dmac;
+ 		unsigned int m_number = 0;
+--- a/Source/ee/Dmac_Channel.cpp
++++ b/Source/ee/Dmac_Channel.cpp
+@@ -33,6 +33,7 @@
+ 
+ void CChannel::Reset()
+ {
++	m_endHeld = false;
+ 	memset(&m_CHCR, 0, sizeof(CHCR));
+ 	m_nMADR = 0;
+ 	m_nQWC = 0;
+@@ -71,11 +72,24 @@
+ 
+ uint32 CChannel::ReadCHCR()
+ {
++	//The EE looks: the end as without zero copy (no emulated time passes while VIF1 finishes)
++	if(m_endHeld) ReleaseHeldEnd(true);
+ 	return m_CHCR;
+ }
+ 
++bool CChannel::ReleaseHeldEnd(bool wait)
++{
++	if(!m_endHeld) return true;
++	if(!m_endReady(wait)) return false;
++	m_endHeld = false;
++	m_dmac.m_D_STAT |= (1 << m_number);
++	m_dmac.UpdateCpCond();
++	return true;
++}
++
+ void CChannel::WriteCHCR(uint32 nValue)
+ {
++	if(m_endHeld) ReleaseHeldEnd(true);
+ 	bool nSuspend = false;
+ 
+ 	//We need to check if the purpose of this write is to suspend the current transfer
+@@ -106,6 +120,7 @@
+ 
+ void CChannel::Execute()
+ {
++	if(m_endHeld) ReleaseHeldEnd(false);
+ 	if(m_CHCR.nSTR != 0)
+ 	{
+ 		if(m_dmac.m_D_ENABLE & CDMAC::ENABLE_CPND)
+@@ -584,6 +599,23 @@
+ {
+ 	m_CHCR.nSTR = ~m_CHCR.nSTR;
+ 
++	if(m_endReady && !m_endReady(false))
++	{
++		//Held only while the EE cannot see it: no interrupt for it, no BC0F condition on it
++		bool observable = ((m_dmac.m_D_STAT & (0x10000 << m_number)) != 0) || ((m_dmac.m_D_PCR & (1 << m_number)) != 0);
++		if(observable)
++		{
++			g_endWaits++;
++			m_endReady(true);
++		}
++		else
++		{
++			m_endHeld = true;
++			g_endHolds++;
++			return;
++		}
++	}
++
+ 	//Set interrupt
+ 	m_dmac.m_D_STAT |= (1 << m_number);
+ 
+--- a/Source/ee/DMAC.h
++++ b/Source/ee/DMAC.h
+@@ -115,6 +115,8 @@
+ 	void SetChannelTransferFunction(unsigned int, const Dmac::DmaReceiveHandler&);
+ 	//VIF1's channel: called after each pass (vif_publish_batch)
+ 	void SetVif1ExecutedHandler(const std::function<void()>& handler) { m_D1.m_executed = handler; }
++	void SetVif1EndReadyHandler(const std::function<bool(bool)>& handler) { m_D1.m_endReady = handler; }
++	bool IsVif1Mfifo() const { return m_D_CTRL.mfd == 2; }
+ 
+ 	uint32 GetRegister(uint32);
+ 	void SetRegister(uint32, uint32);
+--- a/Source/ee/DMAC.cpp
++++ b/Source/ee/DMAC.cpp
+@@ -501,6 +501,7 @@
+ 		break;
+ 
+ 	case D_STAT:
++		if(m_D1.m_endHeld) m_D1.ReleaseHeldEnd(true);
+ 		return m_D_STAT;
+ 		break;
+ 
+@@ -918,6 +919,7 @@
+ 
+ 	case D_STAT + 0x0:
+ 	{
++		if(m_D1.m_endHeld) m_D1.ReleaseHeldEnd(true); //vif_zero_copy: the held end comes first
+ 		uint32 nStat = nData & 0x0000FFFF;
+ 		uint32 nMask = nData & 0xFFFF0000;
+ 
+@@ -936,6 +938,7 @@
+ 		break;
+ 
+ 	case D_PCR + 0x0:
++		if(m_D1.m_endHeld) m_D1.ReleaseHeldEnd(true); //vif_zero_copy: the held end comes first
+ 		m_D_PCR = nData;
+ 		UpdateCpCond();
+ 		break;
+@@ -1030,6 +1033,7 @@
+ 
+ void CDMAC::SaveState(Framework::CZipArchiveWriter& archive)
+ {
++	if(m_D1.m_endHeld) m_D1.ReleaseHeldEnd(true);
+ 	auto registerFile = std::make_unique<CRegisterStateFile>(STATE_REGS_XML);
+ 	registerFile->SetRegister32(STATE_REGS_CTRL, m_D_CTRL);
+ 	registerFile->SetRegister32(STATE_REGS_STAT, m_D_STAT);
+--- a/Source/ee/Ee_SubSystem.cpp
++++ b/Source/ee/Ee_SubSystem.cpp
+@@ -155,7 +155,11 @@
+ 	m_VU1.m_vuMem = m_vuMem1;
+ 
+ 	m_dmac.SetChannelTransferFunction(CDMAC::CHANNEL_ID_VIF0, std::bind(&CVif::ReceiveDMA, &m_vpu0->GetVif(), PLACEHOLDER_1, PLACEHOLDER_2, PLACEHOLDER_3, PLACEHOLDER_4));
+-	m_dmac.SetChannelTransferFunction(CDMAC::CHANNEL_ID_VIF1, std::bind(&CVif::ReceiveDMA, &m_vpu1->GetVif(), PLACEHOLDER_1, PLACEHOLDER_2, PLACEHOLDER_3, PLACEHOLDER_4));
++	m_dmac.SetChannelTransferFunction(CDMAC::CHANNEL_ID_VIF1, [this](uint32 address, uint32 qwc, uint32 direction, bool tagIncluded) {
++		m_vpu1->SetRefAllowed(!m_dmac.IsVif1Mfifo()); //vif_zero_copy: an MFIFO ring is refilled as it drains
++		return m_vpu1->GetVif().ReceiveDMA(address, qwc, direction, tagIncluded);
++	});
++	m_dmac.SetVif1EndReadyHandler([this](bool wait) { return !CVpu::g_vifZeroCopy || !CVpu::g_refHold || m_vpu1->RefsConsumed(wait); });
+ 	m_dmac.SetVif1ExecutedHandler([this]() { if(CVpu::g_publishBatch > 1) m_vpu1->PublishPending(); });
+ 	m_dmac.SetChannelTransferFunction(CDMAC::CHANNEL_ID_GIF,
+ 	                                  [this](uint32 address, uint32 qwc, uint32 direction, bool tagIncluded) {

@@ -308,3 +308,53 @@ modules (0x72000-0x78000, 0x8A000-0x8D000). libsd and intrman are already HLE (~
 CpuSuspendIntr/CpuResumeIntr calls in the profile). Native replacements would mean the game's own sound
 driver (RE4-specific). Given the hand-off result above, expect about a quarter of the thread time saved
 to show up as fps.
+
+### Later on 5 Dec: the safe versions (patch 0157), and the whole-system bottleneck map
+
+**`vif_dbf_predict`** (0 off, 1 predict, 2 verify). The EE thread follows the VIF1 commands as it
+queues them: byte counts of UNPACK (as Play reads them: WL/CL, V4-5, 4-byte alignment), MPG,
+DIRECT, STMASK/STROW/STCOL, the DBF bit (OFFSET clears it, MSCAL/MSCALF/MSCNT flip it), and stops
+trusting itself at an interrupt bit, MARK, or an unknown command. It is reset from VIF1's real state
+at every quiet wait. A VIF1_STAT read then answers without waiting for the worker.
+- PC (`--mtvu`, verify mode): 0 mismatches; screenshots identical to off.
+- Vita: 184 reads predicted per 100 s, quiet waits 9.3 -> 0 ms per game frame, but fps 5.00/5.07
+  against 5.05/5.02 off. The wait moves to the next sync point (VU1sync +4 ms, VIF +3 ms).
+  **Off.**
+
+**`vif_zero_copy` made safe.** Data goes by reference only after a clean scan (no interrupt bit
+before it) and not in MFIFO mode. Channel 1's end waits until the worker has taken every record
+queued by reference. When the EE can see the end (the channel's D_STAT interrupt mask or its D_PCR
+bit), the wait happens at the end itself. Otherwise the end is held and released at the next tick or
+at any CHCR, D_STAT or D_PCR access, so no emulated time passes.
+- PC: exact. The one alternative shot (shot 7, d3d7ee93) also appears in 1 of 3 off runs under
+  load. A first version that let emulated time pass while the end was held was not exact.
+- Vita: **4.92 -> 3.34 fps.** RE4 has the VIF1 DMA-end interrupt enabled, so every chain end waits
+  for the worker to finish the whole chain: VU1quiet goes 8 -> 125 ms per game frame. The copy is
+  cheaper than waiting. **Off.**
+
+**Where a game frame goes** (Vita, GXM, RE4 gameplay, dp2off: 5.14 fps, ~195 ms; ms per game frame):
+
+| Thread (busy) | Work |
+|---|---|
+| Emulation (99%) | EE code 87; VIF1 hand-off 59 (copy 22, queue 11, relay DIRECT 8, relay world 7, VU1 quiet 9, XGKICK relay 2); IOP 23 (code 11, kernel/HLE 7, I/O 4, counters 1); DMA I/O 5; ticks 4; VIF 4; other 4 |
+| VU1 worker (72%) | VU1 native code 73, RE4 world HLE 41, UNPACK 19, DIRECT 17, VIF commands 11, VU1 8; idle 27 |
+| GPU (76%) | idle 40; image writes into GS memory 12, retained world 10, read-backs 9, registers 8, world draws 8, skinning 6, world vertices 6, flush 5, CPU clipping 5, texture hashing 5, textures 5 |
+| SPU2 (16%) | mixing |
+
+How the threads interact: the emulation thread waits on the worker 10-14 ms per frame (quiet,
+sync, VIF), and the worker waits on the emulation thread for its 27 idle ms. Every cut on the
+emulation thread so far showed up as ~1/4 or less in fps, or as a wait at the next sync point. To
+reach 10 fps (100 ms), each of the three big threads must lose about half its work, not just one.
+
+Ranked by size, then by the odds of a gain, given the above:
+1. **EE code, 87 ms.** The profile is flat (top block 3.2%). Only the JIT itself can move it (block
+   linking, calls, register caching): large work, uncertain.
+2. **VU1 worker, 165 ms busy: native VU1 73 + HLE 41.** It becomes the limit as soon as the
+   emulation thread speeds up. Native VU1 code quality (or more RE4 programs on HLE, which is
+   game-specific) is the lever.
+3. **VIF1 hand-off, 59 ms.** Mostly explored now: zero copy (needs the end wait), batched publish,
+   ring sizes, prefetch, status prediction all gave nothing. Left: relays (17 ms) moving off the
+   emulation thread, which needs the GIF path order owned by another thread. Medium odds, ~1/4 of
+   the gain.
+4. **IOP, 23 ms.** The game's own sound driver (RE4-specific); the IOP thread lost 12% in gameplay.
+5. **GPU thread:** 40 ms idle; not the limit until the other two lose ~40 ms.

@@ -496,6 +496,7 @@ namespace
 		else if(key == "direct_prefetch") CVpu::g_directPrefetch = value != 0; //the worker's DIRECT copies prefetch their source (off until measured)
 		else if(key == "vif_stat_nowait") CVpu::g_vifStatNoWait = value != 0; //measurement only: VIF status reads do not wait for the VU1 worker (not exact)
 		else if(key == "vif_zero_copy") CVpu::g_vifZeroCopy = value != 0; //VIF1 DMA data from EE RAM read in place by the VU1 thread (off)
+		else if(key == "vif_dbf_predict") CVif::g_vifDbfPredict = static_cast<int>(value); //VIF1_STAT from the queued commands (1), or checked against the waited value (2) (0)
 		else if(key == "vif_source_prefetch") CVpu::g_vifSourcePrefetch = value != 0; //the EE thread prefetches VIF1 source data ahead of its copy (off until measured)
 		else if(key == "ring_prefetch") CVpu::g_ringPrefetch = value != 0; //the EE thread prefetches the VIF1 ring lines after each record (off until measured)
 		else if(key == "unpack_prefetch") CVif::g_unpackPrefetch = value != 0; //bulk unpacks and the next ring record prefetched (on)
@@ -1756,6 +1757,10 @@ namespace
 									for(int r = 0; r < 256; r++)
 										if(CVpu::g_quietByRegister[d][r]) std::fprintf(syncFile, "VIF %s 0x%X0 waited for the worker: %llu\n", d ? "write" : "read", r, static_cast<unsigned long long>(CVpu::g_quietByRegister[d][r].load()));
 								std::fprintf(syncFile, "quiet waits %llu (%llu ms)\n", static_cast<unsigned long long>(CVpu::g_asyncStats.quietWaits.load()), static_cast<unsigned long long>(CVpu::g_asyncStats.quietWaitUs.load() / 1000));
+								std::fprintf(syncFile, "DBF scan: predicted %llu, verified %llu, mismatches %llu (last %08X vs %08X), unsafe %llu, resyncs %llu, lost %llu; DMA end holds %llu, end waits %llu, hold waits %llu, stall releases %llu, zero copy %llu bytes\n",
+								             (unsigned long long)CVif::g_dbfPredicted, (unsigned long long)CVif::g_dbfVerified, (unsigned long long)CVif::g_dbfMismatches, CVif::g_dbfLastMismatch[0], CVif::g_dbfLastMismatch[1],
+								             (unsigned long long)CVif::g_dbfUnsafe, (unsigned long long)CVif::g_scanResyncs, (unsigned long long)CVif::g_scanLost,
+								             (unsigned long long)Dmac::CChannel::g_endHolds, (unsigned long long)Dmac::CChannel::g_endWaits, (unsigned long long)CVpu::g_refHoldWaits, (unsigned long long)CVpu::g_refStallReleases, (unsigned long long)CVpu::g_zeroCopyBytes.load());
 								static const char* sites[5] = {"other", "path3_gif_dma", "vif1_program_end", "cmsar1", "micromem_write"};
 								for(int s = 0; s < 5; s++)
 									std::fprintf(syncFile, "%s %llu ms %llu waits\n", sites[s], static_cast<unsigned long long>(CVpu::g_syncSiteUs[s].load() / 1000), static_cast<unsigned long long>(CVpu::g_syncSiteCount[s].load()));
