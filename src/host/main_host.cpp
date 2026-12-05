@@ -413,6 +413,7 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--vu-scalar-opmul")) VUShared::g_vectorOuterProduct = false; //old OPMULA/OPMSUB
 		else if(!std::strcmp(argv[i], "--vu-no-loop-variant")) CVuBasicBlock::g_loopVariant = false;      //no loop copy of self-looping VU blocks
 		else if(!std::strcmp(argv[i], "--vu-no-clamp")) CVuBasicBlock::g_extraCompileHints |= VUShared::COMPILEHINT_NO_CLAMPING; //vu_no_clamp
+		else if(!std::strcmp(argv[i], "--vif-zero-copy")) CVpu::g_vifZeroCopy = true; //VIF1 DMA data from EE RAM read in place by the VU1 thread
 		else if(!std::strcmp(argv[i], "--vu1-async")) CVpu::g_asyncVif1 = true;               //VIF1 work on the VU1 thread (with --mtvu; the default)
 		else if(!std::strcmp(argv[i], "--no-vu1-async")) CVpu::g_asyncVif1 = false;
 		else if(!std::strcmp(argv[i], "--no-vu1-async-while-running")) CVpu::g_asyncWhileRunning = false; //queued VIF1 data waits for a running program to end
@@ -820,6 +821,11 @@ int main(int argc, char** argv)
 			auto& a = CVpu::g_asyncStats;
 			std::printf("async VIF1: %llu packets, %.1f MB, %llu stalls, %llu quiet waits (%.0f ms), %llu PATH3 syncs\n", (unsigned long long)a.packets.load(),
 			            a.bytes.load() / 1048576.0, (unsigned long long)a.stalls.load(), (unsigned long long)a.quietWaits.load(), a.quietWaitUs.load() / 1000.0, (unsigned long long)a.path3Syncs.load());
+			for(int d = 0; d < 2; d++)
+				for(int r = 0; r < 256; r++)
+					if(CVpu::g_quietByRegister[d][r]) std::printf("VIF %s 0x%X0 waited for the worker: %llu\n", d ? "write" : "read", r, (unsigned long long)CVpu::g_quietByRegister[d][r].load());
+			std::printf("VIF1_STAT reads: %llu\n", (unsigned long long)CVpu::g_vif1StatReads.load());
+			for(const auto& [value, count] : CVpu::g_vif1StatValues) std::printf("  VIF1_STAT %08X: %llu\n", value, (unsigned long long)count);
 			std::printf("VIF1 ring: %u KB, most queued at once %llu KB, %llu records waited for room, %llu tags merged\n", CVpu::g_asyncRingSize / 1024, (unsigned long long)(a.ringPeak.load() / 1024), (unsigned long long)a.ringWaits.load(), (unsigned long long)a.merged.load());
 			std::printf("DIRECT pool: %llu buffers reused, %llu made%c", (unsigned long long)CVpu::g_directPoolHits, (unsigned long long)CVpu::g_directPoolMisses, 10);
 			std::printf("image data to the GS: %.1f MB by reference, %.1f MB copied\n", CGSHandler::g_imageNoCopyBytes / 1048576.0, CGSHandler::g_imageCopyBytes / 1048576.0);

@@ -1,0 +1,217 @@
+--- a/Source/ee/Vpu.h
++++ b/Source/ee/Vpu.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <atomic>
++#include <map>
+ #include <chrono>
+ #include <condition_variable>
+ #include <deque>
+@@ -172,6 +173,19 @@
+ 	//ring_prefetch: the EE thread prefetches the ring lines after the record it writes (the 4 MB ring is
+ 	//out of the caches: every record's writes missed), so the next record's copy writes into cache
+ 	static inline bool g_ringPrefetch = false;
++	//vif_source_prefetch: after queueing a VIF1 record, the EE thread prefetches the next 512 source bytes (DMA
++	//chains usually continue right after; the copy otherwise misses the cache on every line)
++	static inline bool g_vifSourcePrefetch = false;
++	//vif_zero_copy: VIF1 DMA data from EE main RAM is not copied into the queue; the worker reads it there
++	static inline bool g_vifZeroCopy = false;
++	static inline std::atomic<uint64> g_vif1StatReads = 0;
++	static inline bool g_vifStatNoWait = false; //vif_stat_nowait: measurement only
++	static inline std::atomic<uint64> g_vifStatNoWaits = 0;
++	static inline std::mutex g_vif1StatMutex;
++	static inline std::map<uint32, uint64> g_vif1StatValues; //diagnostics: VIF1_STAT values read
++	static inline std::atomic<uint64> g_quietByRegister[2][256] = {}; //VIF register reads [0] and writes [1] that waited for the worker, by (address >> 4) & 0xFF
++	static inline std::atomic<uint64> g_zeroCopyBytes = 0;
++	void QueueVifRef(const uint8* data, uint32 size, bool tagIncluded);
+ 	//direct_prefetch: the worker copies a DIRECT packet out of the ring in 256-byte chunks with the
+ 	//source prefetched 512 bytes ahead (ring data is out of the caches)
+ 	static inline bool g_directPrefetch = false;
+@@ -366,6 +380,7 @@
+ 		ASYNC_RECORD_TAG = 1,  //the DMA tag is included
+ 		ASYNC_RECORD_SKIP = 2, //filler to the end of the ring
+ 		ASYNC_RECORD_PATH3 = 4, //GIF DMA (PATH3) data: to the GIF after the VIF1 work before it
++		ASYNC_RECORD_REF = 8,   //vif_zero_copy: the data stays in EE RAM, the record holds its address
+ 	};
+ 	struct ASYNC_RECORD
+ 	{
+@@ -391,7 +406,7 @@
+ 	std::mutex m_asyncMutex; //the overflow queue
+ 	std::deque<ASYNC_PACKET> m_asyncQueue;
+ 	std::atomic<bool> m_asyncOverflow = false; //records go to m_asyncQueue (ring write position frozen)
+-	void QueueVifRecord(const uint8* data, uint32 size, bool tagIncluded, bool path3 = false);
++	void QueueVifRecord(const uint8* data, uint32 size, bool tagIncluded, bool path3 = false, bool ref = false);
+ 	void TakePath3Record(const uint8* data, uint32 size); //worker
+ 	bool LetPastMaskedPath3();
+ 	bool BringPathForward(uint32 path);
+@@ -399,6 +414,9 @@
+ 	uint32 m_path3Outstanding = 0; //EE thread: PATH3 records queued and not yet sent to the GIF
+ 	//vif_merge (EE thread): a tag record written to the ring and not yet published
+ 	bool m_asyncHeld = false;
++	bool m_asyncHeldRef = false;        //vif_zero_copy: the held record refers to EE RAM
++	const uint8* m_asyncHeldData = nullptr; //its data's address and size (contiguous data joins it)
++	uint32 m_asyncHeldSize = 0;
+ 	uint32 m_asyncHeldOffset = 0; //its ring offset
+ 	uint32 m_asyncHeldEnd = 0;    //ring position after it
+ 	void PublishHeld();
+--- a/Source/ee/Vpu.cpp
++++ b/Source/ee/Vpu.cpp
+@@ -265,7 +265,8 @@
+ 					continue;
+ 				}
+ 				m_asyncCurrentInRing = true;
+-				m_asyncCurrentEnd = read + sizeof(ASYNC_RECORD) + ((record->size + 15) & ~15u);
++				bool ref = (record->flags & ASYNC_RECORD_REF) != 0;
++				m_asyncCurrentEnd = read + sizeof(ASYNC_RECORD) + (ref ? 0 : ((record->size + 15) & ~15u));
+ 				if(CVif::g_unpackPrefetch)
+ 				{
+ 					//The next record's first lines (written by the EE thread, likely out of the caches by now)
+@@ -273,7 +274,9 @@
+ 					for(uint32 i = 0; i < 256; i += 64) __builtin_prefetch(next + i);
+ 				}
+ 				m_asyncInProgress = true;
+-				m_vif->BeginAsyncPacket(const_cast<uint8*>(reinterpret_cast<const uint8*>(record + 1)), record->size, (record->flags & ASYNC_RECORD_TAG) != 0);
++				const uint8* recordData = reinterpret_cast<const uint8*>(record + 1);
++				if(ref) std::memcpy(&recordData, record->reserved, sizeof(recordData));
++				m_vif->BeginAsyncPacket(const_cast<uint8*>(recordData), record->size, (record->flags & ASYNC_RECORD_TAG) != 0);
+ 			}
+ 			else if(m_asyncOverflow.load(std::memory_order_acquire))
+ 			{
+@@ -419,8 +422,21 @@
+ 	QueueVifRecord(data, size, tagIncluded);
+ }
+ 
+-void CVpu::QueueVifRecord(const uint8* data, uint32 size, bool tagIncluded, bool path3)
++void CVpu::QueueVifRef(const uint8* data, uint32 size, bool tagIncluded)
+ {
++	EmuProfile::CScope profileScope(EmuProfile::SECTION_VIF_QUEUE);
++	g_asyncStats.bytes.store(g_asyncStats.bytes.load(std::memory_order_relaxed) + size, std::memory_order_relaxed); //EE thread only: no read-modify-write
++	g_zeroCopyBytes.store(g_zeroCopyBytes.load(std::memory_order_relaxed) + size, std::memory_order_relaxed);
++	QueueVifRecord(data, size, tagIncluded, false, true);
++}
++
++void CVpu::QueueVifRecord(const uint8* data, uint32 size, bool tagIncluded, bool path3, bool ref)
++{
++	if(g_vifSourcePrefetch)
++	{
++		//This record's later lines and the bytes after it (the chain's next transfer, usually)
++		for(uint32 i = 64; i < size + 512; i += 64) __builtin_prefetch(data + i);
++	}
+ 	if(!m_asyncRing)
+ 	{
+ 		uint32 ringSize = g_asyncRingSize;
+@@ -429,12 +445,26 @@
+ 		m_asyncRingMemory.reset(new uint8[m_asyncRingSize + 64]);
+ 		m_asyncRing = reinterpret_cast<uint8*>((reinterpret_cast<uintptr_t>(m_asyncRingMemory.get()) + 63) & ~uintptr_t(63));
+ 	}
++	if(m_asyncHeld && m_asyncHeldRef)
++	{
++		//vif_zero_copy: data right after the held tag in EE RAM joins its record
++		if(ref && !tagIncluded && !path3 && (data == m_asyncHeldData + m_asyncHeldSize) && (m_asyncHeldSize + size <= ASYNC_RECORD_MAX))
++		{
++			auto record = reinterpret_cast<ASYNC_RECORD*>(m_asyncRing + m_asyncHeldOffset);
++			m_asyncHeldSize += size;
++			record->size = m_asyncHeldSize;
++			g_asyncStats.merged.store(g_asyncStats.merged.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); //EE thread only: no read-modify-write
++			PublishHeld();
++			return;
++		}
++		PublishHeld();
++	}
+ 	if(m_asyncHeld)
+ 	{
+ 		//vif_merge: the data after a held tag joins its record when it fits there, then both go
+ 		uint32 dataSize = (size + 15) & ~15u;
+ 		uint32 recordEnd = m_asyncHeldOffset + sizeof(ASYNC_RECORD) + 0x10;
+-		if(!tagIncluded && !path3 && !m_asyncOverflow.load(std::memory_order_acquire) && (recordEnd + dataSize <= m_asyncRingSize) &&
++		if(!ref && !tagIncluded && !path3 && !m_asyncOverflow.load(std::memory_order_acquire) && (recordEnd + dataSize <= m_asyncRingSize) &&
+ 		   (((m_asyncHeldEnd + dataSize - m_asyncReadSeen) <= m_asyncRingSize) ||
+ 		    ((m_asyncReadSeen = m_asyncRead.load(std::memory_order_acquire)), ((m_asyncHeldEnd + dataSize - m_asyncReadSeen) <= m_asyncRingSize))))
+ 		{
+@@ -471,7 +501,7 @@
+ 			return;
+ 		}
+ 	}
+-	uint32 need = sizeof(ASYNC_RECORD) + ((size + 15) & ~15u);
++	uint32 need = sizeof(ASYNC_RECORD) + (ref ? 0 : ((size + 15) & ~15u));
+ 	uint32 write = m_asyncUnpublished ? m_asyncUnpublishedWrite : m_asyncWrite.load(std::memory_order_relaxed);
+ 	uint32 offset = write & (m_asyncRingSize - 1);
+ 	uint32 filler = (offset + need > m_asyncRingSize) ? (m_asyncRingSize - offset) : 0;
+@@ -524,12 +554,18 @@
+ 			for(uint32 i = 0; i < ahead; i += 64) __builtin_prefetch(next + i, 1);
+ 		}
+ 		record->size = size;
+-		record->flags = (tagIncluded ? ASYNC_RECORD_TAG : 0) | (path3 ? ASYNC_RECORD_PATH3 : 0);
+-		std::memcpy(record + 1, data, size);
++		record->flags = (tagIncluded ? ASYNC_RECORD_TAG : 0) | (path3 ? ASYNC_RECORD_PATH3 : 0) | (ref ? ASYNC_RECORD_REF : 0);
++		if(ref)
++			std::memcpy(record->reserved, &data, sizeof(data));
++		else
++			std::memcpy(record + 1, data, size);
+ 		//vif_merge: a tag announcing data (QWC != 0) waits for it
+ 		if(g_asyncMerge && tagIncluded && (size == 0x10) && ((*reinterpret_cast<const uint32*>(data) & 0xFFFF) != 0))
+ 		{
+ 			m_asyncHeld = true;
++			m_asyncHeldRef = ref;
++			m_asyncHeldData = data;
++			m_asyncHeldSize = size;
+ 			m_asyncHeldOffset = offset;
+ 			m_asyncHeldEnd = write + need;
+ 			return;
+--- a/Source/ee/Vif1.cpp
++++ b/Source/ee/Vif1.cpp
+@@ -119,7 +119,10 @@
+ 			size = std::min<uint32>(size, PS2::EE_RAM_SIZE - address);
+ 			source = m_ram + address;
+ 		}
+-		m_vpu.QueueVifData(source, size, tagIncluded);
++		if(CVpu::g_vifZeroCopy && !(address & 0x80000000) && (source != m_spr + (address & (PS2::EE_SPR_SIZE - 1))) && (source >= m_ram) && (source < m_ram + PS2::EE_RAM_SIZE))
++			m_vpu.QueueVifRef(source, size, tagIncluded);
++		else
++			m_vpu.QueueVifData(source, size, tagIncluded);
+ 		EmuProfile::g_vif.vif1Qw.fetch_add(qwc, std::memory_order_relaxed);
+ 		return qwc;
+ 	}
+--- a/Source/ee/Vif.cpp
++++ b/Source/ee/Vif.cpp
+@@ -92,7 +92,17 @@
+ uint32 CVif::GetRegister(uint32 address)
+ {
+ 	//Asynchronous VIF1: its state is the worker's until it has nothing to do or stalls
+-	if(m_vpu.IsAsync()) m_vpu.WaitAsyncQuiet();
++	if(m_vpu.IsAsync())
++	{
++		if(CVpu::g_vifStatNoWait && ((address == VIF1_STAT) || (address == VIF0_STAT)) && !m_vpu.IsAsyncQuiet())
++		{
++			//vif_stat_nowait (measurement only, not exact): the status as the worker has it now
++			CVpu::g_vifStatNoWaits++;
++			return m_STAT;
++		}
++		if(!m_vpu.IsAsyncQuiet()) CVpu::g_quietByRegister[0][(address >> 4) & 0xFF]++;
++		m_vpu.WaitAsyncQuiet();
++	}
+ 	uint32 result = 0;
+ 	switch(address)
+ 	{
+@@ -111,6 +121,12 @@
+ 			}
+ 		}
+ 		result = m_STAT;
++		if(address == VIF1_STAT)
++		{
++			CVpu::g_vif1StatReads++;
++			std::lock_guard<std::mutex> lock(CVpu::g_vif1StatMutex);
++			CVpu::g_vif1StatValues[result]++;
++		}
+ 		if(m_STAT.nFDR != 0)
+ 		{
+ 			//When FDR is set, it usually means the game is trying to
+@@ -194,6 +210,7 @@
+ {
+ 	if(m_vpu.IsAsync())
+ 	{
++		if(!m_vpu.IsAsyncQuiet()) CVpu::g_quietByRegister[1][(address >> 4) & 0xFF]++;
+ 		m_vpu.WaitAsyncQuiet();
+ 		SetRegisterImpl(address, value);
+ 		//A write (FBRST.STC above all) may end the stall the worker waits on

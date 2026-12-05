@@ -494,6 +494,9 @@ namespace
 		else if(key == "texture_lazy_texels") CTextureCache::g_lazyTexels = value != 0; //texture cache entries allocate their texels on first decode (on since 28 Nov: SH2 +4-12%)
 		else if(key == "feed_prefetch_dest") GsTransferWrite::g_prefetchDest = value != 0; //transfer writes prefetch the GS memory block 2 ahead for writing (off until measured)
 		else if(key == "direct_prefetch") CVpu::g_directPrefetch = value != 0; //the worker's DIRECT copies prefetch their source (off until measured)
+		else if(key == "vif_stat_nowait") CVpu::g_vifStatNoWait = value != 0; //measurement only: VIF status reads do not wait for the VU1 worker (not exact)
+		else if(key == "vif_zero_copy") CVpu::g_vifZeroCopy = value != 0; //VIF1 DMA data from EE RAM read in place by the VU1 thread (off)
+		else if(key == "vif_source_prefetch") CVpu::g_vifSourcePrefetch = value != 0; //the EE thread prefetches VIF1 source data ahead of its copy (off until measured)
 		else if(key == "ring_prefetch") CVpu::g_ringPrefetch = value != 0; //the EE thread prefetches the VIF1 ring lines after each record (off until measured)
 		else if(key == "unpack_prefetch") CVif::g_unpackPrefetch = value != 0; //bulk unpacks and the next ring record prefetched (on)
 		else if(key == "direct_pool") CVpu::g_directPool = value != 0; //DIRECT packets in reused shared buffers (exact; on)
@@ -1749,6 +1752,10 @@ namespace
 							if(g_eerecMode) EeRec::WriteRunSummary();
 							if(FILE* syncFile = std::fopen(VITAPS2_DATA_DIR "/vu1sync.txt", "w"))
 							{
+								for(int d = 0; d < 2; d++)
+									for(int r = 0; r < 256; r++)
+										if(CVpu::g_quietByRegister[d][r]) std::fprintf(syncFile, "VIF %s 0x%X0 waited for the worker: %llu\n", d ? "write" : "read", r, static_cast<unsigned long long>(CVpu::g_quietByRegister[d][r].load()));
+								std::fprintf(syncFile, "quiet waits %llu (%llu ms)\n", static_cast<unsigned long long>(CVpu::g_asyncStats.quietWaits.load()), static_cast<unsigned long long>(CVpu::g_asyncStats.quietWaitUs.load() / 1000));
 								static const char* sites[5] = {"other", "path3_gif_dma", "vif1_program_end", "cmsar1", "micromem_write"};
 								for(int s = 0; s < 5; s++)
 									std::fprintf(syncFile, "%s %llu ms %llu waits\n", sites[s], static_cast<unsigned long long>(CVpu::g_syncSiteUs[s].load() / 1000), static_cast<unsigned long long>(CVpu::g_syncSiteCount[s].load()));

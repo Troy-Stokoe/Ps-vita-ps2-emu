@@ -277,3 +277,34 @@ Timers around the world vertex loop (`DrawWorldBatch`), the transfer write (`Fee
   - The Vita SDK headers: `psp2/perf.h`, `psp2kern/kernel/threadmgr/debugger.h` and the function database.
   - CapUnlocker's `main.c`, which uses the same 0x114C offset as the new kernel module.
 - **Not done:** nothing was run on a Vita and nothing was built. I could not see CI results from this session.
+
+## 5 Dec 2026: the emulation thread's VIF1 hand-off, measured again (GXM, RE4 gameplay)
+
+The emulation thread is 98% busy. VU1 is at 64-77% and the GPU thread at 67-80%. Shares of the emulation
+thread:
+- EE 46%.
+- VIF1 hand-off about 29%: copying data into the ring 11.4%, queueing 5.4%, relaying DIRECT packets 4%,
+  relaying world batches 3.3%, waiting for VU1 to go quiet 3.4%, relaying XGKICKs 1.1%.
+- IOP about 11%: code 5.9%, kernel and HLE calls 3.6%, I/O 1.8%.
+
+Tried (patch 0156, all off):
+- **vif_source_prefetch:** prefetching the copy's source moves the time from the copy to the queue.
+  No gain.
+- **vif_zero_copy:** the worker reads VIF1 DMA data in EE RAM, with no copy. The copy goes from 11.4%
+  to 1.5%, but the emulation thread then waits for VU1 (3.6% -> 12.6%) and fps stays the same.
+  Not exact: on the PC with --mtvu, 2 runs in 3 differ at shot 3. RE4 rewrites DMA data before the
+  worker has read it.
+- **The VU1 quiet waits are all one register:** reads of VIF1_STAT. About 2 per game frame on the PC,
+  values 0 or 0x80 (DBF only). RE4 reads which VU1 double buffer is current; it does not poll.
+- **vif_stat_nowait** (measurement only, not exact): the status read does not wait. Alone: 4.98/5.11
+  fps against 5.15. With zero copy: 5.34/5.38 (+4%).
+
+Conclusion: freeing ~16% of the emulation thread gives ~4% fps. The time moves to the VU1 and GPU
+threads, which run at 77-80%, and the cores share memory bandwidth. A safe version needs DBF predicted
+on the EE side and DMA ends held until the worker has read the data; for ~4% that is not worth it now.
+
+IOP in gameplay (iophot, 70 s): 0x200 is 11.9% of IOP samples. The rest is spread over the game's own
+modules (0x72000-0x78000, 0x8A000-0x8D000). libsd and intrman are already HLE (~185k libsd and ~130k
+CpuSuspendIntr/CpuResumeIntr calls in the profile). Native replacements would mean the game's own sound
+driver (RE4-specific). Given the hand-off result above, expect about a quarter of the thread time saved
+to show up as fps.
