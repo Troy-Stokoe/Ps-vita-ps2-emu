@@ -1,0 +1,74 @@
+--- a/Source/ee/Ee_SubSystem.cpp
++++ b/Source/ee/Ee_SubSystem.cpp
+@@ -1106,7 +1106,13 @@
+ {
+ 	//The EE waits (a DMA, an interrupt) with GIF DMA data queued behind VU1 work: emulated time stays
+ 	//while VU1 gets there, as when the transfer waited for that work (vu1_async_path3_queue)
+-	if(!m_vpu1->IsAsync() || !m_vpu1->HasPath3Outstanding()) return;
++	if(!m_vpu1->IsAsync()) return;
++	if(g_idleVu1Wait)
++	{
++		if(m_vpu1->WaitWorkDelivered()) m_dmac.ResumeDMA2();
++		return;
++	}
++	if(!m_vpu1->HasPath3Outstanding()) return;
+ 	m_vpu1->WaitPath3Delivered();
+ 	m_dmac.ResumeDMA2();
+ }
+--- a/Source/ee/Ee_SubSystem.h
++++ b/Source/ee/Ee_SubSystem.h
+@@ -41,6 +41,9 @@
+ 		//Off by default since 28 Nov 2026: Vita RE4 (VS*, three rounds) steady 4.70-4.82 to 5.14-5.25 game
+ 		//fps (+9%), the emulation thread 197-202 to 180-183 ms a game frame; PC RE4 identical
+ 		static inline bool g_vblankVu1Sync = false;
++		//vu1_idle_wait: the EE idle with VU1 work queued: the emulation thread waits for the worker (and
++		//relays its output: FINISH, SIGNAL, the DMA ends) instead of letting emulated time run on
++		static inline bool g_idleVu1Wait = false;
+ 		//Diagnostics (PC runner): EE I/O reads [0] and writes [1] per 16-byte register slot of
+ 		//0x10000000-0x1000FFFF (slot 4096: 0x12000000 GS registers, 4097: anything else)
+ 		static inline bool g_ioCounts = false;
+--- a/Source/ee/Vpu.h
++++ b/Source/ee/Vpu.h
+@@ -242,6 +242,10 @@
+ 	//EE thread, the EE idle: waits for the queued GIF DMA data to reach the GIF (delivering kicks meanwhile)
+ 	//instead of letting emulated time run on while VU1 works. Gives up when only the EE can make progress
+ 	void WaitPath3Delivered();
++	//EE thread, the EE idle (vu1_idle_wait): waits until the worker has done all queued work and its
++	//output is relayed; false when there was nothing to wait for
++	bool WaitWorkDelivered();
++	static inline uint64 g_idleWaits = 0, g_idleWaitUs = 0, g_idleChecks = 0;
+ 	//EE thread, after it changed VIF1 state: a stalled worker tries again
+ 	void ResumeAsync();
+ 	static inline VPU_ASYNC_STATS g_asyncStats;
+--- a/Source/ee/Vpu.cpp
++++ b/Source/ee/Vpu.cpp
+@@ -1338,6 +1338,29 @@
+ 	}
+ }
+ 
++bool CVpu::WaitWorkDelivered()
++{
++	g_idleChecks++;
++	if(m_hasPendingKicks) FlushPendingXgKicks();
++	if(IsAsyncQuiet() && IsWorkerIdle() && !m_hasPendingKicks) return false;
++	EmuProfile::CScope profileScope(EmuProfile::SECTION_VU1_SYNC);
++	auto start = std::chrono::steady_clock::now();
++	for(uint32 spins = 0;; spins++)
++	{
++		FlushPendingXgKicks();
++		if(m_asyncStalled.load(std::memory_order_acquire)) break; //VIF1 waits for the EE
++		if(IsAsyncQuiet() && IsWorkerIdle())
++		{
++			FlushPendingXgKicks();
++			break;
++		}
++		if((spins & 63) == 63) std::this_thread::yield();
++	}
++	g_idleWaits++;
++	g_idleWaitUs += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
++	return true;
++}
++
+ void CVpu::WaitPath3Delivered()
+ {
+ 	if(!m_path3Outstanding) return;

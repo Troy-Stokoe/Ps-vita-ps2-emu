@@ -358,3 +358,40 @@ Ranked by size, then by the odds of a gain, given the above:
    the gain.
 4. **IOP, 23 ms.** The game's own sound driver (RE4-specific); the IOP thread lost 12% in gameplay.
 5. **GPU thread:** 40 ms idle; not the limit until the other two lose ~40 ms.
+
+### Research, 5 Dec (late): general levers for RE4
+
+**Emulated pacing (`vu1_idle_wait`, patch 0158, off).** On the Vita, RE4 took 2.98 vblanks per game
+frame (t > 13 s). A PC run over about the same play (the Vita's wall-clock button script converted to
+vblanks) took 2.16, with and without threaded VU1. Idea: the EE idles in emulated time while the
+VU1 worker is late, so per-vblank costs (IOP, timers, SPU2 mixing) repeat. Test: the EE, when idle
+with VU1 work queued, waits for the worker in real time. PC: same frames and screenshots as
+without. Vita: vblanks per game frame 2.95 against 2.95, fps 3.64/3.58 against 3.84/5.11 (99 ms
+of waiting per game frame). Emulated time is not stretched by the worker. The PC/Vita difference is
+the content (the Vita script runs on wall-clock time). **Off.**
+
+**The Vita is memory-bandwidth bound.** `copy_bench`: memcpy of 1.1 MB on an idle Vita 310 MB/s
+(two threads 361). In gameplay the VIF1 ring copy runs at about 210 MB/s (4.2 MB in 21 ms per game
+frame). This explains the results so far:
+- EeRec ran ~40% fewer ARM instructions and gained 0-1%.
+- Every cut on one thread shows up as ~1/4 or less, as the cores share the memory bus.
+- Zero copy saves the copy but needs the end-of-DMA wait.
+
+Bytes per game frame that cross the bus several times: VIF1 data 4.2 MB (the game writes it, the
+ring copy reads and writes it, the worker reads it; DIRECT data, about 1.7 MB, is then copied into
+kicks, parsed by the relay into the GS write buffer and read by the GS thread), GS image writes
+1.6 MB, read-backs 0.23 Mpix, uploads 0.13 Mpix. The VIF1 path alone is about 20-25 MB of traffic
+per game frame, against roughly 600-700 MB/s of copy traffic the bus gives.
+
+**From other emulators** (AetherSX2/ARMSX2 user guides; no technical docs exist): their levers are
+fastmem, MTVU, EE underclock (cycle rate 75%), and "disable read-backs". The last two change game
+behaviour (not exact). They run on 2-3 GHz cores with far more memory bandwidth.
+
+**What follows for general work:** count bytes moved, not instructions. Candidates by size:
+1. DIRECT data's path (about 1.7 MB a frame, touched 5-6 times): the relay could hand GS-ready
+   register lists through without the kick copy and the write buffer copy (one parse, no copies).
+2. The VIF1 ring copy (4.2 MB, read and write): only zero copy removes it, and RE4's end-of-DMA
+   interrupt makes the safe version wait. Unless the worker keeps up (it does not), no way round.
+3. Measure first: the Cortex-A9 performance counters (cache misses, stall cycles per section)
+   need user-mode access, which only kernel code can grant (PMUSERENR). The app's own kernel
+   module (core3) could do it.
