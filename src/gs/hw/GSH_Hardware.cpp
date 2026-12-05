@@ -1324,22 +1324,33 @@ void CGSH_Hardware::ReadBackBlocks(TARGET& target, const std::vector<uint32>& bl
 	uint32 bw = layout.width, bh = layout.height, blocksW = target.width / bw;
 	if(Dev().GetBackend() == Gpu::Backend::Gl) Dev().BindTarget(target.gpuTarget, DepthNeeded(target)); //GXM: ReadPixels takes the target (no scene break)
 	SyncForReadback();
-	for(uint32 index : blocks)
+	//Neighbouring blocks of a block row in one read
+	std::vector<uint32> sorted(blocks);
+	std::sort(sorted.begin(), sorted.end());
+	sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+	GS_SURFACE surface;
+	surface.Init(target.psm, target.fbp, target.fbw);
+	for(size_t n = 0; n < sorted.size();)
 	{
-		uint32 x = (index % blocksW) * bw, y = (index / blocksW) * bh;
+		uint32 first = sorted[n];
+		size_t end = n + 1;
+		while((end < sorted.size()) && (sorted[end] == sorted[end - 1] + 1) && ((sorted[end] / blocksW) == (first / blocksW))) end++;
+		uint32 count = static_cast<uint32>(end - n);
+		n = end;
+		uint32 x = (first % blocksW) * bw, y = (first / blocksW) * bh;
 		if(y + bh > target.height) continue;
-		m_transferPixels.resize(bw * bh);
-		ReadTargetPixels(target, x, y, bw, bh, m_transferPixels.data());
-		TargetPixels::Write(m_pRAM, target.psm, target.fbp, target.fbw, x, y, bw, bh, m_transferPixels.data());
+		uint32 width = count * bw;
+		m_transferPixels.resize(width * bh);
+		ReadTargetPixels(target, x, y, width, bh, m_transferPixels.data());
+		TargetPixels::Write(m_pRAM, target.psm, target.fbp, target.fbw, x, y, width, bh, m_transferPixels.data());
+		for(uint32 b = 0; b < count; b++)
 		{
 			//Textures decoded from these bytes are out of date
-			GS_SURFACE surface;
-			surface.Init(target.psm, target.fbp, target.fbw);
-			MarkMemoryWritten(surface.Offset(x, y) & ~255u, 256);
+			MarkMemoryWritten(surface.Offset(x + b * bw, y) & ~255u, 256);
 		}
-		GetTimes().downloadPixels += bw * bh;
-		g_roundTripPixels[0][std::min<uint32>(m_roundTripCause, 15)] += bw * bh;
-		g_blockReadBacks++;
+		GetTimes().downloadPixels += width * bh;
+		g_roundTripPixels[0][std::min<uint32>(m_roundTripCause, 15)] += width * bh;
+		g_blockReadBacks += count;
 	}
 	m_depthSceneValid = false;
 	m_stateApplied = false;
@@ -2251,7 +2262,7 @@ void CGSH_Hardware::DownloadTargetsOverlapping(uint32 start, uint32 size, bool o
 	{
 		if(!target->gpuDirty) continue;
 		if(target->inBlockTransfer) continue; //block_coherency: handled block by block
-		if((target->flaggedBlocks != 0) && (size <= 64 * 1024))
+		if(target->flaggedBlocks != 0)
 		{
 			//block_coherency: every block of it in the range is flagged (GS memory current): nothing to read back
 			bool needed = false;
@@ -6448,12 +6459,22 @@ GLuint CGSH_Hardware::AcquireScratchTexture(uint32 width, uint32 height, const v
 
 void CGSH_Hardware::ReleaseScratchTexture(GLuint texture, uint32 width, uint32 height)
 {
-	if((Dev().GetBackend() == Gpu::Backend::Gl) || (m_scratchTextures.size() >= 32))
+	if(Dev().GetBackend() == Gpu::Backend::Gl)
 	{
 		Dev().DestroyTexture(texture);
 		return;
 	}
 	m_scratchTextures.push_back({texture, width, height, Dev().FrameNumber()});
+	//At most 2 MB kept (GPU memory is shared with targets and textures): the oldest go first
+	uint64 bytes = 0;
+	for(const auto& scratch : m_scratchTextures) bytes += static_cast<uint64>(scratch.width) * scratch.height * 4;
+	while((bytes > 2 * 1024 * 1024) && !m_scratchTextures.empty())
+	{
+		const auto& oldest = m_scratchTextures.front();
+		bytes -= static_cast<uint64>(oldest.width) * oldest.height * 4;
+		Dev().DestroyTexture(oldest.texture);
+		m_scratchTextures.erase(m_scratchTextures.begin());
+	}
 }
 
 //A new texture from the device (nearest, clamped), the binding left as it was

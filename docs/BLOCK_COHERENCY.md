@@ -91,3 +91,20 @@ is printed: 0 failures over the 32- and 16-bit layouts.
   example, flatten instead of refusing relayout, so relayouts still happen.
 
 With the toggle off the code is inert: no flags are ever set, and PC screenshots are identical.
+
+## 5 Dec 2026: tried again for GXM read-backs, still not a win
+
+- PC (RE4 state_b2, 600 frames, Vita's RE4 settings): screenshots identical on and off. Transfer
+  read-backs (cause 5, 27.6M pixels) go to zero, but texture read-backs (cause 9) grow by the same 27.6M:
+  a texture over the transferred pages also spans blocks the transfer did not write, so whole rows are read.
+- Vita GXM: transfer read-backs gone, but target removal (cause 1) reads 100M pixels: flagged targets
+  refuse relayout and are read whole. 4.02 fps against ~5.2 off.
+- Block-granular reads at texture time (only the unflagged dirty blocks): not exact (1-5 per channel over
+  RE4's post-processing area from frame 180). A row read-back also takes the rows out of the dirty
+  rectangle (the lossy RGBA8 copy may not be written back again); block reads leave them dirty, and later
+  decisions differ. Reverted.
+- Carrying block flags through relayout: never reached on the PC; reverted with the rest.
+- Kept: block read-backs merged into one read per run of neighbouring blocks; the 64 KB limit on the
+  flagged-range check lifted (block mode only).
+- What it needs: dirty state per block (not one rectangle) so a block read-back can leave the dirty set,
+  and lazy ("ghost") copies of removed targets. A redesign of target state, not a fix.
