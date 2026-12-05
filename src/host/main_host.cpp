@@ -338,6 +338,7 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--stale-relayout")) CGSH_Hardware::g_staleRelayout = true; //targets with stale rows copied into a new layout on the GPU (the default)
 		else if(!std::strcmp(argv[i], "--no-stale-relayout")) CGSH_Hardware::g_staleRelayout = false;
 		else if(!std::strcmp(argv[i], "--block-coherency")) CGSH_Hardware::g_blockCoherency = true; //per-block stale/clean target tracking
+		else if(!std::strcmp(argv[i], "--dirty-holes")) CGSH_Hardware::g_dirtyHoles = true; //rows read back from the middle of a dirty target become a hole
 		else if(!std::strcmp(argv[i], "--no-resize-on-gpu")) CGSH_Hardware::g_resizeOnGpu = false; //shrinks and trims with glCopyTexSubImage2D
 		else if(!std::strcmp(argv[i], "--no-fast-skin-loop")) CGSH_Hardware::g_fastSkinLoop = false; //skinning batches through the generic world loop
 		else if(!std::strcmp(argv[i], "--no-texture-page-hash")) CTextureCache::g_exactPageHash = false; //page hashes over whole page rows
@@ -896,6 +897,8 @@ int main(int argc, char** argv)
 				for(int k = 0; k < 4; k++)
 					std::printf("GL draws, %s: %llu, vertices or indices %llu\n", kinds[k], (unsigned long long)CGSH_Hardware::g_drawsByKind[k], (unsigned long long)CGSH_Hardware::g_drawElementsByKind[k]);
 				std::printf("world batches that joined the open slot: %llu\n", (unsigned long long)CGSH_Hardware::g_worldSlotShares);
+				if(CGSH_Hardware::g_dirtyHoles)
+					std::printf("dirty holes: %llu made, %llu flattened\n", (unsigned long long)CGSH_Hardware::g_holesMade, (unsigned long long)CGSH_Hardware::g_holeFlattens);
 				if(CGSH_Hardware::g_blockCoherency)
 					std::printf("block mapping check: %u failures\n", static_cast<CGSH_Hardware*>(session.GetVm()->GetGSHandler())->CheckBlockMapping());
 				if(CGSH_Hardware::g_blockCoherency)

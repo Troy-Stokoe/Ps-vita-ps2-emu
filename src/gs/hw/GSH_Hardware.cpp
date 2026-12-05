@@ -910,6 +910,7 @@ CGSH_Hardware::TARGET* CGSH_Hardware::FindTarget(uint32 fbp, uint32 fbw, uint32 
 void CGSH_Hardware::TrimTargetFront(TARGET& target, uint32 rows)
 {
 	CropBlockFlags(target, rows, target.height - rows); //block_coherency: the rows it keeps keep their flags
+	FlattenHole(target); //dirty_holes
 	GsProfile::CScope gsSection(GsProfile::SECTION_TARGET_RESIZE);
 	// W1: the first 'rows' rows (whole page rows) leave the target: it starts after them,
 	// its other rows move up on the GPU (callers: no depth, no stale rows)
@@ -1094,6 +1095,7 @@ bool CGSH_Hardware::CanRelayout(const TARGET& old, const TARGET& target, uint32 
 
 void CGSH_Hardware::RelayoutTarget(TARGET& old, TARGET& target)
 {
+	FlattenHole(old); //dirty_holes
 	GsProfile::CScope gsSection(GsProfile::SECTION_TARGET_RELAYOUT);
 	CPartTimer timer(GPU_PART_RELAYOUT);
 	GS_SURFACE oldSurface, newSurface;
@@ -1818,6 +1820,7 @@ void CGSH_Hardware::ShrinkTarget(TARGET& target, uint32 rows)
 {
 	GsProfile::CScope gsSection(GsProfile::SECTION_TARGET_RESIZE);
 	CropBlockFlags(target, 0, rows); //block_coherency: the rows it keeps keep their flags
+	FlattenHole(target); //dirty_holes
 	// The first 'rows' rows of the color buffer move to a smaller one on the
 	// GPU (callers make sure no depth was drawn and the rest is not dirty).
 	FlushBatch();
@@ -2230,6 +2233,17 @@ void CGSH_Hardware::MarkTargetDirty(TARGET& target, int32 x0, int32 y0, int32 x1
 	if((x0 >= x1) || (y0 >= y1)) return;
 	NoteSolidDraw(target, x0, y0, x1, y1); //solid_readback
 	if(target.flaggedBlocks != 0) ClearBlockFlags(target, BLOCK_CLEAN, x0, y0, x1, y1); //block_coherency: drawn
+	if((target.holeBegin < target.holeEnd) && (static_cast<uint32>(y0) < target.holeEnd) && (static_cast<uint32>(y1) > target.holeBegin))
+	{
+		//dirty_holes: drawn rows are GPU-newer again
+		uint32 above = (static_cast<uint32>(y0) > target.holeBegin) ? static_cast<uint32>(y0) - target.holeBegin : 0;
+		uint32 below = (target.holeEnd > static_cast<uint32>(y1)) ? target.holeEnd - static_cast<uint32>(y1) : 0;
+		if(above >= below)
+			target.holeEnd = (above != 0) ? static_cast<uint32>(y0) : target.holeBegin;
+		else
+			target.holeBegin = static_cast<uint32>(y1);
+		if(target.holeBegin >= target.holeEnd) target.holeBegin = target.holeEnd = 0;
+	}
 	target.drawnRows = std::max<uint32>(target.drawnRows, y1);
 	if(m_colorMask[3])
 	{
@@ -2276,10 +2290,18 @@ void CGSH_Hardware::DownloadTarget(TARGET& target, uint32 rowBegin, uint32 rowEn
 	// pixels is lossy (alpha above 0x80), so writing it back again after GS
 	// memory changed (a transfer re-uploads rows) would corrupt that data.
 	// Rows from the middle cannot leave the rectangle: download all of it.
-	if((y0 != target.dirtyY0) && (y1 != target.dirtyY1))
+	if((y0 != target.dirtyY0) && (y1 != target.dirtyY1) && !CanAddHole(target, y0, y1))
 	{
 		y0 = target.dirtyY0;
 		y1 = target.dirtyY1;
+	}
+	if((target.holeBegin < target.holeEnd) && (y0 < target.holeEnd) && (y1 > target.holeBegin))
+	{
+		//dirty_holes: the rows around the hole (its rows are current in GS memory)
+		uint32 holeBegin = target.holeBegin, holeEnd = target.holeEnd;
+		if(y0 < holeBegin) DownloadTarget(target, y0, holeBegin);
+		if(y1 > holeEnd) DownloadTarget(target, holeEnd, y1);
+		return;
 	}
 	FlushBatch();
 	uint32 x0 = target.dirtyX0;
@@ -2435,6 +2457,7 @@ void CGSH_Hardware::DownloadTarget(TARGET& target, uint32 rowBegin, uint32 rowEn
 	}
 	DiscardDirtyRows(target, y0, y1);
 	if(!target.gpuDirty) target.alphaDirty = false;
+	if(!target.gpuDirty) target.holeBegin = target.holeEnd = 0;
 	m_stats.targetDownloads++;
 	g_roundTripPixels[0][std::min<uint32>(m_roundTripCause, 15)] += width * height;
 	m_stats.downloadedPixels += width * height;
@@ -2456,11 +2479,91 @@ bool CGSH_Hardware::DiscardDirtyRows(TARGET& target, uint32 rowBegin, uint32 row
 	{
 		target.dirtyY1 = rowBegin;
 	}
+	else if((rowEnd <= target.dirtyY0) || (rowBegin >= target.dirtyY1))
+	{
+		return true;
+	}
+	else if(CanAddHole(target, rowBegin, rowEnd))
+	{
+		AddHole(target, rowBegin, rowEnd);
+		return true;
+	}
 	else
 	{
-		return (rowEnd <= target.dirtyY0) || (rowBegin >= target.dirtyY1);
+		return false;
 	}
+	NormalizeHole(target);
 	return true;
+}
+
+bool CGSH_Hardware::HolesApply(const TARGET&) const
+{
+	return g_dirtyHoles && !g_blockCoherency;
+}
+
+// The rows can join the target's hole: no hole yet, or they touch it (one hole per target)
+bool CGSH_Hardware::CanAddHole(const TARGET& target, uint32 rowBegin, uint32 rowEnd) const
+{
+	if(!HolesApply(target) || !target.gpuDirty) return false;
+	if(target.holeBegin >= target.holeEnd) return true;
+	return (rowBegin <= target.holeEnd) && (rowEnd >= target.holeBegin);
+}
+
+void CGSH_Hardware::AddHole(TARGET& target, uint32 rowBegin, uint32 rowEnd)
+{
+	rowBegin = std::max(rowBegin, target.dirtyY0);
+	rowEnd = std::min(rowEnd, target.dirtyY1);
+	if(rowBegin >= rowEnd) return;
+	if(target.holeBegin >= target.holeEnd)
+	{
+		target.holeBegin = rowBegin;
+		target.holeEnd = rowEnd;
+		g_holesMade++;
+	}
+	else
+	{
+		target.holeBegin = std::min(target.holeBegin, rowBegin);
+		target.holeEnd = std::max(target.holeEnd, rowEnd);
+	}
+	NormalizeHole(target);
+}
+
+// A hole reaching an edge of the dirty rectangle shrinks the rectangle instead
+void CGSH_Hardware::NormalizeHole(TARGET& target)
+{
+	if(!target.gpuDirty)
+	{
+		target.holeBegin = target.holeEnd = 0;
+		return;
+	}
+	if(target.holeBegin >= target.holeEnd) return;
+	target.holeBegin = std::max(target.holeBegin, target.dirtyY0);
+	target.holeEnd = std::min(target.holeEnd, target.dirtyY1);
+	if(target.holeBegin >= target.holeEnd)
+	{
+		target.holeBegin = target.holeEnd = 0;
+		return;
+	}
+	if(target.holeBegin <= target.dirtyY0)
+	{
+		target.dirtyY0 = target.holeEnd;
+		target.holeBegin = target.holeEnd = 0;
+	}
+	else if(target.holeEnd >= target.dirtyY1)
+	{
+		target.dirtyY1 = target.holeBegin;
+		target.holeBegin = target.holeEnd = 0;
+	}
+	if(target.dirtyY0 >= target.dirtyY1) target.gpuDirty = false;
+}
+
+// Before operations that know only the rectangle (relayout, shrink, trim): the rows around the hole go back
+// to GS memory, and the target is no longer dirty
+void CGSH_Hardware::FlattenHole(TARGET& target)
+{
+	if(target.holeBegin >= target.holeEnd) return;
+	g_holeFlattens++;
+	while(target.gpuDirty && (target.holeBegin < target.holeEnd)) DownloadTarget(target);
 }
 
 void CGSH_Hardware::LivenessDownloaded(uint32 start, uint32 end)

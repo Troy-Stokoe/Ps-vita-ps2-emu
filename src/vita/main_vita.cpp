@@ -483,6 +483,8 @@ namespace
 		else if(key == "target_pixels_prefetch") TargetPixels::g_prefetchBlocks = static_cast<uint32_t>(value); //blocks ahead to prefetch (2)
 		else if(key == "texture_index") CTextureCache::g_indexedLookup = value != 0; //texture cache lookups by key hash (exact; on)
 		else if(key == "stale_relayout") CGSH_Hardware::g_staleRelayout = value != 0; //targets with stale rows copied into a new layout on the GPU, stale rows carried (on since 28 Nov: GS download 33 to 9 ms a game frame in RE4)
+		else if(key == "gxm_readback_cached") Gpu::g_gxmReadBackCached = value != 0; //GXM: targets read back move to cached LPDDR (off)
+		else if(key == "dirty_holes") CGSH_Hardware::g_dirtyHoles = value != 0; //rows read back from the middle of a dirty target become a hole (BLOCK_COHERENCY.md)
 		else if(key == "block_coherency") CGSH_Hardware::g_blockCoherency = value != 0; //per-block stale/clean target tracking (docs/BLOCK_COHERENCY.md; off)
 		else if(key == "resize_on_gpu") CGSH_Hardware::g_resizeOnGpu = value != 0; //target shrinks and trims copy rows by drawing (exact; on)
 		else if(key == "fast_skin_loop") CGSH_Hardware::g_fastSkinLoop = value != 0; //skinning batch vertices by a loop of their own (exact; on)
@@ -1913,6 +1915,7 @@ namespace
 										}
 										std::fprintf(diag, "feedback copies %llu, reuses %llu\n", (unsigned long long)CGSH_Hardware::g_feedbackCopies,
 										             (unsigned long long)CGSH_Hardware::g_feedbackReuses);
+										std::fprintf(diag, "dirty holes: %llu made, %llu flattened\n", (unsigned long long)CGSH_Hardware::g_holesMade, (unsigned long long)CGSH_Hardware::g_holeFlattens);
 										std::fprintf(diag, "block coherency: %llu transfers, %llu blocks read in %llu reads, %llu stale runs in %llu uploads, %llu flattened\n",
 										             (unsigned long long)CGSH_Hardware::g_blockTransfers, (unsigned long long)CGSH_Hardware::g_blockReadBacks,
 										             (unsigned long long)CGSH_Hardware::g_blockReadCalls, (unsigned long long)CGSH_Hardware::g_blockResolves,

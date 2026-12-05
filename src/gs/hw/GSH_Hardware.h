@@ -408,6 +408,10 @@ public:
 	void LivenessRead(uint32 start, uint32 size, uint32 reader);
 	static inline uint64 g_liveNeededBy[16][16] = {}; //reader: 0 texture, 1 CLUT, 2 local copy, 3 local to host, 4 display, 5+ upload (by cause % 10)
 	static inline bool g_blockCoherency = false; //block_coherency (docs/BLOCK_COHERENCY.md)
+	// dirty_holes: a read-back (or overwrite) of rows in the middle of a target's dirty rectangle takes
+	// only those rows, which become a hole the rectangle's later read-backs skip (one hole per target)
+	static inline bool g_dirtyHoles = false;
+	static inline uint64 g_holesMade = 0, g_holeFlattens = 0;
 	//stale_relayout: a target with stale rows (GS memory newer there) is copied into a new layout on the
 	//GPU too, its stale rows carried over as stale rows of the new target; downloads skip stale rows (on)
 	//On since 28 Nov 2026: Vita RE4 (VL*, three rounds) GS thread download 33-34 to 9 ms, upload 14-15 to ~4 ms a
@@ -508,6 +512,9 @@ private:
 		uint32 solidX0 = 0, solidY0 = 0, solidX1 = 0, solidY1 = 0;
 		uint64 solidKey = 0;
 		uint32 dirtyX0 = 0, dirtyY0 = 0, dirtyX1 = 0, dirtyY1 = 0;
+		// dirty_holes: rows [holeBegin, holeEnd) in the middle of the dirty rectangle whose GS memory is
+		// current (read back, or overwritten by a transfer): read-backs skip them
+		uint32 holeBegin = 0, holeEnd = 0;
 		uint32 lastUse = 0;
 		// block_coherency (docs/BLOCK_COHERENCY.md): per GS block (256 bytes: 8x8 pixels at 32 bits,
 		// 16x8 at 16) BLOCK_STALE (GS memory newer: read-backs skip it, uploaded before use) or
@@ -875,6 +882,11 @@ private:
 	// Forgets GPU pixels of rows [rowBegin, rowEnd) (overwritten in GS memory). False
 	// when they are in the middle of the dirty rectangle (it cannot have holes).
 	bool DiscardDirtyRows(TARGET&, uint32 rowBegin, uint32 rowEnd);
+	bool HolesApply(const TARGET&) const;
+	bool CanAddHole(const TARGET&, uint32 rowBegin, uint32 rowEnd) const;
+	void AddHole(TARGET&, uint32 rowBegin, uint32 rowEnd);
+	void NormalizeHole(TARGET&);
+	void FlattenHole(TARGET&);
 	void UploadTargetsOverlapping(uint32 start, uint32 size);
 
 	// Part of a decoded texture uploaded as a GL texture, with its wrap mode:

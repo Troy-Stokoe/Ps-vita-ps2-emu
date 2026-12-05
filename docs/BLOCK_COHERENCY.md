@@ -142,3 +142,23 @@ block
 tracking moves read-backs and adds uploads. The cause 5 read-back on the Vita (310000/8 512x256: a
 transfer into rows 96-128 reads rows 0-256, because the dirty rectangle cannot have a hole) would need
 holes in the row model, made safe against the lossy alpha round trip. That is the remaining lead.
+
+## 5 Dec 2026 (third pass): holes in the dirty rectangle, cached read-back memory; both off
+
+- **dirty_holes** (host `--dirty-holes`):
+  - Rows read back (or overwritten) from the middle of a dirty rectangle become a hole that later
+    read-backs skip, instead of reading the whole rectangle.
+  - The hole is flattened before relayout, shrink and trim.
+  - Exact on the PC with the Vita's RE4 settings, but no saving: 54.3M -> 57.3M read-back pixels over
+    600 frames. RE4's transfers touch every row of 0x310000 during a frame, and the target is relaid
+    out to 512 rows between them, so band-by-band reads add up to more than one whole read.
+  - Carrying the hole through relayout as stale rows was worse (81M) and not exact (shot 9). Removed.
+- **gxm_readback_cached** (Vita):
+  - A target the CPU reads back moves to cached LPDDR (sceKernelSyncVMDomain before each read)
+    instead of being read uncached at ~170 MB/s.
+  - Interleaved warm runs: off 5.36 fps, on 5.35 and 5.08; GXM transfer time rose (about 81 to 100 ms/s).
+  - The GPU draws into LPDDR targets more slowly, and the sync adds cost. No win.
+- Note: the first run after a new EBOOT (after a 40 s warm-up) is ~1 fps slower; compare later runs only.
+
+Where GXM read-backs stand: in RE4 the bytes read back are needed, and deferring them (blocks, holes)
+moves the work rather than removing it. Making each read cheaper (cached memory) did not help either.

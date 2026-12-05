@@ -18,5 +18,8 @@ namespace Gpu
 	std::string GxmDiagnostics(CDevice&);
 	//The API self test (gxm_selftest.txt holding "api"): every CDevice call, pixels checked, draw costs
 	std::string GxmApiSelfTest();
+	//gxm_readback_cached: a target read back by the CPU moves to cached LPDDR (CPU reads at cached speed after a
+	//cache sync, instead of ~170 MB/s uncached); 0 = stays where it is
+	extern bool g_gxmReadBackCached;
 }
 #endif

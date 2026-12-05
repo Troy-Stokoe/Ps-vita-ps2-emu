@@ -68,6 +68,13 @@ namespace
 		if(size) std::memcpy(d, s, size);
 	}
 
+}
+namespace Gpu
+{
+	bool g_gxmReadBackCached = false;
+}
+namespace
+{
 	//Copies out of uncached GPU memory: 128 bytes a vldm/vstm (much faster than memcpy's loads there)
 	void CopyFromGpu(void* destination, const void* source, uint32_t size)
 	{
@@ -2370,13 +2377,16 @@ namespace
 			if(!color) return;
 			//A target read back goes to LPDDR for good (CPU reads 200 MB/s there, 170 from CDRAM); the GPU is done
 			//with its last scene (SyncTarget), its texels move once
-			if(m_readBackToLpddr && (color->memory.heap == 2))
+			uint8_t readHeap = g_gxmReadBackCached ? 1 : 0;
+			if((m_readBackToLpddr || g_gxmReadBackCached) && (color->memory.heap != readHeap))
 			{
 				if(!IsComplete(color->lastRead)) WaitFence(color->lastRead);
-				ALLOCATION memory = HeapAlloc(color->stride * color->height, 256, 0);
-				if(memory && (memory.heap == 0))
+				ALLOCATION memory = HeapAlloc(color->stride * color->height, 256, readHeap);
+				if(memory && (memory.heap == readHeap))
 				{
+					SyncCpu(color->memory, 0, color->stride * color->height);
 					CopyFromGpu(memory.cpu, color->memory.cpu, color->stride * color->height);
+					SyncCpu(memory, 0, color->stride * color->height); //written back before the GPU uses it
 					FreeLater(color->memory, Later(color->lastRead, color->lastWrite));
 					color->memory = memory;
 					color->descValid = false;
