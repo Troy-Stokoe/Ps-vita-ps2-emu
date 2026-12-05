@@ -1913,6 +1913,10 @@ namespace
 										}
 										std::fprintf(diag, "feedback copies %llu, reuses %llu\n", (unsigned long long)CGSH_Hardware::g_feedbackCopies,
 										             (unsigned long long)CGSH_Hardware::g_feedbackReuses);
+										std::fprintf(diag, "block coherency: %llu transfers, %llu blocks read in %llu reads, %llu stale runs in %llu uploads, %llu flattened\n",
+										             (unsigned long long)CGSH_Hardware::g_blockTransfers, (unsigned long long)CGSH_Hardware::g_blockReadBacks,
+										             (unsigned long long)CGSH_Hardware::g_blockReadCalls, (unsigned long long)CGSH_Hardware::g_blockResolves,
+										             (unsigned long long)CGSH_Hardware::g_blockResolveCalls, (unsigned long long)CGSH_Hardware::g_blockFlattens);
 										std::fclose(diag);
 									}
 								}

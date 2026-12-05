@@ -860,7 +860,9 @@ CGSH_Hardware::TARGET* CGSH_Hardware::FindTarget(uint32 fbp, uint32 fbw, uint32 
 		if((keepRows == 0) || (keepRows >= other->height) || (other->gpuDirty && (other->dirtyY1 > keepRows))) continue;
 		ShrinkTarget(*other, keepRows);
 	}
+	if(g_stateBreaks) std::snprintf(m_removalBy, sizeof(m_removalBy), " for new %X/%u/%X %ux%u", fbp, fbw, psm, target->width, target->height);
 	RemoveTargetsOverlapping(nullptr, start, end - start);
+	m_removalBy[0] = 0;
 
 	AllocateTargetGl(*target);
 	target->lastUse = ++m_useCounter;
@@ -907,7 +909,7 @@ CGSH_Hardware::TARGET* CGSH_Hardware::FindTarget(uint32 fbp, uint32 fbw, uint32 
 
 void CGSH_Hardware::TrimTargetFront(TARGET& target, uint32 rows)
 {
-	FlattenBlockFlags(target); //block_coherency
+	CropBlockFlags(target, rows, target.height - rows); //block_coherency: the rows it keeps keep their flags
 	GsProfile::CScope gsSection(GsProfile::SECTION_TARGET_RESIZE);
 	// W1: the first 'rows' rows (whole page rows) leave the target: it starts after them,
 	// its other rows move up on the GPU (callers: no depth, no stale rows)
@@ -1079,7 +1081,7 @@ bool CGSH_Hardware::CanRelayout(const TARGET& old, const TARGET& target, uint32 
 	if(old.fbp < target.fbp) return false;
 	uint32 bandBegin = 0, bandEnd = 0;
 	if(!StaleBandInNew(old, target, bandBegin, bandEnd)) return false;
-	if(old.flaggedBlocks != 0) return false; //block_coherency: read back (skipping its flagged blocks) instead
+	if((old.flaggedBlocks != 0) && !BlockCoherencyApplies(target)) return false; //block_coherency: flags carried (CarryBlockFlags)
 	if(old.validRows == 0) return false;
 	// Everything it holds (its valid rows) must land inside the new target.
 	uint32 oldStart = 0, oldEnd = 0;
@@ -1183,6 +1185,7 @@ void CGSH_Hardware::RelayoutTarget(TARGET& old, TARGET& target)
 	if(quads.empty()) return;
 
 	DrawCopyQuads(old.colorTexture, target.gpuTarget, target.width, target.height, quads);
+	if(old.flaggedBlocks != 0) CarryBlockFlags(old, target, skipPages, pageCount); //block_coherency
 	m_stats.relayouts++;
 	if(m_diagFile && (m_diagUploads.size() < 60000))
 	{
@@ -1264,21 +1267,31 @@ bool CGSH_Hardware::TargetBlockOf(TARGET& target, uint32 address, uint32& index)
 	uint32 pagesPerRow = std::max<uint32>(surface.pagesPerRow, 1);
 	uint32 pageW = surface.pwMask + 1, pageH = surface.phMask + 1;
 	uint32 rel = address - target.fbp;
-	uint32 page = rel / 8192, inPage = (rel % 8192) & ~255u;
+	uint32 page = rel / 8192, inPage = (rel % 8192) / 256;
 	uint32 pageX = page % pagesPerRow, pageY = page / pagesPerRow;
-	// The block of the page at this offset (the page's blocks from its offset table)
-	for(uint32 by = 0; by < pageH; by += layout.height)
+	// The block of the page at this offset, from a table per page layout (the page's 32 blocks; built
+	// from its offset table the first time)
+	static std::map<uint32, std::array<uint16, 32>> tables; //by format (PSMCT16S differs from PSMCT16)
+	uint32 key = target.psm;
+	auto found = tables.find(key);
+	if(found == tables.end())
 	{
-		for(uint32 bx = 0; bx < pageW; bx += layout.width)
-		{
-			if((surface.RowTable(by)[bx] & ~255u) != inPage) continue;
-			uint32 x = pageX * pageW + bx, y = pageY * pageH + by;
-			if((x >= target.width) || (y >= target.height)) return false;
-			index = (y / layout.height) * (target.width / layout.width) + (x / layout.width);
-			return true;
-		}
+		std::array<uint16, 32> table;
+		table.fill(0xFFFF);
+		for(uint32 by = 0; by < pageH; by += layout.height)
+			for(uint32 bx = 0; bx < pageW; bx += layout.width)
+			{
+				uint32 block = ((surface.RowTable(by)[bx] - surface.RowTable(0)[0]) % 8192) / 256;
+				if(block < 32) table[block] = static_cast<uint16>((by << 8) | bx);
+			}
+		found = tables.emplace(key, table).first;
 	}
-	return false;
+	uint16 position = found->second[inPage];
+	if(position == 0xFFFF) return false;
+	uint32 x = pageX * pageW + (position & 0xFF), y = pageY * pageH + (position >> 8);
+	if((x >= target.width) || (y >= target.height)) return false;
+	index = (y / layout.height) * (target.width / layout.width) + (x / layout.width);
+	return true;
 }
 
 void CGSH_Hardware::SetBlockFlag(TARGET& target, uint32 index, uint8 flag)
@@ -1352,6 +1365,7 @@ void CGSH_Hardware::ReadBackBlocks(TARGET& target, const std::vector<uint32>& bl
 		g_roundTripPixels[0][std::min<uint32>(m_roundTripCause, 15)] += width * bh;
 		g_blockReadBacks += count;
 	}
+	g_blockReadCalls++;
 	m_depthSceneValid = false;
 	m_stateApplied = false;
 }
@@ -1363,6 +1377,80 @@ void CGSH_Hardware::ResolveStaleBlocks(TARGET& target)
 	if(target.staleBlocks == 0) return;
 	uint32 bw = target.blockW, bh = target.blockH;
 	uint32 rowsOfBlocks = static_cast<uint32>(target.blockFlags.size()) / target.blocksW;
+	if(g_gpuUpload)
+	{
+		//Runs of stale blocks per block row; other targets holding newer bytes of those rows go back first
+		struct RUN { uint32 by, bx0, bx1; };
+		std::vector<RUN> runs;
+		uint32 minX = ~0u, minY = ~0u, maxX = 0, maxY = 0;
+		for(uint32 by = 0; by < rowsOfBlocks; by++)
+		{
+			bool any = false;
+			for(uint32 bx = 0; bx < target.blocksW;)
+			{
+				if(!(target.blockFlags[by * target.blocksW + bx] & BLOCK_STALE)) { bx++; continue; }
+				uint32 end = bx + 1;
+				while((end < target.blocksW) && (target.blockFlags[by * target.blocksW + end] & BLOCK_STALE)) end++;
+				runs.push_back({by, bx, end});
+				minX = std::min(minX, bx * bw); maxX = std::max(maxX, end * bw);
+				any = true;
+				bx = end;
+			}
+			if(!any) continue;
+			minY = std::min(minY, by * bh); maxY = std::max(maxY, std::min((by + 1) * bh, target.height));
+			uint32 start = 0, stop = 0;
+			RowsToBytes(target, by * bh, std::min((by + 1) * bh, target.height), start, stop);
+			RemoveTargetsOverlapping(&target, start, stop - start);
+		}
+		if(runs.empty() || (minX >= maxX) || (minY >= maxY)) return;
+		maxX = std::min(maxX, target.width);
+		m_alphaEpoch++; //alpha_clut_reuse
+		DropSolid(target, minX, minY, maxX, maxY); //solid_readback
+		EndRetainedRun();
+		FlushBatch();
+		uint32 width = maxX - minX, height = maxY - minY;
+		m_transferPixels.resize(width * height);
+		TargetPixels::Read(m_pRAM, target.psm, target.fbp, target.fbw, minX, minY, width, height, m_transferPixels.data());
+		GLuint scratch = AcquireScratchTexture(width, height, m_transferPixels.data());
+		std::vector<BATCH_VERTEX> quads;
+		quads.reserve(runs.size() * 6);
+		uint32 pixels = 0;
+		for(const auto& run : runs)
+		{
+			uint32 x0 = run.bx0 * bw, x1 = std::min(run.bx1 * bw, target.width), y0 = run.by * bh, y1 = std::min((run.by + 1) * bh, target.height);
+			auto vertex = [&](uint32 px, uint32 py) {
+				BATCH_VERTEX vtx = {};
+				vtx.x = static_cast<float>(px) / static_cast<float>(target.width) * 2.0f - 1.0f;
+				vtx.y = static_cast<float>(py) / static_cast<float>(target.height) * 2.0f - 1.0f;
+				vtx.w = 1;
+				vtx.r = vtx.g = vtx.b = vtx.a = 255;
+				vtx.s = static_cast<float>(px - minX) / static_cast<float>(width);
+				vtx.t = static_cast<float>(py - minY) / static_cast<float>(height);
+				return vtx;
+			};
+			auto tl = vertex(x0, y0), tr = vertex(x1, y0), bl = vertex(x0, y1), br = vertex(x1, y1);
+			quads.insert(quads.end(), {tl, tr, bl, tr, br, bl});
+			pixels += (x1 - x0) * (y1 - y0);
+			for(uint32 x = run.bx0; x < run.bx1; x++)
+			{
+				uint32 px = x * bw, py = run.by * bh;
+				bool inDirty = target.gpuDirty && (px < target.dirtyX1) && (px + bw > target.dirtyX0) && (py < target.dirtyY1) && (py + bh > target.dirtyY0);
+				SetBlockFlag(target, run.by * target.blocksW + x, inDirty ? BLOCK_CLEAN : 0);
+			}
+			g_blockResolves++;
+		}
+		DrawCopyQuads(scratch, target.gpuTarget, target.width, target.height, quads);
+		ReleaseScratchTexture(scratch, width, height);
+		g_blockResolveCalls++;
+		m_depthSceneValid = false;
+		GetTimes().uploadPixels += pixels;
+		m_stats.targetUploads++;
+		m_stats.uploadedPixels += pixels;
+		g_roundTripPixels[1][std::min<uint32>(m_roundTripCause, 15)] += pixels;
+		m_stateApplied = false;
+		TightenDirty(target);
+		return;
+	}
 	for(uint32 by = 0; by < rowsOfBlocks; by++)
 	{
 		for(uint32 bx = 0; bx < target.blocksW;)
@@ -1431,6 +1519,158 @@ void CGSH_Hardware::FlattenBlockFlags(TARGET& target)
 		}
 	target.blockFlags.clear();
 	target.staleBlocks = target.flaggedBlocks = 0;
+}
+
+// The dirty rectangle shrunk to the blocks still dirty (inside it and not flagged): blocks read back leave
+// the dirty set as rows read back leave it in the row model. None left: the target is not dirty.
+void CGSH_Hardware::TightenDirty(TARGET& target)
+{
+	if(!target.gpuDirty || (target.flaggedBlocks == 0)) return;
+	uint32 bw = target.blockW, bh = target.blockH;
+	uint32 rowsOfBlocks = static_cast<uint32>(target.blockFlags.size()) / target.blocksW;
+	uint32 x0 = ~0u, y0 = ~0u, x1 = 0, y1 = 0;
+	for(uint32 by = target.dirtyY0 / bh; (by * bh < target.dirtyY1) && (by < rowsOfBlocks); by++)
+		for(uint32 bx = target.dirtyX0 / bw; (bx * bw < target.dirtyX1) && (bx < target.blocksW); bx++)
+		{
+			if(target.blockFlags[by * target.blocksW + bx]) continue;
+			x0 = std::min(x0, std::max(bx * bw, target.dirtyX0));
+			y0 = std::min(y0, std::max(by * bh, target.dirtyY0));
+			x1 = std::max(x1, std::min((bx + 1) * bw, target.dirtyX1));
+			y1 = std::max(y1, std::min((by + 1) * bh, target.dirtyY1));
+		}
+	if(target.dirtyY1 > rowsOfBlocks * bh) y1 = target.dirtyY1, x0 = std::min(x0, target.dirtyX0), x1 = std::max(x1, target.dirtyX1), y0 = std::min(y0, rowsOfBlocks * bh);
+	if((x0 >= x1) || (y0 >= y1))
+	{
+		target.gpuDirty = false;
+		target.alphaDirty = false;
+		ClearBlockFlags(target, BLOCK_CLEAN, 0, 0, target.width, target.height); //CLEAN only means something inside the rectangle
+		return;
+	}
+	target.dirtyX0 = x0;
+	target.dirtyY0 = y0;
+	target.dirtyX1 = x1;
+	target.dirtyY1 = y1;
+}
+
+// The GS block size of texels of a format (256 bytes); false: not handled by blocks
+static bool TexelBlockSize(uint32 psm, uint32& width, uint32& height)
+{
+	switch(psm)
+	{
+	case CGSHandler::PSMCT32: case CGSHandler::PSMCT24: case CGSHandler::PSMZ32: case CGSHandler::PSMZ24:
+	case CGSHandler::PSMT8H: case CGSHandler::PSMT4HL: case CGSHandler::PSMT4HH: width = 8; height = 8; return true;
+	case CGSHandler::PSMCT16: case CGSHandler::PSMCT16S: case CGSHandler::PSMZ16: case CGSHandler::PSMZ16S: width = 16; height = 8; return true;
+	case CGSHandler::PSMT8: width = 16; height = 16; return true;
+	case CGSHandler::PSMT4: width = 32; height = 16; return true;
+	default: return false;
+	}
+}
+
+// Before a texture is decoded from GS memory: GPU pixels of only the GS blocks its texels lie in go back
+// to memory (instead of whole rows of the pages), and leave the dirty set. Targets handled so are
+// skipped by the row read-back that follows (inBlockTransfer, cleared by the caller).
+void CGSH_Hardware::ReadTextureBlocks(uint32 start, uint32 size, bool alphaOnly)
+{
+	const auto& s = m_state;
+	std::vector<TARGET*> targets;
+	for(auto& target : m_targets)
+	{
+		uint32 rowBegin = 0, rowEnd = 0;
+		if(!target->gpuDirty || !BlockCoherencyApplies(*target) || (alphaOnly && !target->alphaDirty)) continue;
+		if(!BytesToRows(*target, start, size, rowBegin, rowEnd)) continue;
+		targets.push_back(target.get());
+	}
+	if(targets.empty()) return;
+	uint32 tbw = 0, tbh = 0;
+	if(!TexelBlockSize(s.tpsm, tbw, tbh)) return;
+	GS_SURFACE surface;
+	if(!surface.Init(s.tpsm, s.tbp, s.tbw)) return;
+	std::vector<uint32> addresses;
+	for(uint32 gy = 0; gy * tbh < s.th; gy++)
+		for(uint32 gx = 0; gx * tbw < s.tw; gx++)
+		{
+			uint32 byte = surface.nibbles ? (surface.NibbleOffset(gx * tbw, gy * tbh) >> 1) : surface.Offset(gx * tbw, gy * tbh);
+			addresses.push_back(byte & ~255u);
+		}
+	std::sort(addresses.begin(), addresses.end());
+	addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
+	for(TARGET* target : targets)
+	{
+		std::vector<uint32> blocks, staleRows;
+		for(uint32 address : addresses)
+		{
+			uint32 index = 0;
+			if(!TargetBlockOf(*target, address, index)) continue;
+			if(!target->blockFlags.empty() && target->blockFlags[index]) continue;
+			const auto& layout = TargetPixels::GetBlockLayout(target->psm);
+			uint32 blocksW = target->width / layout.width;
+			uint32 tx = (index % blocksW) * layout.width, ty = (index / blocksW) * layout.height;
+			bool inDirty = (tx < target->dirtyX1) && (tx + layout.width > target->dirtyX0) && (ty < target->dirtyY1) && (ty + layout.height > target->dirtyY0);
+			if(!inDirty) continue;
+			//stale rows hold newer bytes in GS memory: not written back (as DownloadTarget), uploaded before use
+			bool stale = (target->staleBegin < target->staleEnd) && (ty < target->staleEnd) && (ty + layout.height > target->staleBegin);
+			(stale ? staleRows : blocks).push_back(index);
+		}
+		if(!blocks.empty()) ReadBackBlocks(*target, blocks);
+		for(uint32 index : blocks) SetBlockFlag(*target, index, BLOCK_CLEAN);
+		for(uint32 index : staleRows) SetBlockFlag(*target, index, BLOCK_CLEAN);
+		TightenDirty(*target);
+		target->inBlockTransfer = true;
+	}
+}
+
+// Relayout: the old target's block flags go with its copied pages [skipPages, pageCount) (same pixel
+// size: a page's blocks keep their place in it)
+void CGSH_Hardware::CarryBlockFlags(const TARGET& old, TARGET& target, uint32 skipPages, uint32 pageCount)
+{
+	GS_SURFACE surface;
+	surface.Init(old.psm, old.fbp, old.fbw);
+	uint32 pageW = 1 << surface.pwShift, pageH = 1 << surface.phShift;
+	uint32 perRow = std::max<uint32>(surface.pagesPerRow, 1);
+	uint32 rowsOfBlocks = static_cast<uint32>(old.blockFlags.size()) / old.blocksW;
+	for(uint32 by = 0; by < rowsOfBlocks; by++)
+		for(uint32 bx = 0; bx < old.blocksW; bx++)
+		{
+			uint8 flag = old.blockFlags[by * old.blocksW + bx];
+			if(!flag) continue;
+			uint32 x = bx * old.blockW, y = by * old.blockH;
+			uint32 page = (y / pageH) * perRow + (x / pageW);
+			if((page < skipPages) || (page >= pageCount) || (y >= old.validRows)) continue;
+			//stale_relayout: stale pages are not copied (their rows of the new target are stale)
+			if(g_staleRelayout && (old.staleBegin < old.staleEnd) && ((y / pageH) * pageH < old.staleEnd) && ((y / pageH + 1) * pageH > old.staleBegin)) continue;
+			uint32 index = 0;
+			if(TargetBlockOf(target, surface.Offset(x, y) & ~255u, index)) SetBlockFlag(target, index, flag);
+		}
+	TightenDirty(target);
+}
+
+// Rows [firstRow, firstRow + rows) stay (they become rows from 0): their block flags with them
+void CGSH_Hardware::CropBlockFlags(TARGET& target, uint32 firstRow, uint32 rows)
+{
+	if(target.flaggedBlocks == 0) return;
+	uint32 bh = target.blockH;
+	if((firstRow % bh) != 0)
+	{
+		FlattenBlockFlags(target);
+		return;
+	}
+	uint32 rowsOfBlocks = static_cast<uint32>(target.blockFlags.size()) / target.blocksW;
+	uint32 first = firstRow / bh, count = std::min((rows + bh - 1) / bh, (first < rowsOfBlocks) ? rowsOfBlocks - first : 0);
+	std::vector<uint8> flags(target.blockFlags.begin() + first * target.blocksW, target.blockFlags.begin() + (first + count) * target.blocksW);
+	flags.resize(((rows + bh - 1) / bh) * target.blocksW, 0); //every row of the cropped target has its flags
+	target.blockFlags.swap(flags);
+	RecountBlockFlags(target);
+}
+
+void CGSH_Hardware::RecountBlockFlags(TARGET& target)
+{
+	target.flaggedBlocks = target.staleBlocks = 0;
+	for(uint8 f : target.blockFlags)
+	{
+		if(f) target.flaggedBlocks++;
+		if(f & BLOCK_STALE) target.staleBlocks++;
+	}
+	if(target.flaggedBlocks == 0) target.blockFlags.clear();
 }
 
 // A transfer into this dirty target, in another layout: the blocks it writes, read back first only
@@ -1577,7 +1817,7 @@ void CGSH_Hardware::AllocateTargetGl(TARGET& target)
 void CGSH_Hardware::ShrinkTarget(TARGET& target, uint32 rows)
 {
 	GsProfile::CScope gsSection(GsProfile::SECTION_TARGET_RESIZE);
-	FlattenBlockFlags(target); //block_coherency
+	CropBlockFlags(target, 0, rows); //block_coherency: the rows it keeps keep their flags
 	// The first 'rows' rows of the color buffer move to a smaller one on the
 	// GPU (callers make sure no depth was drawn and the rest is not dirty).
 	FlushBatch();
@@ -2046,9 +2286,9 @@ void CGSH_Hardware::DownloadTarget(TARGET& target, uint32 rowBegin, uint32 rowEn
 	uint32 width = target.dirtyX1 - x0, height = y1 - y0;
 	if(g_stateBreaks)
 	{
-		char text[160];
-		std::snprintf(text, sizeof(text), "cause %u target %X/%u %ux%u asked %u-%u got %u-%u flagged %u%s", m_roundTripCause, target.fbp, target.fbw, target.width, target.height, rowBegin,
-		              std::min(rowEnd, 9999u), y0, y1, target.flaggedBlocks, m_blockTransfers.empty() ? "" : " (block transfer pending)");
+		char text[200];
+		std::snprintf(text, sizeof(text), "cause %u target %X/%u/%X %ux%u asked %u-%u got %u-%u flagged %u%s%s", m_roundTripCause, target.fbp, target.fbw, target.psm, target.width, target.height, rowBegin,
+		              std::min(rowEnd, 9999u), y0, y1, target.flaggedBlocks, m_blockTransfers.empty() ? "" : " (block transfer pending)", m_removalBy);
 		auto& count = g_downloadCauses[text];
 		count.first++;
 		count.second += width * height;
@@ -2824,7 +3064,11 @@ void CGSH_Hardware::BindTexture()
 		return;
 	}
 	if(g_readbackLiveness) LivenessRead(firstPage * 8192, pageCount * 8192, 0);
+	if(g_blockCoherency) ReadTextureBlocks(firstPage * 8192, pageCount * 8192, alphaTexture);
+	if(g_stateBreaks) std::snprintf(m_removalBy, sizeof(m_removalBy), " for texture %X/%u/%X %ux%u", s.tbp, s.tbw, s.tpsm, s.tw, s.th);
 	DownloadTargetsOverlapping(firstPage * 8192, pageCount * 8192, false, alphaTexture);
+	m_removalBy[0] = 0;
+	for(auto& target : m_targets) target->inBlockTransfer = false;
 
 	uint64 lookupStart = NowUs();
 	auto texture = m_textureCache.Get(key);

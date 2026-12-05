@@ -899,8 +899,8 @@ int main(int argc, char** argv)
 				if(CGSH_Hardware::g_blockCoherency)
 					std::printf("block mapping check: %u failures\n", static_cast<CGSH_Hardware*>(session.GetVm()->GetGSHandler())->CheckBlockMapping());
 				if(CGSH_Hardware::g_blockCoherency)
-					std::printf("block coherency: %llu transfers by blocks, %llu blocks read back, %llu stale runs uploaded, %llu targets flattened\n", (unsigned long long)CGSH_Hardware::g_blockTransfers,
-					            (unsigned long long)CGSH_Hardware::g_blockReadBacks, (unsigned long long)CGSH_Hardware::g_blockResolves, (unsigned long long)CGSH_Hardware::g_blockFlattens);
+					std::printf("block coherency: %llu transfers by blocks, %llu blocks read back in %llu reads, %llu stale runs uploaded in %llu uploads, %llu targets flattened\n", (unsigned long long)CGSH_Hardware::g_blockTransfers,
+					            (unsigned long long)CGSH_Hardware::g_blockReadBacks, (unsigned long long)CGSH_Hardware::g_blockReadCalls, (unsigned long long)CGSH_Hardware::g_blockResolves, (unsigned long long)CGSH_Hardware::g_blockResolveCalls, (unsigned long long)CGSH_Hardware::g_blockFlattens);
 				if(CGSH_Hardware::g_readbackLiveness)
 				{
 					uint64 events[16] = {}, unread[16] = {}, unreadBlocks[16] = {};

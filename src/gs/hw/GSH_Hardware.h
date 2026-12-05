@@ -416,6 +416,7 @@ public:
 	static inline uint64 g_staleRelayoutSkips = 0, g_staleRelayouts = 0;
 	static inline std::map<std::string, std::pair<uint64, uint64>> g_downloadCauses; //host --state-breaks: read-backs by cause and target
 	static inline uint64 g_blockTransfers = 0, g_blockReadBacks = 0, g_blockResolves = 0, g_blockFlattens = 0;
+	static inline uint64 g_blockReadCalls = 0, g_blockResolveCalls = 0;
 	static inline bool g_resizeOnGpu = true;
 	static inline bool g_fastSkinLoop = true; //fast_skin_loop (on): projected skinning batches by a loop of their own (same output) //resize_on_gpu (on): shrinks and front trims copy rows by drawing, not glCopyTexSubImage2D
 	static inline bool g_gpuUpload = true; //gpu_upload (on): target uploads drawn from a scratch texture (see UploadTarget)
@@ -538,6 +539,11 @@ private:
 	void ResolveStaleBlocks(TARGET&);
 	void FlattenBlockFlags(TARGET&);
 	bool BeginBlockTransfer(TARGET&, uint32 start, uint32 size);
+	void TightenDirty(TARGET&);
+	void ReadTextureBlocks(uint32 start, uint32 size, bool alphaOnly);
+	void CarryBlockFlags(const TARGET& old, TARGET& target, uint32 skipPages, uint32 pageCount);
+	void CropBlockFlags(TARGET&, uint32 firstRow, uint32 rows);
+	void RecountBlockFlags(TARGET&);
 
 	struct BATCH_VERTEX
 	{
@@ -844,6 +850,7 @@ private:
 	void SettleStripCover();
 	void MarkTargetDirty(TARGET&, int32 x0, int32 y0, int32 x1, int32 y1);
 	uint32 m_roundTripCause = 0; //diagnostics (g_roundTripPixels)
+	char m_removalBy[48] = {}; //diagnostics (state_breaks): the new target a removal makes room for
 
 public:
 	// Pixels read back [0] and uploaded [1] by cause: 1 FindTarget, 2 stale rows, 3 rows made

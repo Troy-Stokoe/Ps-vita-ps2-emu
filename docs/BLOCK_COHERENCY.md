@@ -108,3 +108,37 @@ With the toggle off the code is inert: no flags are ever set, and PC screenshots
   flagged-range check lifted (block mode only).
 - What it needs: dirty state per block (not one rectangle) so a block read-back can leave the dirty set,
   and lazy ("ghost") copies of removed targets. A redesign of target state, not a fix.
+
+## 5 Dec 2026 (second pass): per-block dirty state, still not a win; stays off
+
+Added (all inert with the setting off):
+- Texture-time block reads (ReadTextureBlocks): only the GS blocks a texture's texels use are read back. They
+  become CLEAN, and TightenDirty shrinks the dirty rectangle to the blocks still dirty, so a block read-back
+  leaves the dirty set as a row read-back does.
+- Flagged targets relayout (CarryBlockFlags); shrink and trim keep their flags (CropBlockFlags) instead of
+  flattening.
+- Stale blocks resolved in one upload and one draw per target. TargetBlockOf by table.
+- Counters (reads and uploads) on the host and in the Vita's gxm_diag.txt. With --state-breaks, read-back
+  lines name the new target or texture that caused them.
+
+Measured on the Vita (GXM, warm, interleaved, 100 s each):
+- off: 5.05 fps; texture 87 ms/s, transfer 79 ms/s.
+- on: 4.02-4.12 fps; texture 223 ms/s, transfer 122-126 ms/s.
+- Read-backs, off then on: cause 5 71M -> 57K, but cause 1 0 -> 43M. Uploads (causes 4 and 11) go from
+  28M to 64M each.
+
+PC with the Vita's RE4 settings (note `--re4-skip-dof 176`, which earlier PC runs lacked):
+- The same pattern as the Vita: cause 5 39.4M -> 31K, cause 1 0 -> 31.6M, uploads x3.
+- Screenshots differ from off.
+- The target lifecycle diverges. With blocks, 0x310000 lives as 256x512 (4 wide) instead of 512x256,
+  and is read whole when 0x348000/4 256x256 replaces it. Neither partial relayout applies: it reaches
+  past the new target.
+- Without the skip-dof setting the screenshots were identical, and texture reads by block saved only 13%.
+  The depth-of-field chain then dominates: a 32-bit target reused as 16 bit and sampled as PSMT8H,
+  bytes that are really needed.
+
+Conclusion: in RE4 the bytes deferred by blocks are used soon after (target removal, row uploads), so
+block
+tracking moves read-backs and adds uploads. The cause 5 read-back on the Vita (310000/8 512x256: a
+transfer into rows 96-128 reads rows 0-256, because the dirty rectangle cannot have a hole) would need
+holes in the row model, made safe against the lossy alpha round trip. That is the remaining lead.
