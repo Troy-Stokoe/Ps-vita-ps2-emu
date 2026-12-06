@@ -418,6 +418,7 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--vif-ref-check")) CVpu::g_refCheck = true; //test: would VIF1 zero copy without the hold read changed data?
 		else if(!std::strcmp(argv[i], "--vif-worker-spin-us") && (i + 1 < argc)) CVpu::g_slowWorkerUs = std::atoi(argv[++i]); //test: a slow VU1 worker
 		else if(!std::strcmp(argv[i], "--native-int")) CPS2OS::g_nativeIntDispatch = true; //EE interrupt dispatch in C++ instead of BIOS code
+		else if(!std::strcmp(argv[i], "--no-branch-flag-exits")) CBasicBlock::EnableBranchFlagExits(false); //blocks ending in a conditional branch exit through nDelayedJumpAddr (the old exits)
 		else if(!std::strcmp(argv[i], "--vu-split")) CVpu::g_splitPrograms = true; //VU1 programs on their own thread, VIF1 going on meanwhile
 		else if(!std::strcmp(argv[i], "--direct-ring-ref")) CVpu::g_directRingRef = true; //threaded VU1: DIRECT packets stay in the VIF1 ring (no copy; the default)
 		else if(!std::strcmp(argv[i], "--no-direct-ring-ref")) CVpu::g_directRingRef = false;

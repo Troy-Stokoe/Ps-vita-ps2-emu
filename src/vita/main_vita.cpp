@@ -459,6 +459,7 @@ namespace
 		else if(key == "vif_publish_batch") CVpu::g_publishBatch = std::max<uint32>(1, static_cast<uint32>(value)); //VIF1 ring records published to the worker in batches (1: each)
 		else if(key == "spu_irq_edge") Iop::CSubSystem::g_spuIrqEdge = value != 0;
 		else if(key == "native_int") CPS2OS::g_nativeIntDispatch = value != 0; //EE interrupt dispatch in C++ instead of BIOS code
+		else if(key == "branch_flag_exits") CBasicBlock::EnableBranchFlagExits(value != 0); //blocks ending in a conditional branch exit on a 0/1 flag (CBasicBlock::EnableBranchFlagExits)
 		else if(key == "vu_split") CVpu::g_splitPrograms = value != 0; //VU1 programs on their own thread, VIF1 going on meanwhile (CVpu::g_splitPrograms)
 		else if(key == "vu_split_core") settings.splitCore = value;
 		else if(key == "vu_split_yield") CVpu::g_splitYield = value != 0;

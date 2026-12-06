@@ -612,3 +612,22 @@ is which of these holds:
 
 Without performance counters, the way to tell is to run a captured hot RE4 function in a loop on
 the Vita with warm caches, and compare its ns per guest instruction with the in-game 41.5.
+
+## 6 Dec 2026: conditional-branch exits on a flag (patch 0163, on)
+
+A block ending in beq/bne/blez/bgtz/bltz/bgez(al) used to compute the target, select it against
+MIPS_INVALID_PC, store it to nDelayedJumpAddr, then after the delay slot reload it, compare, rebuild
+nPC and reset the field. Now (`CBasicBlock::EnableBranchFlagExits`, setting `branch_flag_exits`, host
+`--no-branch-flag-exits` for the old exits) the branch stores its 0/1 condition in `CMIPS::m_branchTaken`
+and the exit tests that flag; nDelayedJumpAddr is never set. Only when the delay slot can't call into
+the emulator (the same rule as the exception-free exits; memory ops with the quota poison count as
+safe) and is not itself a branch. The slow exit picks nPC from the flag and resets nDelayedJumpAddr
+as before, so exceptions and the executor see the same state.
+
+- Exact: PC RE4 gameplay, 11 frames identical with it off and on; 40 host fuzz programs (plain,
+  loops, likely) the same off and on, and a broken variant mismatches (the path is exercised);
+  Vita fuzz 12 of 12; host tests 45 of 45.
+- Vita RE4 gameplay, steady part (after 55 s; the first ~45 s of each run rebuild the JIT cache):
+  EE 41.2-41.9 ns per guest cycle off, 40.7 on (two pairs). About 2% of EE time; game fps within
+  noise (5.0-5.1). Smaller than the 5-10% guessed from one block's ARM code: other exits and the
+  block bodies dominate.

@@ -1,0 +1,264 @@
+--- a/Source/BasicBlock.h
++++ b/Source/BasicBlock.h
+@@ -159,6 +159,12 @@
+ 	//taken target relative to nPC
+ 	bool m_exitLikely = false;
+ 	int32 m_exitLikelyOffset = 0;
++	//the block ends in a conditional branch (not a likely one) whose delay slot can't call
++	//into the emulator: the branch keeps its condition in CMIPS::m_branchTaken and the exit
++	//tests it (EnableBranchFlagExits); m_exitTakenOffset is the target relative to nPC
++	bool m_exitBranchFlag = false;
++	int32 m_exitTakenOffset = 0;
++	void CompileBranchFlagEpilog(CMipsJitter*, bool loopsOnItself);
+ 	unsigned int m_likelyExitLabel = 0; //the not-taken exit (Jitter label), while compiling
+ 	//false when the epilog has code that both exits must run (EE: FPU rounding, idle loop)
+ 	virtual bool CanUseLikelyExit() const
+@@ -211,6 +217,17 @@
+ 		return g_memoryExceptionPoison;
+ 	}
+ 	static inline bool g_memoryExceptionPoison = false;
++	//Blocks ending in a conditional branch exit on a 0/1 flag the branch stores instead
++	//of the target in nDelayedJumpAddr (fewer instructions at each such exit)
++	static void EnableBranchFlagExits(bool enabled)
++	{
++		g_branchFlagExits = enabled;
++	}
++	static bool GetBranchFlagExits()
++	{
++		return g_branchFlagExits;
++	}
++	static inline bool g_branchFlagExits = true;
+ 
+ 
+ protected:
+--- a/Source/BasicBlock.cpp
++++ b/Source/BasicBlock.cpp
+@@ -256,15 +256,18 @@
+ 
+ 	if(m_exitLikely) m_likelyExitLabel = jitter->CreateLabel();
+ 	jitter->m_likelyNotTakenUsed = false;
++	jitter->m_branchFlagUsed = false;
+ 	CCOP_VU::BeginMacroBlock(m_begin, m_end);
+ 	for(uint32 address = m_begin; address <= m_end; address += 4)
+ 	{
+ 		if(m_exitLikely && (address == (m_end - 4))) jitter->m_likelyNotTakenLabel = m_likelyExitLabel;
++		jitter->m_branchFlagExit = m_exitBranchFlag && (address == (m_end - 4));
+ 		m_context.m_pArch->CompileInstruction(
+ 		    address,
+ 		    jitter,
+ 		    &m_context, address - m_begin);
+ 		jitter->m_likelyNotTakenLabel = -1;
++		jitter->m_branchFlagExit = false;
+ 		//Sanity check
+ 		assert(jitter->IsStackEmpty());
+ 	}
+@@ -272,6 +275,8 @@
+ 
+ 	//The branch didn't take the likely exit (compiled another way): the usual exit
+ 	if(m_exitLikely && !jitter->m_likelyNotTakenUsed) m_exitLikely = false;
++	//The branch was compiled another way (it set nDelayedJumpAddr): the usual exit
++	if(m_exitBranchFlag && !jitter->m_branchFlagUsed) m_exitBranchFlag = false;
+ 
+ 	jitter->MarkLastBlockLabel();
+ 	CompileEpilog(jitter, loopsOnItself);
+@@ -284,6 +289,8 @@
+ 	m_exitBranchOffset = 0;
+ 	m_exitLikely = false;
+ 	m_exitLikelyOffset = 0;
++	m_exitBranchFlag = false;
++	m_exitTakenOffset = 0;
+ 	if(!g_cheapExits || (m_begin == m_end))
+ 	{
+ 		return;
+@@ -300,6 +307,8 @@
+ 		uint32 rt = (op >> 16) & 0x1F;
+ 		bool conditional = ((top >= 0x04) && (top <= 0x07)) || ((top == 0x01) && ((rt == 0x00) || (rt == 0x01) || (rt == 0x10) || (rt == 0x11)));
+ 		m_exitBranchOffset = conditional ? static_cast<int32>(m_end - m_begin) + (static_cast<int16>(op & 0xFFFF) * 4) : 0;
++		m_exitBranchFlag = conditional && g_branchFlagExits;
++		m_exitTakenOffset = m_exitBranchOffset;
+ 		//beql, bnel, blezl, bgtzl, bltzl, bgezl, bltzall, bgezall
+ 		bool likely = ((top >= 0x14) && (top <= 0x17)) || ((top == 0x01) && ((rt == 0x02) || (rt == 0x03) || (rt == 0x12) || (rt == 0x13)));
+ #if defined(AOT_BUILD_CACHE) || defined(__EMSCRIPTEN__)
+@@ -320,9 +329,7 @@
+ 	//(no TLB exception checks compiled in front of them)
+ 	bool memoryOpsSafe = g_memoryExceptionPoison && (m_context.m_pageLookup != nullptr) &&
+ 	                     ((m_context.m_pAddrTranslator == &CMIPS::TranslateAddress64) || (m_context.m_TLBExceptionChecker == nullptr));
+-	for(uint32 address = m_begin; address <= m_end; address += 4)
+-	{
+-		uint32 op = getOp(address);
++	auto isSafe = [&](uint32 op) {
+ 		uint32 top = op >> 26;
+ 		bool safe = false;
+ 		switch(top)
+@@ -365,13 +372,24 @@
+ 			safe = ((top >= 0x02) && (top <= 0x0F)) || ((top >= 0x14) && (top <= 0x17));
+ 			break;
+ 		}
+-		if(!safe)
++		return safe;
++	};
++	for(uint32 address = m_begin; address <= m_end; address += 4)
++	{
++		if(!isSafe(getOp(address)))
+ 		{
+ 			noException = false;
+ 			break;
+ 		}
+ 	}
+ 	m_exitNoException = noException;
++	//The flag exit leaves nDelayedJumpAddr unset in the delay slot: nothing called from
++	//there may look at it (exception entry, thread switches)
++	if(m_exitBranchFlag && (!isSafe(getOp(m_end)) ||
++	                        (m_context.m_pArch->IsInstructionBranch(&m_context, m_end, getOp(m_end)) != MIPS_BRANCH_NONE)))
++	{
++		m_exitBranchFlag = false;
++	}
+ }
+ 
+ void CBasicBlock::PushTakenPc(CMipsJitter* jitter)
+@@ -491,6 +509,90 @@
+ 	jitter->MarkLabel(endLabel);
+ }
+ 
++//Block ending in a conditional branch that stored its condition in CMIPS::m_branchTaken
++//(nDelayedJumpAddr stays unset): the exit picks the next PC from the flag.
++void CBasicBlock::CompileBranchFlagEpilog(CMipsJitter* jitter, bool loopsOnItself)
++{
++	auto pullPc = [&](int32 offset) {
++		jitter->PushRel(offsetof(CMIPS, m_State.nPC));
++		jitter->PushCst(offset);
++		jitter->Add();
++		jitter->PullRel(offsetof(CMIPS, m_State.nPC));
++	};
++	int32 notTakenOffset = static_cast<int32>(m_end - m_begin + 4);
++
++	jitter->PushRel(offsetof(CMIPS, m_State.cycleQuota));
++	jitter->PushCst(((m_end - m_begin) / 4) + 1);
++	jitter->Sub();
++	jitter->PullRel(offsetof(CMIPS, m_State.cycleQuota));
++
++#if !defined(AOT_BUILD_CACHE) && !defined(__EMSCRIPTEN__)
++	jitter->PushRel(offsetof(CMIPS, m_State.cycleQuota));
++	jitter->PushCst(0);
++	jitter->BeginIf(Jitter::CONDITION_GT);
++	{
++		auto leave = [&]() {
++			jitter->PushRel(offsetof(CMIPS, m_branchTaken));
++			jitter->PushCst(0);
++			jitter->BeginIf(Jitter::CONDITION_NE);
++			{
++				if(loopsOnItself)
++				{
++					//nPC is the block's start already
++					jitter->Goto(jitter->GetFirstBlockLabel());
++				}
++				else
++				{
++					if(m_exitTakenOffset != 0) pullPc(m_exitTakenOffset);
++					jitter->JumpToDynamic(reinterpret_cast<void*>(&BranchBlockTrampoline));
++				}
++			}
++			jitter->EndIf();
++			pullPc(notTakenOffset);
++			jitter->JumpToDynamic(reinterpret_cast<void*>(&NextBlockTrampoline));
++		};
++		if(m_exitNoException)
++		{
++			leave();
++		}
++		else
++		{
++			jitter->PushRel(offsetof(CMIPS, m_State.nHasException));
++			jitter->PushCst(0);
++			jitter->BeginIf(Jitter::CONDITION_EQ);
++			leave();
++			jitter->EndIf();
++		}
++	}
++	jitter->EndIf();
++#endif
++
++	//Slow path (the only path without block linking)
++	CompileQuotaPoisonFix(jitter);
++	jitter->PushRel(offsetof(CMIPS, m_State.nHasException));
++	jitter->PushRel(offsetof(CMIPS, m_State.cycleQuota));
++	jitter->PushCst(0);
++	jitter->Cmp(Jitter::CONDITION_LE);
++	jitter->Shl(7);
++	jitter->Or();
++	jitter->PullRel(offsetof(CMIPS, m_State.nHasException));
++
++	jitter->PushRel(offsetof(CMIPS, m_branchTaken));
++	jitter->PushCst(0);
++	jitter->Cmp(Jitter::CONDITION_NE);
++	jitter->PushRel(offsetof(CMIPS, m_State.nPC));
++	jitter->PushCst(m_exitTakenOffset);
++	jitter->Add();
++	jitter->PushRel(offsetof(CMIPS, m_State.nPC));
++	jitter->PushCst(notTakenOffset);
++	jitter->Add();
++	jitter->Select();
++	jitter->PullRel(offsetof(CMIPS, m_State.nPC));
++
++	jitter->PushCst(MIPS_INVALID_PC);
++	jitter->PullRel(offsetof(CMIPS, m_State.nDelayedJumpAddr));
++}
++
+ void CBasicBlock::CompileEpilog(CMipsJitter* jitter, bool loopsOnItself)
+ {
+ 	if(m_exitLikely)
+@@ -498,6 +600,11 @@
+ 		CompileLikelyEpilog(jitter, loopsOnItself);
+ 		return;
+ 	}
++	if(m_exitBranchFlag)
++	{
++		CompileBranchFlagEpilog(jitter, loopsOnItself);
++		return;
++	}
+ 
+ 	//Fast path (quota left, no exception): dispatch to the next block directly.
+ 	//Slow path: flag the quota and leave with nPC updated.
+--- a/Source/MIPS.h
++++ b/Source/MIPS.h
+@@ -196,6 +196,9 @@
+ 	uint32 m_vuStickyAccumulator = 0;
+ 	//VU block entry: nonzero when a pending FMAC write (previous block) is read by one of the first 3 pairs
+ 	uint32 m_vuStallPending = 0;
++	//Block exits (CBasicBlock::EnableBranchFlagExits): 1 when the block's last branch, a
++	//conditional one, is taken (only live from that branch to the block's exit)
++	uint32 m_branchTaken = 0;
+ 	alignas(16) uint128 m_vuStickyAccumulator128 = {};
+ 
+ 	std::function<void(CMIPS*)> m_emptyBlockHandler;
+--- a/Source/MIPSInstructionFactory.cpp
++++ b/Source/MIPSInstructionFactory.cpp
+@@ -169,6 +169,15 @@
+ {
+ 	uint16 nImmediate = (uint16)(m_nOpcode & 0xFFFF);
+ 
++	if(m_codeGen->m_branchFlagExit)
++	{
++		//The block's exit branches on the flag (CBasicBlock::CompileEpilog)
++		m_codeGen->Cmp(condition);
++		m_codeGen->PullRel(offsetof(CMIPS, m_branchTaken));
++		m_codeGen->m_branchFlagUsed = true;
++		return;
++	}
++
+ 	//Branchless: nDelayedJumpAddr = condition ? target : MIPS_INVALID_PC
+ 	//(keeps the block in one jitter basic block for register allocation)
+ 	m_codeGen->Cmp(condition);
+--- a/Source/MipsJitter.h
++++ b/Source/MipsJitter.h
+@@ -32,6 +32,10 @@
+ 	//through to the delay slot without setting nDelayedJumpAddr. -1: unset.
+ 	LABEL m_likelyNotTakenLabel = -1;
+ 	bool m_likelyNotTakenUsed = false; //set when a likely branch jumped to it
++	//Set by the block while it compiles its last branch, a conditional one: the branch
++	//stores its condition (0/1) in CMIPS::m_branchTaken instead of setting nDelayedJumpAddr
++	bool m_branchFlagExit = false;
++	bool m_branchFlagUsed = false; //set when the branch did
+ 
+ private:
+ 	struct VARIABLESTATUS
