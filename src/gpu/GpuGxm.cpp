@@ -1021,6 +1021,7 @@ namespace
 		SceGxmCullMode m_setCull = SCE_GXM_CULL_NONE;
 		SceGxmPolygonMode m_setPolygon = SCE_GXM_POLYGON_MODE_TRIANGLE_FILL;
 		float m_setViewport[4] = {};
+		bool m_setViewportScreen = false;
 		uint32_t m_setRegion[4] = {};
 
 		//Shaders
@@ -1826,10 +1827,19 @@ namespace
 
 	void CGxmDevice::SetViewportState(float x, float y, float width, float height)
 	{
-		if(m_stateValid && (x == m_setViewport[0]) && (y == m_setViewport[1]) && (width == m_setViewport[2]) && (height == m_setViewport[3])) return;
+		bool screen = (m_bound == 0);
+		if(m_stateValid && (x == m_setViewport[0]) && (y == m_setViewport[1]) && (width == m_setViewport[2]) && (height == m_setViewport[3]) &&
+		   (screen == m_setViewportScreen))
+			return;
 		//NDC -1..1 to the viewport, y = -1 at memory row y (as GL with the renderer's targets), depth as GL's
-		//default depth range (window depth = z * 0.5 + 0.5)
-		sceGxmSetViewport(m_context, x + width * 0.5f, width * 0.5f, y + height * 0.5f, height * 0.5f, 0.5f, 0.5f);
+		//default depth range (window depth = z * 0.5 + 0.5). The screen as GL's default framebuffer: y = +1 at
+		//the top (memory row 0), the viewport's y from the bottom (the UI's quads, the game's picture among
+		//them, were upside down without this)
+		if(screen)
+			sceGxmSetViewport(m_context, x + width * 0.5f, width * 0.5f, static_cast<float>(m_screenHeight) - (y + height * 0.5f), -height * 0.5f, 0.5f, 0.5f);
+		else
+			sceGxmSetViewport(m_context, x + width * 0.5f, width * 0.5f, y + height * 0.5f, height * 0.5f, 0.5f, 0.5f);
+		m_setViewportScreen = screen;
 		m_setViewport[0] = x;
 		m_setViewport[1] = y;
 		m_setViewport[2] = width;

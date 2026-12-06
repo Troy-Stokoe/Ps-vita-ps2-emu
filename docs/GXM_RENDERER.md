@@ -70,3 +70,14 @@ does not change. Expected: 20-35 ms off RE4's GS thread; SH2's GS thread is not 
   The GXM side writes its vertices once into GPU memory beforehand; vitaGL copies them per draw, which a
   native renderer also avoids by writing vertices straight into GPU-visible memory. RE4's ~22 ms inside
   vitaGL's draw calls is about 4,000 draws a frame at vitaGL's cost: native, ~4-5 ms.
+
+## Fix (6 Dec 2026): the screen was upside down
+
+The device mapped clip-space y = -1 to memory row 0 for every target. That is right for the PS2
+render targets, which follow GL's convention (window y up, the GS renderer's projection made for it),
+but not for the screen. On the screen, GL puts y = +1 at the top, and the UI's quads (the game's
+picture among them) draw for GL. So everything shown under GXM was upside down, including the menus.
+Probably since the UI moved onto the GPU API (1 Dec). Frame dumps read the targets, so they never
+showed it.
+- `SetViewportState` now flips the viewport when the screen is bound.
+- Vita screenshots in RE4 gameplay are upright.
