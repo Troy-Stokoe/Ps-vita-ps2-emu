@@ -631,3 +631,31 @@ as before, so exceptions and the executor see the same state.
   EE 41.2-41.9 ns per guest cycle off, 40.7 on (two pairs). About 2% of EE time; game fps within
   noise (5.0-5.1). Smaller than the 5-10% guessed from one block's ARM code: other exits and the
   block bodies dominate.
+
+## 6 Dec 2026: where the EE's time per instruction goes (instruction fetch measured)
+
+- **Upper-half register stores: not worth it.** In the hot blocks (186 blocks, 54% of EE samples),
+  stores to the upper words of EE registers are 1.2% of the ARM code (plus about as much to compute
+  them). Removing them needs proof each one is dead; the ceiling is about 1%.
+- **What the hot code is:** 18.8 static ARM instructions per EE instruction, but a typical hot path
+  executes only about 9 (0022CFC0: 3 EE instructions, 28 ARM on the taken path; the rest are slow
+  exits and memory slow paths). VU0 macro code (lqc2/sqc2/COP2) is 13% of sampled EE instructions and
+  about 18.5% of the hot ARM code: each operand reloaded from the context, clamped (2 vmin), and the
+  MAC flags built with about 25 NEON instructions.
+- **Instruction fetch cost on the Vita** (autostart `icache_bench=1`, `RunICacheBench`, ns per 32-byte
+  chunk of code, address order / random order): 4-8 KB 17/17, 16-32 KB 25-27/27-30, 64 KB 34/52,
+  256 KB-1 MB 37-40/65-68. Past the 32 KB L1 a line costs about +20 ns in address order and +50 ns
+  jumping around (L2 hit; no further step up to 1 MB).
+- **Hot code footprint:** 90% of EE samples fall in about 280 32-byte buckets (about 2,250 MIPS
+  instructions): roughly 90-170 KB of JIT code, several times the I-cache, which the emulation
+  thread's C++ code shares.
+- **In the game** (test build, 8 NOPs at every block's link entry, JIT cache off, two pairs): 40.4-40.7
+  -> 43.4-43.5 ns per guest cycle. Hot blocks average 6.9 EE instructions (about 1.5M blocks/s), so
+  the extra line and 8 NOPs cost about 20 ns per block: about 9 ns to execute, about 11 ns of fetch
+  stall (a quarter to half of a full miss). Fetch stalls are roughly 15-30% of EE time: real, not
+  dominant. Each ARM instruction removed from a hot path is worth about 3 ns (fetch plus execution),
+  2-3 times its bare cost; code size counts, not only instruction counts.
+- **Levers this points at:** smaller hot paths everywhere (VU0 macro code first: operands kept in
+  NEON registers within a block, MAC flags only when read); hot blocks laid out in execution order
+  (address order halves the miss cost past 48 KB); Thumb-2 encoding (about 30% smaller code) would be
+  a large code generator rewrite for perhaps 5-8% of EE time.

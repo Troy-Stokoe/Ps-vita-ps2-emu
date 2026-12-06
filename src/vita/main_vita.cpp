@@ -205,6 +205,82 @@ static void RunMemBench()
 	std::fclose(out);
 }
 
+extern "C" void* vitaps2_jit_alloc(size_t size);
+extern "C" void vitaps2_jit_free(void* ptr);
+extern "C" void vitaps2_jit_begin_write();
+extern "C" void vitaps2_jit_end_write(void* ptr, size_t size);
+size_t VitaJit_GetCapacity();
+
+// Autostart `icache_bench=1`: instruction fetch cost against code footprint (JIT code's case). Code
+// chunks of 32 or 64 bytes (adds, then a branch to the next chunk) fill 4 KB to 1 MB of the JIT pool,
+// chained in address order or in random order; ns per chunk. Writes ux0:data/VitaPS2/icachebench.txt.
+static void RunICacheBench()
+{
+	FILE* out = std::fopen(VITAPS2_DATA_DIR "/icachebench.txt", "w");
+	if(!out) return;
+	if(VitaJit_GetCapacity() == 0)
+	{
+		std::fprintf(out, "no JIT pool\n");
+		std::fclose(out);
+		return;
+	}
+	const size_t maxSize = 1024 * 1024;
+	uint8_t* raw = static_cast<uint8_t*>(vitaps2_jit_alloc(maxSize + 64));
+	uint32_t* code = reinterpret_cast<uint32_t*>((reinterpret_cast<uintptr_t>(raw) + 63) & ~uintptr_t(63));
+	const size_t sizes[] = {4, 8, 16, 24, 32, 48, 64, 128, 256, 512, 1024};
+	for(size_t chunkBytes : {32u, 64u})
+	{
+		for(bool randomOrder : {false, true})
+		{
+			for(size_t kb : sizes)
+			{
+				size_t chunks = kb * 1024 / chunkBytes, words = chunkBytes / 4;
+				std::vector<uint32_t> order(chunks);
+				for(size_t i = 0; i < chunks; i++) order[i] = static_cast<uint32_t>(i);
+				uint32_t seed = 777;
+				if(randomOrder)
+				{
+					for(size_t i = chunks; i > 2; i--)
+					{
+						seed = seed * 1664525u + 1013904223u;
+						std::swap(order[i - 1], order[1 + (seed >> 8) % (i - 1)]); //chunk 0 stays first
+					}
+				}
+				vitaps2_jit_begin_write();
+				for(size_t i = 0; i < chunks; i++)
+				{
+					uint32_t* chunk = code + order[i] * words;
+					for(size_t w = 0; w + 1 < words; w++) chunk[w] = 0xE2800001; //add r0, r0, #1
+					uint32_t* branch = chunk + words - 1;
+					if(i + 1 < chunks)
+					{
+						uint32_t* target = code + order[i + 1] * words;
+						int32_t offset = static_cast<int32_t>(target - (branch + 2));
+						*branch = 0xEA000000 | (static_cast<uint32_t>(offset) & 0x00FFFFFF); //b next
+					}
+					else
+					{
+						*branch = 0xE12FFF1E; //bx lr
+					}
+				}
+				vitaps2_jit_end_write(code, chunks * chunkBytes);
+				auto fn = reinterpret_cast<uint32_t (*)(uint32_t)>(code + order[0] * words);
+				uint32_t runs = std::max<uint32_t>(4, static_cast<uint32_t>(4000000 / chunks));
+				uint32_t sum = fn(0) + fn(0); //warm
+				SceUInt64 start = sceKernelGetProcessTimeWide();
+				for(uint32_t r = 0; r < runs; r++) sum += fn(r);
+				SceUInt64 end = sceKernelGetProcessTimeWide();
+				std::fprintf(out, "%2u-byte chunks, %-10s %5u KB: %6.2f ns per chunk (%u)\n", static_cast<unsigned>(chunkBytes),
+				             randomOrder ? "random" : "sequential", static_cast<unsigned>(kb),
+				             (end - start) * 1000.0 / (static_cast<double>(runs) * chunks), static_cast<unsigned>(sum & 1));
+				std::fflush(out);
+			}
+		}
+	}
+	vitaps2_jit_free(raw);
+	std::fclose(out);
+}
+
 // Autostart `copy_bench=1`: how fast can a movie picture (RGB32, 1.15 MB) go into
 // EE RAM (the heap)? Writes ux0:data/VitaPS2/copybench.txt: MB/s and whether the
 // copy is right, for memcpy, the DMA engine, NEON with prefetch and memcpy split
@@ -1394,6 +1470,11 @@ namespace
 					if(key == "mem_bench")
 					{
 						RunMemBench();
+						continue;
+					}
+					if(key == "icache_bench")
+					{
+						RunICacheBench();
 						continue;
 					}
 					if(key == "copy_bench")
