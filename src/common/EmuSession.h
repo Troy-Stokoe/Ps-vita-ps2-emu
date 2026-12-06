@@ -198,6 +198,7 @@ private:
 	std::atomic<uint32_t> m_profileCounts[EmuProfile::SECTION_COUNT];
 	std::atomic<uint32_t> m_iopProfileCounts[EmuProfile::SECTION_COUNT]; //the IOP thread (iop_thread)
 	std::atomic<uint32_t> m_vu1ProfileCounts[EmuProfile::SECTION_COUNT]; //the VU1 worker
+	std::atomic<uint32_t> m_vu1ProgProfileCounts[EmuProfile::SECTION_COUNT]; //vu_split: the VU1 program thread (added to the worker's, not to its sample count)
 	static constexpr unsigned int EE_HOTSPOT_SLOTS = 4096;
 	std::atomic<uint32_t> m_eeHotPc[EE_HOTSPOT_SLOTS] = {};
 	//Tier 2 requests (profiler thread): samples per EE block start

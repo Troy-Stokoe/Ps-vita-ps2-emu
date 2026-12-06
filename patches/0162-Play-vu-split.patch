@@ -1,0 +1,591 @@
+--- a/Source/EmuProfile.h
++++ b/Source/EmuProfile.h
+@@ -80,7 +80,9 @@
+ 	//call into the runtime and a walk of its key list at every access), so the emulation thread,
+ 	//the VU1 worker and the IOP thread register the thread register TPIDRURO (one instruction to
+ 	//read) and a scope compares it with them; any other thread goes through t_section
+-	inline uintptr_t g_eeThreadKey = 0, g_vu1ThreadKey = 0, g_iopThreadKey = 0;
++	//vu_split: the VU1 program thread (its samples count with the VU1 worker's)
++	inline std::atomic<uint8> g_vu1ProgSection{SECTION_LIMITER};
++	inline uintptr_t g_eeThreadKey = 0, g_vu1ThreadKey = 0, g_iopThreadKey = 0, g_vu1ProgThreadKey = 0;
+ 	inline bool g_fastScope = true; //fast_scope (Vita)
+ 	inline uintptr_t CurrentThreadKey()
+ 	{
+@@ -103,6 +105,7 @@
+ 				if(key == g_eeThreadKey) return g_section;
+ 				if(key == g_vu1ThreadKey) return g_vu1Section;
+ 				if(key == g_iopThreadKey) return g_iopSection;
++				if(key == g_vu1ProgThreadKey) return g_vu1ProgSection;
+ 			}
+ 		}
+ #endif
+--- a/Source/ee/Vif.cpp
++++ b/Source/ee/Vif.cpp
+@@ -918,6 +918,32 @@
+ 	return (m_MASK >> (col * 8)) & 0xFF;
+ }
+ 
++void CVif::CommitStage()
++{
++	if(m_stageCount == 0) return;
++	auto vuMem = m_vpu.GetVuMemory();
++	auto stage = m_stageMem.get();
++	for(uint32 n = 0; n < m_stageCount; n++)
++	{
++		uint32 index = m_stageList[n];
++		uint32 lanes = m_stageLanes[index];
++		m_stageLanes[index] = 0;
++		uint32 offset = index * 0x10;
++		if(lanes == 0xF)
++		{
++			memcpy(vuMem + offset, stage + offset, 0x10);
++		}
++		else
++		{
++			for(uint32 i = 0; i < 4; i++)
++				if(lanes & (1 << i)) memcpy(vuMem + offset + i * 4, stage + offset + i * 4, 4);
++		}
++	}
++	g_stageCommits++;
++	g_stageQwords += m_stageCount;
++	m_stageCount = 0;
++}
++
+ void CVif::PrepareMicroProgram()
+ {
+ 	m_ITOP = m_ITOPS;
+--- a/Source/ee/Vif.h
++++ b/Source/ee/Vif.h
+@@ -2,6 +2,7 @@
+ 
+ #include <climits>
+ #include <cstring>
++#include <memory>
+ #include "Types.h"
+ #include "Convertible.h"
+ #include "Vpu.h"
+@@ -112,7 +113,46 @@
+ 	}
+ 	void ResyncScan();
+ 
++	//vu_split (CVpu::g_splitPrograms): while VU1 runs a program on its own thread, UNPACKs write
++	//into a staging copy of VU memory (the lanes written are recorded per qword); CommitStage
++	//copies them into VU memory once the program has ended, before the next one starts. The
++	//program sees VU memory as without the split (VIF1 waited for it to end).
++	void SetStaging(bool staging)
++	{
++		if(staging && !m_stageMem)
++		{
++			uint32 size = m_vpu.GetVuMemorySize();
++			m_stageMem.reset(new uint8[size]());
++			m_stageLanes.reset(new uint8[size / 0x10]());
++			m_stageList.reset(new uint16[size / 0x10]);
++		}
++		m_staging = staging;
++	}
++	bool IsStaging() const
++	{
++		return m_staging;
++	}
++	bool HasStaged() const
++	{
++		return m_stageCount != 0;
++	}
++	void CommitStage();
++	static inline uint64 g_stageCommits = 0, g_stageQwords = 0;
++
+ protected:
++	std::unique_ptr<uint8[]> m_stageMem;
++	std::unique_ptr<uint8[]> m_stageLanes;
++	std::unique_ptr<uint16[]> m_stageList;
++	uint32 m_stageCount = 0;
++	bool m_staging = false;
++	void StageMark(uint32 address, uint32 lanes)
++	{
++		if(lanes == 0) return;
++		uint32 index = address >> 4;
++		if(m_stageLanes[index] == 0) m_stageList[m_stageCount++] = static_cast<uint16>(index);
++		m_stageLanes[index] |= static_cast<uint8>(lanes);
++	}
++
+ 	enum
+ 	{
+ 		CODE_CMD_NOP = 0x00,
+@@ -600,7 +640,8 @@
+ 	{
+ 		assert((nCommand.nCMD & 0x60) == 0x60);
+ 
+-		const auto vuMem = m_vpu.GetVuMemory();
++		const bool staging = m_staging;
++		const auto vuMem = staging ? m_stageMem.get() : m_vpu.GetVuMemory();
+ 		const auto vuMemSize = m_vpu.GetVuMemorySize();
+ 		uint32 cl = m_CYCLE.nCL;
+ 		uint32 wl = m_CYCLE.nWL;
+@@ -641,6 +682,17 @@
+ 		//S-8 values per second; the per-lane switch below cost ~20% of the
+ 		//emulation thread on the Vita.
+ 		uint32 maskKeep[4][4] = {}, maskConst[4][4] = {}, maskData[4][4] = {};
++		uint32 maskLanes[4] = {0xF, 0xF, 0xF, 0xF}; //lanes written (vu_split staging)
++		if constexpr(useMask)
++		{
++			for(unsigned int col = 0; col < 4; col++)
++			{
++				uint32 colMask = GetColMaskOp(col);
++				maskLanes[col] = 0;
++				for(unsigned int i = 0; i < 4; i++)
++					if(((colMask >> (i * 2)) & 0x3) != MASK_MASK) maskLanes[col] |= (1 << i);
++			}
++		}
+ 		if constexpr(useMask && (mode == 0))
+ 		{
+ 			for(unsigned int col = 0; col < 4; col++)
+@@ -688,6 +740,7 @@
+ 							{
+ 								if(g_unpackPrefetch && ((n & 3) == 0) && (source + 256 < sourceEnd)) __builtin_prefetch(source + 256);
+ 								auto dst = reinterpret_cast<uint128*>(vuMem + nDstAddr);
++								if(staging) StageMark(nDstAddr, 0xF);
+ 								if constexpr(dataType == 0x0C)
+ 								{
+ 									memcpy(dst, source, 16);
+@@ -727,6 +780,7 @@
+ 					if constexpr(useMask)
+ 					{
+ 						uint32 col = (tick > 3) ? 3 : tick;
++						if(staging) StageMark(nDstAddr, maskLanes[col]);
+ 						for(unsigned int i = 0; i < 4; i++)
+ 						{
+ 							dst->nV[i] = (dst->nV[i] & maskKeep[col][i]) | maskConst[col][i] | (writeValue.nV[i] & maskData[col][i]);
+@@ -735,6 +789,7 @@
+ 					else
+ 					{
+ 						(*dst) = writeValue;
++						if(staging) StageMark(nDstAddr, 0xF);
+ 					}
+ 					if(++tick == cl) tick = 0;
+ 					nDstAddr = (nDstAddr + 0x10) & (vuMemSize - 1);
+@@ -776,6 +831,7 @@
+ 				auto dst = reinterpret_cast<uint128*>(vuMem + nDstAddr);
+ 				uint32 col = (m_writeTick > 3) ? 3 : m_writeTick;
+ 				uint32 colMask = useMask ? GetColMaskOp(col) : 0;
++				if(staging) StageMark(nDstAddr, useMask ? maskLanes[col] : 0xF);
+ 
+ 				if constexpr(useMask && (mode == 0))
+ 				{
+--- a/Source/ee/Vif1.cpp
++++ b/Source/ee/Vif1.cpp
+@@ -156,6 +156,7 @@
+ 		m_BASE = nCommand.nIMM;
+ 		break;
+ 	case CODE_CMD_MSKPATH3:
++		m_vpu.WaitSplitProgram(2); //vu_split: after the running program's kicks
+ 		if(m_vpu.IsWorkerThread())
+ 			m_vpu.QueuePath3Mask((nCommand.nIMM & 0x8000) != 0);
+ 		else
+@@ -211,6 +212,7 @@
+ 	EmuProfile::CScope profileScope(EmuProfile::SECTION_VIF_DIRECT);
+ 	//PATH1 packets kicked by a threaded VU1 come before PATH2 data
+ 	m_vpu.FlushPendingXgKicks();
++	m_vpu.WaitSplitProgram(2); //vu_split: after the running program's kicks
+ 
+ 	uint32 nSize = stream.GetAvailableReadBytes();
+ 	assert((nSize & 0x03) == 0);
+--- a/Source/ee/Vpu.cpp
++++ b/Source/ee/Vpu.cpp
+@@ -131,6 +131,26 @@
+ 		m_stopWorker = true;
+ 		WakeWorker();
+ 		m_worker.join();
++		if(m_split)
++		{
++			//The program thread ends its program (a JIT one stops between slices and goes on on
++			//the EE thread), the staged VU memory goes in
++			m_stopProgramThread = true;
++			{
++				std::lock_guard<std::mutex> lock(m_programMutex);
++			}
++			m_programCondition.notify_all();
++#ifdef __vita__
++			if(m_programSema >= 0) sceKernelSignalSema(m_programSema, 1);
++#endif
++			m_programThread.join();
++			m_programBusy = false;
++			m_programLong = false;
++			m_vif->CommitStage();
++			m_vif->SetStaging(false);
++			m_stageOpen = false;
++			m_split = false;
++		}
+ 		m_threaded = false;
+ 		m_workPending = false;
+ 		FlushPendingXgKicks();
+@@ -144,6 +164,22 @@
+ 	if(m_workerSema < 0) m_workerSema = sceKernelCreateSema("VU1 wake", 0, 0, 1, nullptr);
+ #endif
+ 	m_threaded = true;
++	m_split = g_splitPrograms && (m_number == 1) && g_asyncVif1;
++	if(m_split)
++	{
++		m_stopProgramThread = false;
++		m_programBusy = false;
++		m_programLong = false;
++#ifdef __vita__
++		if(m_programSema < 0) m_programSema = sceKernelCreateSema("VU1 program wake", 0, 0, 1, nullptr);
++#endif
++		m_programThread = std::thread(
++		    [this]() {
++			    if(g_programThreadInit) g_programThreadInit();
++			    ProgramThreadProc();
++		    });
++		m_programThreadId = m_programThread.get_id();
++	}
+ 	m_worker = std::thread(
+ 	    [this, workerInit]() {
+ 		    if(workerInit) workerInit();
+@@ -181,8 +217,12 @@
+ 	while(!m_stopWorker)
+ 	{
+ 		bool worked = false;
++		//vu_split: staged VU memory goes in once the program has ended
++		if(m_split) SettleStage(false);
+ 		if(m_workPending.exchange(false, std::memory_order_acq_rel))
+ 		{
++			//A program the EE started: it runs here, after the program thread's
++			WaitSplitProgram(3);
+ 			while((m_vuState == VU_STATE_RUNNING) && !m_stopWorker)
+ 			{
+ 				{
+@@ -205,9 +245,20 @@
+ 		if(worked) continue;
+ 		auto hasWork = [this]() {
+ 			return m_workPending.load(std::memory_order_acquire) || m_stopWorker ||
+-			       ((m_asyncQueued.load(std::memory_order_acquire) != 0) && !m_asyncStalled.load(std::memory_order_acquire));
++			       ((m_asyncQueued.load(std::memory_order_acquire) != 0) && !m_asyncStalled.load(std::memory_order_acquire)) ||
++			       (m_stageOpen.load(std::memory_order_acquire) && (!m_programBusy.load(std::memory_order_acquire) || m_programLong.load(std::memory_order_acquire)));
+ 		};
+ 		EmuProfile::CScope idleScope(EmuProfile::SECTION_LIMITER);
++		if(m_stageOpen.load(std::memory_order_acquire))
++		{
++			//vu_split: the program ends soon and its staged VU memory is what the EE may wait for (a
++			//wake from a semaphore takes ~0.5 ms on the Vita): poll, giving the core to others
++			for(uint32 spins = 0; !hasWork(); spins++)
++			{
++				if(g_splitYield && ((spins & 15) == 15)) std::this_thread::yield();
++			}
++			continue;
++		}
+ #ifdef __vita__
+ 		if(g_workerSpinUs != 0)
+ 		{
+@@ -336,6 +387,14 @@
+ 		}
+ 		if(!finished)
+ 		{
++			//vu_split: VIF1 waits for the program thread's program (MSCAL, FLUSH...), then goes on
++			//(or for one that ended since VIF1 looked: it goes on now)
++			if(m_split && (m_programBusy.load(std::memory_order_acquire) || (m_vif->IsWaitingForProgramEnd() && IsVuReady())))
++			{
++				WaitSplitProgram(1);
++				if(m_stopWorker) return worked;
++				continue;
++			}
+ 			//Between a running program's slices: VIF1 waits for it (the packet in progress goes on
+ 			//after it); not a stall the EE has to resolve
+ 			if(whileRunning) return worked;
+@@ -374,6 +433,8 @@
+ 
+ void CVpu::TakePath3Record(const uint8* data, uint32 size)
+ {
++	//vu_split: after the running program's kicks
++	WaitSplitProgram(2);
+ 	PENDING_KICK kick;
+ 	kick.path = 3;
+ 	kick.packet.assign(data, data + size);
+@@ -1326,24 +1387,12 @@
+ void CVpu::ExecuteMicroProgram(uint32 nAddress)
+ {
+ 	CLog::GetInstance().Print(LOG_NAME, "Starting microprogram execution at 0x%08X.\r\n", nAddress);
+-	m_programStart = nAddress;
+-	//Diagnostics only (GetProgramRunMs): the clock costs several microseconds on the Vita,
+-	//and games start hundreds of programs per frame.
+-	if(EmuProfile::g_vu1Programs.enabled)
+-		m_programStartMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+-	if(m_threaded && EmuProfile::g_vu1Programs.enabled && (m_number == 1)) EmuProfile::g_vu1Programs.starts[(nAddress >> 3) & 2047]++;
+-
+-	m_ctx->m_State.nPC = nAddress;
+-	m_ctx->m_State.pipeTime = 0;
+-	m_ctx->m_State.pipeFmacWrite[0] = {};
+-	m_ctx->m_State.pipeFmacWrite[1] = {};
+-	m_ctx->m_State.pipeFmacWrite[2] = {};
+-	m_ctx->m_State.savedNextBlockIntRegIdx = 0;
+-	m_ctx->m_State.nHasException = 0;
+-
+-#ifdef DEBUGGER_INCLUDED
+-	SaveMiniState();
+-#endif
++	if(m_split && (std::this_thread::get_id() == m_workerId))
++	{
++		HandOffProgram(nAddress);
++		return;
++	}
++	BeginProgramContext(nAddress);
+ 
+ 	assert(m_vuState != VU_STATE_RUNNING);
+ 	if(g_programReplacement && (m_number == 1))
+@@ -1435,7 +1484,7 @@
+ 	address &= 0x3FF;
+ 	address *= 0x10;
+ 
+-	if(m_threaded && (std::this_thread::get_id() == m_workerId))
++	if(IsWorkerThread())
+ 	{
+ 		QueueXgKick(address);
+ 		return;
+@@ -1520,3 +1569,180 @@
+ 	}
+ 	g_asyncStats.path3IdleWaitUs.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count(), std::memory_order_relaxed);
+ }
++
++void CVpu::BeginProgramContext(uint32 nAddress)
++{
++	m_programStart = nAddress;
++	//Diagnostics only (GetProgramRunMs): the clock costs several microseconds on the Vita,
++	//and games start hundreds of programs per frame.
++	if(EmuProfile::g_vu1Programs.enabled)
++		m_programStartMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++	if(m_threaded && EmuProfile::g_vu1Programs.enabled && (m_number == 1)) EmuProfile::g_vu1Programs.starts[(nAddress >> 3) & 2047]++;
++
++	m_ctx->m_State.nPC = nAddress;
++	m_ctx->m_State.pipeTime = 0;
++	m_ctx->m_State.pipeFmacWrite[0] = {};
++	m_ctx->m_State.pipeFmacWrite[1] = {};
++	m_ctx->m_State.pipeFmacWrite[2] = {};
++	m_ctx->m_State.savedNextBlockIntRegIdx = 0;
++	m_ctx->m_State.nHasException = 0;
++
++#ifdef DEBUGGER_INCLUDED
++	SaveMiniState();
++#endif
++}
++
++//vu_split, worker: the program goes to the program thread; VIF1 goes on, UNPACKs staged
++void CVpu::HandOffProgram(uint32 address)
++{
++	WaitSplitProgram(0);
++	g_splitHandoffs++;
++	m_vuState = VU_STATE_RUNNING;
++	m_vif->SetStaging(true);
++	m_stageOpen.store(true, std::memory_order_release);
++	m_programAddress = address;
++	m_programBusy.store(true, std::memory_order_seq_cst);
++#ifdef __vita__
++	if(m_programSleeping.load(std::memory_order_seq_cst) && (m_programSema >= 0)) sceKernelSignalSema(m_programSema, 1);
++#else
++	{
++		std::lock_guard<std::mutex> lock(m_programMutex);
++	}
++	m_programCondition.notify_all();
++#endif
++}
++
++bool CVpu::SettleStage(bool wait)
++{
++	if(!m_stageOpen.load(std::memory_order_relaxed)) return true;
++	if(m_programBusy.load(std::memory_order_acquire) && !m_programLong.load(std::memory_order_acquire))
++	{
++		if(!wait) return false;
++		for(uint32 spins = 0; m_programBusy.load(std::memory_order_acquire) && !m_programLong.load(std::memory_order_acquire); spins++)
++		{
++			if(m_stopWorker) return false;
++			if(g_splitYield && ((spins & 63) == 63)) std::this_thread::yield();
++		}
++	}
++	//A program still running here has run long (it may wait for VIF1 data, as a program on the hardware
++	//sees UNPACKs as they come): the staged data goes in now and the next UNPACKs directly
++	if(m_programBusy.load(std::memory_order_acquire)) g_splitLong++;
++	m_vif->CommitStage();
++	m_vif->SetStaging(false);
++	m_stageOpen.store(false, std::memory_order_release);
++	return true;
++}
++
++void CVpu::WaitSplitProgram(int cause)
++{
++	if(!m_split || (std::this_thread::get_id() != m_workerId)) return;
++	if(!m_programBusy.load(std::memory_order_acquire))
++	{
++		SettleStage(false);
++		return;
++	}
++	EmuProfile::CScope profileScope(EmuProfile::SECTION_VU1_QUIET);
++	auto start = std::chrono::steady_clock::now();
++	SettleStage(true);
++	for(uint32 spins = 0; m_programBusy.load(std::memory_order_acquire) && !m_stopWorker; spins++)
++	{
++		if(g_splitYield && ((spins & 63) == 63)) std::this_thread::yield();
++	}
++	SettleStage(false);
++	g_splitWaits[cause]++;
++	g_splitWaitUs[cause] += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
++}
++
++//vu_split, program thread: as ExecuteMicroProgram on the worker, the program run to its end
++void CVpu::RunSplitProgram(uint32 address)
++{
++	BeginProgramContext(address);
++	bool done = false;
++	if(g_programReplacement && (m_number == 1))
++	{
++		EmuProfile::CScope hleScope(EmuProfile::SECTION_VU1_HLE);
++		if(auto custom = g_programReplacement(*this, address))
++		{
++			std::lock_guard<std::mutex> lock(m_kickMutex);
++			PENDING_KICK kick;
++			kick.custom = std::move(custom);
++			g_asyncStats.customs.fetch_add(1, std::memory_order_relaxed);
++			m_pendingKicks.push_back(std::move(kick));
++			m_hasPendingKicks = true;
++			if(EmuProfile::g_vu1Programs.enabled) EmuProfile::g_vu1Programs.replaced++;
++			done = true;
++		}
++	}
++	if(!done && g_nativeProgram && (m_number == 1))
++	{
++		EmuProfile::CScope profileScope(EmuProfile::SECTION_VU1_NATIVE);
++		done = g_nativeProgram(*this, address);
++	}
++	if(done)
++	{
++		m_vuState = VU_STATE_READY;
++	}
++	else
++	{
++		for(uint32 i = 0; (m_vuState == VU_STATE_RUNNING) && !m_stopProgramThread; i++)
++		{
++			{
++				EmuProfile::CScope jitScope(EmuProfile::SECTION_VU1_JIT);
++				ExecuteInternal(5000);
++			}
++			if(i == 100)
++			{
++				m_programLong.store(true, std::memory_order_release);
++				WakeWorker();
++			}
++		}
++	}
++	m_programLong.store(false, std::memory_order_release);
++	m_programBusy.store(false, std::memory_order_seq_cst);
++	WakeWorker();
++}
++
++void CVpu::ProgramThreadProc()
++{
++	EmuProfile::t_section = &EmuProfile::g_vu1ProgSection;
++	EmuProfile::g_vu1ProgThreadKey = EmuProfile::CurrentThreadKey();
++	EmuProfile::g_vu1ProgSection.store(EmuProfile::SECTION_LIMITER, std::memory_order_relaxed);
++	while(!m_stopProgramThread)
++	{
++		if(m_programBusy.load(std::memory_order_acquire))
++		{
++			EmuProfile::g_vu1ProgSection.store(EmuProfile::SECTION_VU1, std::memory_order_relaxed);
++			RunSplitProgram(m_programAddress);
++			EmuProfile::g_vu1ProgSection.store(EmuProfile::SECTION_LIMITER, std::memory_order_relaxed);
++			continue;
++		}
++		auto hasWork = [this]() { return m_programBusy.load(std::memory_order_acquire) || m_stopProgramThread; };
++		//Programs come one after another (hundreds a frame) and a wake from a semaphore takes ~0.5 ms on the
++		//Vita: poll a while first
++		bool found = false;
++		auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(2000);
++		for(uint32 spins = 1;; spins++)
++		{
++			if(hasWork())
++			{
++				found = true;
++				break;
++			}
++			if(((spins & 255) == 0) && (std::chrono::steady_clock::now() >= deadline)) break;
++		}
++		if(found) continue;
++#ifdef __vita__
++		m_programSleeping.store(true, std::memory_order_seq_cst);
++		if(!hasWork())
++		{
++			SceUInt timeout = 1000;
++			sceKernelWaitSema(m_programSema, 1, &timeout);
++		}
++		m_programSleeping.store(false, std::memory_order_seq_cst);
++#else
++		std::unique_lock<std::mutex> lock(m_programMutex);
++		m_programCondition.wait_for(lock, std::chrono::milliseconds(1), hasWork);
++#endif
++	}
++	EmuProfile::g_vu1ProgThreadKey = 0;
++}
+--- a/Source/ee/Vpu.h
++++ b/Source/ee/Vpu.h
+@@ -152,6 +152,26 @@
+ 	static inline bool g_asyncVif1 = true;
+ 	//Asynchronous VIF1: the worker takes queued VIF1 data between a running program's slices (vu1_async_while_running, on)
+ 	static inline bool g_asyncWhileRunning = true;
++	//vu_split (off): VU1 programs started by VIF1 run on a second thread (the program thread) while
++	//the worker goes on with the VIF1 data after MSCAL: UNPACKs go to a staging copy of VU memory
++	//(CVif::SetStaging), committed when the program has ended and before the next one starts;
++	//commands that wait for the program (MSCAL, FLUSH, MPG...) and DIRECT and MSKPATH3 (ordered
++	//with the program's kicks) wait for it. VU memory and the GS get what they got without the split.
++	//Set before the worker starts (SetThreaded). g_programThreadInit: runs first on the program thread
++	static inline bool g_splitPrograms = false;
++	static inline std::function<void()> g_programThreadInit;
++	static inline bool g_splitYield = false; //vu_split_yield: the split's waits give the core away now and then (off: they spin; each thread has its core)
++	static inline uint64 g_splitHandoffs = 0, g_splitLong = 0;
++	static inline uint64 g_splitWaits[4] = {}, g_splitWaitUs[4] = {}; //the worker waited for the program: 0 next program, 1 a command waiting (FLUSH...), 2 DIRECT or MSKPATH3, 3 other
++	//Worker (vu_split): waits for the program thread's program to end, then commits the staged
++	//VU memory (false without waiting when a program runs and wait is false)
++	bool SettleStage(bool wait);
++	//Worker (vu_split): waits until the program thread's program has ended (cause: g_splitWaits index)
++	void WaitSplitProgram(int cause);
++	bool IsSplitProgramBusy() const
++	{
++		return m_programBusy.load(std::memory_order_acquire);
++	}
+ 	//Asynchronous VIF1: a GIF DMA (PATH3) waits for the queued VIF1 work first, so texture
+ 	//uploads stay after the draws queued before them (vu1_async_path3_sync, on)
+ 	static inline bool g_asyncPath3Sync = true;
+@@ -161,7 +181,7 @@
+ 	}
+ 	bool IsWorkerThread() const
+ 	{
+-		return m_threaded && (std::this_thread::get_id() == m_workerId);
++		return m_threaded && ((std::this_thread::get_id() == m_workerId) || (m_split && (std::this_thread::get_id() == m_programThreadId)));
+ 	}
+ 	//EE thread (asynchronous VIF1): queue VIF1 data for the worker
+ 	void QueueVifData(const uint8* data, uint32 size, bool tagIncluded);
+@@ -398,10 +418,28 @@
+ 	int m_workerSema = -1; //Vita: the worker sleeps on a kernel semaphore (keeps the signal)
+ 	std::atomic<bool> m_workerSleeping = false; //Vita: the worker is about to wait on m_workerSema
+ 	void WakeWorker();
++	//vu_split: the program thread
++	bool m_split = false;
++	std::thread m_programThread;
++	std::thread::id m_programThreadId;
++	std::atomic<bool> m_programBusy = false;  //a program handed to the program thread has not ended yet
++	std::atomic<bool> m_programLong = false;  //it has run 100 slices (may wait for VIF1 data)
++	std::atomic<bool> m_stageOpen = false;    //staged VU memory not committed yet
++	std::atomic<bool> m_programSleeping = false;
++	std::atomic<bool> m_stopProgramThread = false;
++	uint32 m_programAddress = 0;
++	int m_programSema = -1;
++	std::mutex m_programMutex;
++	std::condition_variable m_programCondition;
++	void ProgramThreadProc();
++	void RunSplitProgram(uint32);
++	void HandOffProgram(uint32);
++	void BeginProgramContext(uint32);
+ 	//EE thread: true once no program runs and none is waiting for the worker
+ 	bool IsWorkerIdle() const
+ 	{
+-		return !m_workPending.load(std::memory_order_acquire) && (m_vuState.load(std::memory_order_acquire) != VU_STATE_RUNNING) && IsAsyncQuiet();
++		return !m_workPending.load(std::memory_order_acquire) && (m_vuState.load(std::memory_order_acquire) != VU_STATE_RUNNING) && !m_programBusy.load(std::memory_order_acquire) &&
++		       !m_stageOpen.load(std::memory_order_acquire) && IsAsyncQuiet();
+ 	}
+ 	//Worker: runs queued VIF1 data until the queue is empty or VIF1 stalls (true if it did work)
+ 	bool ProcessAsyncQueue(bool whileRunning = false);

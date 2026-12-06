@@ -313,6 +313,7 @@ namespace
 		bool iopStayInSlice = true; //IOP kernel calls handled without leaving the time slice
 		bool iopThread = false; //the IOP on its own thread, beside the EE (ParallelIop.h)
 		uint32_t iopCore = 1;   //its core
+		uint32_t splitCore = 3; //vu_split: the VU1 program thread's core (3: core 3 when available, Cores.h)
 		uint32_t iopPriority = 100; //above the UI/GPU thread (default priority) on its core
 		uint32_t spuCore = 2;       //core of the SPU2 mixer (core 3 measured slower: 143 game frames against 152, 16 Nov)
 		uint32_t spuPriority = 160; //its priority (above the decoder)
@@ -363,6 +364,9 @@ namespace
 		else if(key == "vif_publish_batch") CVpu::g_publishBatch = std::max<uint32>(1, static_cast<uint32>(value)); //VIF1 ring records published to the worker in batches (1: each)
 		else if(key == "spu_irq_edge") Iop::CSubSystem::g_spuIrqEdge = value != 0;
 		else if(key == "native_int") CPS2OS::g_nativeIntDispatch = value != 0; //EE interrupt dispatch in C++ instead of BIOS code
+		else if(key == "vu_split") CVpu::g_splitPrograms = value != 0; //VU1 programs on their own thread, VIF1 going on meanwhile (CVpu::g_splitPrograms)
+		else if(key == "vu_split_core") settings.splitCore = value;
+		else if(key == "vu_split_yield") CVpu::g_splitYield = value != 0;
 		else if(key == "spu_irq_ticks") Iop::CSubSystem::g_spuIrqCheckDelay = std::max(100, static_cast<int>(value)); //1000 by default
 		else if(key == "iop_stay_in_slice") settings.iopStayInSlice = value != 0;
 		else if(key == "iop_thread") settings.iopThread = value != 0;
@@ -1112,6 +1116,11 @@ namespace
 		// SPU2 audio mixing + audio output.
 		config.emuThreadInit = []() { sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x10000 /* SCE_KERNEL_CPU_MASK_USER_0 */); };
 		config.vu1ThreadInit = []() { sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x40000 /* SCE_KERNEL_CPU_MASK_USER_2 */); };
+		// vu_split: the VU1 programs on their own thread (core 3), VIF1 stays on the worker
+		CVpu::g_programThreadInit = [splitCoreMask = VitaCores::Mask(settings.splitCore)]() {
+			ThreadProfiler::RegisterCurrentThread("VU1 programs");
+			sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), splitCoreMask);
+		};
 		// SPU2 mixing used to share core 1 with the UI/GPU thread: at equal
 		// priority a woken mixer waited until that thread blocked, and the
 		// register reads and audio DMA that wait for the mixer took ~7ms each

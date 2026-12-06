@@ -418,6 +418,7 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--vif-ref-check")) CVpu::g_refCheck = true; //test: would VIF1 zero copy without the hold read changed data?
 		else if(!std::strcmp(argv[i], "--vif-worker-spin-us") && (i + 1 < argc)) CVpu::g_slowWorkerUs = std::atoi(argv[++i]); //test: a slow VU1 worker
 		else if(!std::strcmp(argv[i], "--native-int")) CPS2OS::g_nativeIntDispatch = true; //EE interrupt dispatch in C++ instead of BIOS code
+		else if(!std::strcmp(argv[i], "--vu-split")) CVpu::g_splitPrograms = true; //VU1 programs on their own thread, VIF1 going on meanwhile
 		else if(!std::strcmp(argv[i], "--direct-ring-ref")) CVpu::g_directRingRef = true; //threaded VU1: DIRECT packets stay in the VIF1 ring (no copy; the default)
 		else if(!std::strcmp(argv[i], "--no-direct-ring-ref")) CVpu::g_directRingRef = false;
 		else if(!std::strcmp(argv[i], "--vu1-idle-wait")) Ee::CSubSystem::g_idleVu1Wait = true; //the EE idle: wait for the VU1 worker instead of running emulated time on
@@ -836,6 +837,10 @@ int main(int argc, char** argv)
 			std::printf("VIF1_STAT reads: %llu\n", (unsigned long long)CVpu::g_vif1StatReads.load());
 			if(CVpu::g_refCheck)
 				std::printf("VIF1 ref check: %llu records, %llu changed before the worker took them (%llu bytes)\n",(unsigned long long)CVpu::g_refCheckStats[0].load(), (unsigned long long)CVpu::g_refCheckStats[1].load(), (unsigned long long)CVpu::g_refCheckStats[2].load());
+			if(CVpu::g_splitPrograms)
+				std::printf("vu_split: %llu programs handed off, %llu long; worker waits (next program, command, DIRECT/PATH3, other) %llu/%llu/%llu/%llu, %.1f/%.1f/%.1f/%.1f ms; %llu commits, %llu qwords\n", (unsigned long long)CVpu::g_splitHandoffs, (unsigned long long)CVpu::g_splitLong,
+				            (unsigned long long)CVpu::g_splitWaits[0], (unsigned long long)CVpu::g_splitWaits[1], (unsigned long long)CVpu::g_splitWaits[2], (unsigned long long)CVpu::g_splitWaits[3], CVpu::g_splitWaitUs[0] / 1000.0, CVpu::g_splitWaitUs[1] / 1000.0, CVpu::g_splitWaitUs[2] / 1000.0, CVpu::g_splitWaitUs[3] / 1000.0,
+				            (unsigned long long)CVif::g_stageCommits, (unsigned long long)CVif::g_stageQwords);
 			if(CPS2OS::g_nativeIntDispatch)
 				std::printf("native interrupt dispatch: %u interrupts, %u handler calls, %u resumes\n", CPS2OS::g_nativeIntStats[0], CPS2OS::g_nativeIntStats[1], CPS2OS::g_nativeIntStats[2]);
 			std::printf("DIRECT ring refs: %llu kicks, %.1f MB, %llu with the hold table full; ring waits on holds %llu, to overflow %llu (in a relay %llu, GS %llu), detached %llu\n",

@@ -534,3 +534,42 @@ calls per 70 s); fewer SPU2 interrupts made it poll more (26-28 Nov). The 11% of
 emulation thread alone turns into waiting for VU1 (`VU1quiet`). The next gains need the worker
 cut too (VU1native 73, VU1hle 41, VIFunpack 18, VIFcmd 10, VIFdirect 8 ms a game frame), or both
 at once (zero copy plus ring refs for EE RAM data, and native_int).
+
+## 6 Dec 2026: VU1 programs on their own thread (vu_split, off: slower)
+
+**What it is (patch 0162, general):** `vu_split=1` (host `--vu-split`). VU1 programs started by
+VIF1 run on a second thread (`VU1 programs`, core 3 by default, `vu_split_core`). The worker goes
+on with the VIF1 data after MSCAL.
+- UNPACKs go to a staging copy of VU memory, with the lanes written recorded per qword.
+- The copy is committed once the program has ended, before the next one starts. The program sees
+  VU memory as without the split.
+- MSCAL/FLUSH/MPG wait for the program, as do DIRECT, MSKPATH3 and PATH3 records (kept after the
+  program's kicks).
+- A program past 100 slices gets the staged data at once (it may spin on VIF1 data).
+- The idle checks include the running program and the open stage.
+
+**Exactness:** PC screenshots match the baseline; one run was one game frame ahead at the end,
+which is timing (a split-off run varies in the same way at shot 420).
+- First bug found: VIF1 looked at a program that ended just then and stalled for good. It now
+  goes on when the program it waits for has ended.
+
+**Vita, RE4 gameplay (2nd passes):**
+
+| Waits | Off | On |
+|---|---|---|
+| With yields | 5.23 | 4.32 fps |
+| Pure spins (`vu_split_yield=0`, default) | 5.11 | 4.37 fps |
+
+- The PC counts show why: 1,722 programs per game frame, and in 317k of 418k hand-offs VIF1 soon
+  reaches a command that waits for the program.
+- RE4's VIF1 stream is serial: the next batch's data (about 120 qwords) is small next to the
+  program. Overlap is little; the cost of each hand-off between cores is not.
+- Worker: VU1quiet 158 ms (waiting for the program). VIFunpack 18 to 28 ms (staging, VU memory
+  moving between cores).
+- Emulation thread: VU1quiet 4 to 35 ms, VIFlock 3 to 9 ms. Its syncs wait for a longer chain.
+
+**What this shows:** the general VIF1/VU1 split doesn't pay on the Vita for a game with many
+short programs. With the emulation-thread cuts it would at best balance at ~150 ms a game frame
+(about 6.5 fps). RE4 at 10 fps with general changes needs the EE (85 ms a game frame) cut by about
+half, which nothing tried so far has done (EE code is memory/latency bound: 40% fewer
+instructions gave 0-1%).

@@ -137,6 +137,7 @@ CEmuSession::CEmuSession(const CONFIG& config)
 	for(auto& count : m_profileCounts) count = 0;
 	for(auto& count : m_iopProfileCounts) count = 0;
 	for(auto& count : m_vu1ProfileCounts) count = 0;
+	for(auto& count : m_vu1ProgProfileCounts) count = 0;
 	m_profiler = std::thread([this, init = config.profilerThreadInit]() {
 		ThreadProfiler::RegisterCurrentThread("Profiler");
 		if(init) init();
@@ -372,6 +373,11 @@ void CEmuSession::ProfilerProc()
 		if(iopSection < EmuProfile::SECTION_COUNT) m_iopProfileCounts[iopSection]++;
 		unsigned int vu1Section = EmuProfile::g_vu1Section.load(std::memory_order_relaxed);
 		if(vu1Section < EmuProfile::SECTION_COUNT) m_vu1ProfileCounts[vu1Section]++;
+		if(CVpu::g_splitPrograms)
+		{
+			unsigned int progSection = EmuProfile::g_vu1ProgSection.load(std::memory_order_relaxed);
+			if(progSection < EmuProfile::SECTION_COUNT) m_vu1ProgProfileCounts[progSection]++;
+		}
 		unsigned int stage = Mpeg2Profile::g_stage.load(std::memory_order_relaxed);
 		if(stage < Mpeg2Profile::STAGE_COUNT) Mpeg2Profile::g_samples[stage].fetch_add(1, std::memory_order_relaxed);
 		// Racy reads of the PC: blocks store it when they exit, so it points
@@ -464,9 +470,12 @@ CEmuSession::PROFILE CEmuSession::TakeProfile(int thread)
 		counts[i] = ((thread == 2) ? m_vu1ProfileCounts[i] : (thread == 1) ? m_iopProfileCounts[i] : m_profileCounts[i]).exchange(0);
 		profile.samples += counts[i];
 	}
+	uint32_t progCounts[EmuProfile::SECTION_COUNT] = {};
+	if(thread == 2)
+		for(unsigned int i = 0; i < EmuProfile::SECTION_COUNT; i++) progCounts[i] = m_vu1ProgProfileCounts[i].exchange(0);
 	if(profile.samples != 0)
 	{
-		for(unsigned int i = 0; i < EmuProfile::SECTION_COUNT; i++) profile.share[i] = static_cast<float>(counts[i]) / static_cast<float>(profile.samples);
+		for(unsigned int i = 0; i < EmuProfile::SECTION_COUNT; i++) profile.share[i] = static_cast<float>(counts[i] + progCounts[i]) / static_cast<float>(profile.samples);
 	}
 	return profile;
 }
