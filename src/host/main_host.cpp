@@ -29,6 +29,7 @@
 
 #include "ee/Dmac_Channel.h"
 #include "ee/COP_VU.h"
+#include "ee/EeExecutor.h"
 #include "ee/Tier2.h"
 #include "ee/VuBasicBlock.h"
 #include "ee/VUShared.h"
@@ -273,6 +274,7 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--mpeg-hle")) mpegHleEnabled = true;
 		else if(!std::strcmp(argv[i], "--vita-jit")) vitaJit = true;
 		else if(!std::strcmp(argv[i], "--no-indirect")) CEmuSession::SetIndirectDispatch(false);
+		else if(!std::strcmp(argv[i], "--ee-hot-layout") && (i + 1 < argc)) CEmuSession::g_hotLayoutSeconds = std::atoi(argv[++i]); //hot EE blocks' code copied in execution order every N seconds (CEeExecutor::RequestHotLayout)
 		else if(!std::strcmp(argv[i], "--no-cheap-exits")) CEmuSession::SetCheapExits(false);
 		else if(!std::strcmp(argv[i], "--no-pinned")) CEmuSession::SetPinnedFields(false);
 		else if(!std::strcmp(argv[i], "--no-fast-ram")) CEmuSession::SetFastRam(false);
@@ -810,6 +812,7 @@ int main(int argc, char** argv)
 			std::printf("game frames (GPU renderer): %u, primitives drawn: %u\n", CGSH_Hardware::g_gameFrames,
 			            static_cast<CGSH_Hardware*>(session.GetVm()->GetGSHandler())->GetPrimitiveCount());
 #endif
+		if(CEmuSession::g_hotLayoutSeconds != 0) std::printf("hot layouts: %u, last %u blocks, %u KB\n", CEeExecutor::g_hotLayouts, CEeExecutor::g_hotLayoutBlocks, CEeExecutor::g_hotLayoutBytes / 1024);
 #ifdef VITAPS2_HAS_GL
 		if(CGSH_Hardware::g_shaderBatches)
 			std::printf("batch program: %llu draws from the vertex ring (%.1f MB), %llu from client memory (ring full)\n", (unsigned long long)CGSH_Hardware::g_ringDraws,

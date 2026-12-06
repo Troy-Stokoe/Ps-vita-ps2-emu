@@ -208,6 +208,13 @@ private:
 public:
 	static inline uint32_t g_tier2HotSamples = 24;
 	static inline uint32_t g_tier2MaxRequests = 4000;
+	//Hot code layout (CEeExecutor::RequestHotLayout): EE block starts sampled for this many
+	//seconds, then laid out; again every period (0: off)
+	static inline uint32_t g_hotLayoutSeconds = 0;
+
+private:
+	std::unordered_map<uint32_t, uint32_t> m_hotLayoutSamples; //profiler thread
+	uint32_t m_hotLayoutTicks = 0;
 
 private:
 	std::atomic<uint32_t> m_eeHotCount[EE_HOTSPOT_SLOTS] = {};

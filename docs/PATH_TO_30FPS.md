@@ -726,3 +726,25 @@ Altogether the VU0 macro code can lose perhaps 2-3% of EE time: it is not a larg
 the bytes 16-bit instead of 32-bit, short forward branches 2.1%. That is hot code at about 84% of
 ARM instead of 90%. The first 10% gave nothing measurable, and the context register is r11 in
 EeRec and VuRec too. Not done.
+
+## 6 Dec 2026: hot code layout (patch 0167, setting `ee_hot_layout`, off)
+
+Every N seconds (Vita `ee_hot_layout=N`, `ee_hot_layout_kb` the budget, default 256; host
+`--ee-hot-layout N`) the profiler hands the EE block starts it sampled to `CEeExecutor::RequestHotLayout`.
+Before the next Execute, the sampled blocks are copied (`CBasicBlock::MoveCode`: the code is position
+independent, as JIT cache imports already rely on) hottest first, each followed by its hottest sampled
+successor, into one contiguous range of the JIT pool (`CJitPool::BeginArena`/`ArenaAlloc`, the highest
+free range; only the EE thread's allocations go there). The links into each moved block are made
+again (`RelinkIncoming`, its own loop links included) and the indirect table is cleared. Not done
+while tier 2 regions or EeRec are on. perf.csv: hot_layouts, hot_blocks, hot_kb.
+
+- Exact on the PC (RE4 gameplay, a layout every 2 s: 7 layouts of 218 blocks, 255 KB; 12 frames
+  identical). Vita: no crash, 7 layouts a run.
+- Vita RE4 gameplay, EE ns per guest cycle: 256 KB: off 40.8/41.4, on 41.3/41.4. 64 KB: off
+  41.1/41.2, on 41.2. No gain. Left off.
+- Why: whole blocks are laid out, and a hot block averages about 1.8 KB (64 KB held 36 blocks)
+  while its main path is a few hundred bytes; the rest is slow paths, exits and literals. The
+  hot paths stay as spread out as before, one or two cache lines each with cold code between them,
+  so contiguity changes little. What would pack them is hot/cold splitting: the code generator
+  writing slow paths and exits to a separate cold area, so a block's main path is all that sits in
+  the hot range (an estimated 30-40 KB for RE4's hot set instead of 100-170 KB).

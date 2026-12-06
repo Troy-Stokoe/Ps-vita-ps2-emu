@@ -1,0 +1,193 @@
+--- a/Source/BasicBlock.h
++++ b/Source/BasicBlock.h
+@@ -115,6 +115,10 @@
+ #endif
+ 
+ 	void CopyFunctionFrom(const std::shared_ptr<CBasicBlock>& basicBlock);
++	//Hot code layout (CEeExecutor): the compiled code copied to newly allocated memory (the
++	//code is position independent; links into it must be made again by the caller)
++	void MoveCode();
++	size_t GetCodeSize() const;
+ 
+ 	// Persistent JIT cache (JitCache.h): the compiled code with its embedded
+ 	// pointers as relocations (false if one is outside the cache's ranges),
+--- a/Source/BasicBlock.cpp
++++ b/Source/BasicBlock.cpp
+@@ -1049,6 +1049,23 @@
+ 	}
+ }
+ 
++void CBasicBlock::MoveCode()
++{
++#ifndef AOT_USE_CACHE
++	if(IsEmpty() || !m_function.GetCode()) return;
++	m_function = m_function.CreateInstance();
++#endif
++}
++
++size_t CBasicBlock::GetCodeSize() const
++{
++#ifndef AOT_USE_CACHE
++	return m_function.GetCode() ? m_function.GetSize() : 0;
++#else
++	return 0;
++#endif
++}
++
+ void CBasicBlock::CopyFunctionFrom(const std::shared_ptr<CBasicBlock>& other)
+ {
+ #ifndef AOT_USE_CACHE
+--- a/Source/GenericMipsExecutor.h
++++ b/Source/GenericMipsExecutor.h
+@@ -283,6 +283,24 @@
+ 		}
+ 	}
+ 
++	//The block's code moved (hot code layout): the live links into it are made again
++	void RelinkIncoming(uint32 startAddress, CBasicBlock* block)
++	{
++		auto lowerBound = m_blockOutLinks.lower_bound(startAddress);
++		auto upperBound = m_blockOutLinks.upper_bound(startAddress);
++		for(auto blockLinkIterator = lowerBound; blockLinkIterator != upperBound; blockLinkIterator++)
++		{
++			auto& blockLink = blockLinkIterator->second;
++			if(!blockLink.live) continue;
++			auto referringBlock = m_blockLookup.FindBlockAt(blockLink.srcAddress);
++			if(referringBlock->IsEmpty()) continue;
++#ifdef _DEBUG
++			referringBlock->UnlinkBlock(blockLink.slot);
++#endif
++			referringBlock->LinkBlock(blockLink.slot, block);
++		}
++	}
++
+ 	virtual void PartitionFunction(uint32 startAddress)
+ 	{
+ 		uint32 endAddress = startAddress + MAX_BLOCK_SIZE;
+--- a/Source/ee/EeExecutor.h
++++ b/Source/ee/EeExecutor.h
+@@ -63,6 +63,19 @@
+ 	static inline BasicBlockPtr (*g_eerecBuild)(CMIPS&, uint32 address, const std::function<bool(uint32)>& excluded,
+ 	                                            std::vector<Tier2::RANGE>& ranges, bool& pending) = nullptr;
+ 
++	//Hot code layout: the compiled code of the sampled blocks (block start, samples) is copied,
++	//hottest first and each followed by its hottest sampled successor, into one contiguous
++	//range, before the next Execute (any thread). The blocks and their links stay the same.
++	void RequestHotLayout(std::vector<std::pair<uint32, uint32>> samples);
++	//Where the code goes: begin(bytes) makes the calling thread's code allocations contiguous
++	//until end() (the Vita's JIT pool); without them the blocks are only copied (tests)
++	static inline bool (*g_hotLayoutArenaBegin)(size_t) = nullptr;
++	static inline void (*g_hotLayoutArenaEnd)() = nullptr;
++	static inline uint32 g_hotLayoutMaxBytes = 256 * 1024;
++	static inline uint32 g_hotLayouts = 0;      //layouts done
++	static inline uint32 g_hotLayoutBlocks = 0; //blocks in the last one
++	static inline uint32 g_hotLayoutBytes = 0;  //their code
++
+ 	//Tier 2 regions (CEeRegionBlock): several blocks of a function compiled as
+ 	//one, when execution enters code that loops or branches within itself.
+ 	static void SetRegions(bool enabled)
+@@ -98,6 +111,10 @@
+ 	void AddTier2Links(CTier2Block*);
+ 	void LinkTier2Exits(uint32 target);
+ 	void RefreshTier2Links(); //after blocks were cleared
++	void ProcessHotLayout();
++	std::mutex m_hotLayoutMutex;
++	std::vector<std::pair<uint32, uint32>> m_hotLayoutRequest;
++	std::atomic<bool> m_hasHotLayoutRequest = false;
+ 	std::mutex m_tier2RequestMutex;
+ 	std::vector<uint32> m_tier2Requests;
+ 	std::atomic<bool> m_hasTier2Requests = false;
+--- a/Source/ee/EeExecutor.cpp
++++ b/Source/ee/EeExecutor.cpp
+@@ -1,3 +1,5 @@
++#include <unordered_set>
++#include <unordered_map>
+ #include "EeExecutor.h"
+ #include "../JitCache.h"
+ #include "../EmuProfile.h"
+@@ -341,9 +343,85 @@
+ 	}
+ }
+ 
++void CEeExecutor::RequestHotLayout(std::vector<std::pair<uint32, uint32>> samples)
++{
++	std::lock_guard<std::mutex> lock(m_hotLayoutMutex);
++	m_hotLayoutRequest = std::move(samples);
++	m_hasHotLayoutRequest = true;
++}
++
++void CEeExecutor::ProcessHotLayout()
++{
++	std::vector<std::pair<uint32, uint32>> samples;
++	{
++		std::lock_guard<std::mutex> lock(m_hotLayoutMutex);
++		samples.swap(m_hotLayoutRequest);
++		m_hasHotLayoutRequest = false;
++	}
++	//Code other than the plain blocks' may hold block addresses
++	if(g_eerecBuild || g_regions || (Tier2::GetEffectiveMode() != Tier2::MODE_OFF)) return;
++
++	std::sort(samples.begin(), samples.end(), [](const auto& a, const auto& b) {
++		return (a.second != b.second) ? (a.second > b.second) : (a.first < b.first);
++	});
++	std::unordered_map<uint32, uint32> weights;
++	std::vector<CBasicBlock*> hot;
++	size_t bytes = 0;
++	for(const auto& sample : samples)
++	{
++		uint32 address = sample.first & m_addressMask;
++		if(weights.count(address)) continue;
++		auto block = FindBlockStartingAt(address);
++		if(block->IsEmpty() || (block->GetBeginAddress() != address)) continue;
++		size_t size = (block->GetCodeSize() + 15) & ~static_cast<size_t>(15);
++		if(size == 0) continue;
++		if(bytes + size > g_hotLayoutMaxBytes) break;
++		bytes += size;
++		weights[address] = sample.second;
++		hot.push_back(block);
++	}
++	if(hot.empty()) return;
++
++	//Chains: each block followed by its hottest sampled successor not placed yet
++	std::vector<CBasicBlock*> order;
++	std::unordered_set<uint32> placed;
++	order.reserve(hot.size());
++	for(auto* start : hot)
++	{
++		for(auto* block = start; block && !placed.count(block->GetBeginAddress());)
++		{
++			placed.insert(block->GetBeginAddress());
++			order.push_back(block);
++			CBasicBlock* next = nullptr;
++			uint32 nextWeight = 0;
++			for(unsigned int slot = 0; slot < LINK_SLOT_MAX; slot++)
++			{
++				auto link = block->GetOutLink(static_cast<LINK_SLOT>(slot));
++				if(link == std::end(m_blockOutLinks)) continue;
++				uint32 target = link->first;
++				auto weight = weights.find(target);
++				if((weight == weights.end()) || placed.count(target) || (weight->second <= nextWeight)) continue;
++				nextWeight = weight->second;
++				next = FindBlockStartingAt(target);
++			}
++			block = next;
++		}
++	}
++
++	bool arena = g_hotLayoutArenaBegin && g_hotLayoutArenaBegin(bytes);
++	for(auto* block : order) block->MoveCode();
++	if(arena) g_hotLayoutArenaEnd();
++	for(auto* block : order) RelinkIncoming(block->GetBeginAddress(), block);
++	ClearIndirectTable();
++	g_hotLayouts++;
++	g_hotLayoutBlocks = static_cast<uint32>(order.size());
++	g_hotLayoutBytes = static_cast<uint32>(bytes);
++}
++
+ int CEeExecutor::Execute(int cycles)
+ {
+ 	if(m_hasTier2Requests.load(std::memory_order_relaxed)) ProcessTier2Requests();
++	if(m_hasHotLayoutRequest.load(std::memory_order_relaxed)) ProcessHotLayout();
+ 	return CGenericMipsExecutor::Execute(cycles);
+ }
+ 

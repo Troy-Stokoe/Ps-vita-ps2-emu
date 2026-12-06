@@ -385,6 +385,7 @@ void CEmuSession::ProfilerProc()
 		if((section == EmuProfile::SECTION_EE) && m_vm)
 		{
 			AddHotSample(m_eeHotPc, m_eeHotCount, m_eeHotSamples, m_vm->m_ee->m_EE.m_State.nPC);
+			if(g_hotLayoutSeconds != 0) m_hotLayoutSamples[m_vm->m_ee->m_EE.m_State.nPC]++;
 			//Tier 2: block starts sampled often enough get a region
 			if((Tier2::g_settings.mode != Tier2::MODE_OFF) || CEeExecutor::g_eerecBuild)
 			{
@@ -401,6 +402,13 @@ void CEmuSession::ProfilerProc()
 					}
 				}
 			}
+		}
+		if((g_hotLayoutSeconds != 0) && m_vm && (++m_hotLayoutTicks >= g_hotLayoutSeconds * 1000))
+		{
+			m_hotLayoutTicks = 0;
+			std::vector<std::pair<uint32, uint32>> samples(m_hotLayoutSamples.begin(), m_hotLayoutSamples.end());
+			m_hotLayoutSamples.clear();
+			static_cast<CEeExecutor*>(m_vm->m_ee->m_EE.m_executor.get())->RequestHotLayout(std::move(samples));
 		}
 		if((section == EmuProfile::SECTION_IOP) && m_vm)
 		{

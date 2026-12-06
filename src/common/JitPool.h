@@ -75,6 +75,58 @@ public:
 		m_free[address] = size;
 	}
 
+	//Arena: one contiguous free range from which ArenaAlloc carves pieces in order (each a
+	//normal allocation, freed on its own). EndArena gives back what was not used.
+	bool BeginArena(size_t size)
+	{
+		size = (size + ALIGNMENT - 1) & ~(ALIGNMENT - 1);
+		std::lock_guard<std::mutex> lock(m_mutex);
+		if(m_arenaEnd != 0) return false;
+		//The highest fitting range: the low ones fill with new code first (first fit)
+		for(auto it = m_free.rbegin(); it != m_free.rend(); ++it)
+		{
+			if(it->second < size) continue;
+			uintptr_t address = it->first + it->second - size;
+			if(it->second == size)
+				m_free.erase(it->first);
+			else
+				it->second -= size;
+			m_arenaCursor = address;
+			m_arenaEnd = address + size;
+			return true;
+		}
+		return false;
+	}
+
+	void* ArenaAlloc(size_t size)
+	{
+		if(size == 0) size = 1;
+		size = (size + ALIGNMENT - 1) & ~(ALIGNMENT - 1);
+		std::lock_guard<std::mutex> lock(m_mutex);
+		if((m_arenaEnd == 0) || (m_arenaCursor + size > m_arenaEnd)) return nullptr;
+		uintptr_t address = m_arenaCursor;
+		m_arenaCursor += size;
+		m_used[address] = size;
+		m_usedBytes += size;
+		return reinterpret_cast<void*>(address);
+	}
+
+	void EndArena()
+	{
+		uintptr_t cursor, end;
+		{
+			std::lock_guard<std::mutex> lock(m_mutex);
+			cursor = m_arenaCursor;
+			end = m_arenaEnd;
+			m_arenaCursor = m_arenaEnd = 0;
+			if(end == cursor) return;
+			//Handed back as a used range, then freed (coalesces)
+			m_used[cursor] = end - cursor;
+			m_usedBytes += end - cursor;
+		}
+		Free(reinterpret_cast<void*>(cursor));
+	}
+
 	size_t GetUsedBytes()
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
@@ -98,5 +150,7 @@ private:
 	size_t m_size = 0;
 	std::map<uintptr_t, size_t> m_free;
 	std::map<uintptr_t, size_t> m_used;
+	uintptr_t m_arenaCursor = 0;
+	uintptr_t m_arenaEnd = 0;
 	size_t m_usedBytes = 0;
 };

@@ -29,6 +29,21 @@ namespace
 	size_t g_softLimit = 0; //0 = the whole pool
 	SceUInt64 g_lastFlush = 0;
 	unsigned int g_flushes = 0;
+	// Hot code layout: this thread's allocations come from the pool's arena
+	thread_local bool t_arena = false;
+}
+
+bool VitaJit_BeginArena(size_t bytes)
+{
+	if(!g_pool.BeginArena(bytes)) return false;
+	t_arena = true;
+	return true;
+}
+
+void VitaJit_EndArena()
+{
+	t_arena = false;
+	g_pool.EndArena();
 }
 
 void VitaJit_SetSoftLimit(size_t bytes)
@@ -126,7 +141,8 @@ size_t VitaJit_GetCapacity()
 extern "C" void* vitaps2_jit_alloc(size_t size)
 {
 	SceUInt64 start = sceKernelGetProcessTimeWide();
-	void* result = g_pool.Alloc(size);
+	void* result = t_arena ? g_pool.ArenaAlloc(size) : nullptr;
+	if(!result) result = g_pool.Alloc(size);
 	g_stats.allocUs += sceKernelGetProcessTimeWide() - start;
 	g_stats.allocs++;
 	if(!result)

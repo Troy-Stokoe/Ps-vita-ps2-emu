@@ -13,6 +13,10 @@ bool VitaJit_Init(size_t minSize, size_t maxSize);
 // the flush path; 0 = the whole pool).
 void VitaJit_SetSoftLimit(size_t bytes);
 unsigned int VitaJit_GetFlushCount();
+// Hot code layout: until VitaJit_EndArena, the calling thread's code allocations are
+// placed one after the other in a contiguous range of this size (false: no room)
+bool VitaJit_BeginArena(size_t bytes);
+void VitaJit_EndArena();
 std::string VitaJit_GetDiagnostics();
 size_t VitaJit_GetUsedBytes();
 size_t VitaJit_GetCapacity();
