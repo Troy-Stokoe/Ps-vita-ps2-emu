@@ -110,6 +110,101 @@ extern "C"
 	unsigned int sceUserMainThreadStackSize = 1 * 1024 * 1024;
 }
 
+// Autostart `mem_bench=1`: load latency (a pointer chase over random 64-byte lines, one dependent
+// load a step) over 256 KB to 32 MB of the heap (where EE RAM lives), a USER_RW memblock and
+// PHYCONT memblocks (physically contiguous: may be mapped with larger pages, fewer TLB misses).
+// Also a chase whose lines stay inside 64 KB, 1 MB pages taken in random order (TLB reach).
+// Writes ux0:data/VitaPS2/membench.txt.
+static void RunMemBench()
+{
+	FILE* out = std::fopen(VITAPS2_DATA_DIR "/membench.txt", "w");
+	if(!out) return;
+	auto chase = [](uint8_t* base, size_t size, size_t group) -> double {
+		//Lines visited in random order; with a group size, all lines of one group (random order inside)
+		//before the next group (groups in random order)
+		const size_t line = 64, lines = size / line;
+		std::vector<uint32_t> order(lines);
+		for(size_t i = 0; i < lines; i++) order[i] = static_cast<uint32_t>(i);
+		uint32_t seed = 12345;
+		auto rnd = [&seed]() {
+			seed = seed * 1664525u + 1013904223u;
+			return seed >> 8;
+		};
+		size_t perGroup = group ? group / line : lines;
+		size_t groups = lines / perGroup;
+		std::vector<uint32_t> groupOrder(groups);
+		for(size_t g = 0; g < groups; g++) groupOrder[g] = static_cast<uint32_t>(g);
+		for(size_t g = groups; g > 1; g--) std::swap(groupOrder[g - 1], groupOrder[rnd() % g]);
+		std::vector<uint32_t> seq;
+		seq.reserve(lines);
+		for(size_t g = 0; g < groups; g++)
+		{
+			size_t first = groupOrder[g] * perGroup;
+			std::vector<uint32_t> inside(perGroup);
+			for(size_t i = 0; i < perGroup; i++) inside[i] = static_cast<uint32_t>(first + i);
+			for(size_t i = perGroup; i > 1; i--) std::swap(inside[i - 1], inside[rnd() % i]);
+			seq.insert(seq.end(), inside.begin(), inside.end());
+		}
+		for(size_t i = 0; i < lines; i++)
+		{
+			uint8_t* from = base + seq[i] * line;
+			uint8_t* to = base + seq[(i + 1) % lines] * line;
+			*reinterpret_cast<uint8_t**>(from) = to;
+		}
+		const uint32_t steps = 2000000;
+		uint8_t* p = base + seq[0] * line;
+		for(uint32_t i = 0; i < lines && i < 200000; i++) p = *reinterpret_cast<uint8_t**>(p); //warm
+		SceUInt64 start = sceKernelGetProcessTimeWide();
+		for(uint32_t i = 0; i < steps; i++) p = *reinterpret_cast<uint8_t**>(p);
+		SceUInt64 end = sceKernelGetProcessTimeWide();
+		if(p == nullptr) std::fprintf(stderr, "!");
+		return (end - start) * 1000.0 / steps;
+	};
+	const size_t sizes[] = {256 * 1024, 2 * 1024 * 1024, 8 * 1024 * 1024, 16 * 1024 * 1024, 32 * 1024 * 1024};
+	auto report = [&](const char* kind, uint8_t* base, size_t max) {
+		for(size_t size : sizes)
+		{
+			if(size > max) break;
+			double random = chase(base, size, 0);
+			double in64k = chase(base, size, 64 * 1024);
+			double in1m = (size >= 1024 * 1024) ? chase(base, size, 1024 * 1024) : 0;
+			std::fprintf(out, "%-14s %5u KB: random %6.1f ns, 64 KB groups %6.1f ns, 1 MB groups %6.1f ns\n", kind, static_cast<unsigned>(size / 1024), random, in64k, in1m);
+			std::fflush(out);
+		}
+	};
+	{
+		std::vector<uint8_t> heap(32 * 1024 * 1024 + 64);
+		uint8_t* base = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(heap.data()) + 63) & ~uintptr_t(63));
+		report("heap", base, 32 * 1024 * 1024);
+	}
+	struct KIND
+	{
+		const char* name;
+		SceKernelMemBlockType type;
+		size_t size;
+	};
+	const KIND kinds[] = {
+	    {"user_rw", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, 32 * 1024 * 1024},
+	    {"phycont 32", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW, 32 * 1024 * 1024},
+	    {"phycont 16", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW, 16 * 1024 * 1024},
+	    {"phycont 8", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW, 8 * 1024 * 1024},
+	};
+	for(const auto& kind : kinds)
+	{
+		SceUID block = sceKernelAllocMemBlock("mem_bench", kind.type, kind.size, nullptr);
+		if(block < 0)
+		{
+			std::fprintf(out, "%-14s %u MB: allocation failed 0x%08X\n", kind.name, static_cast<unsigned>(kind.size >> 20), static_cast<unsigned>(block));
+			continue;
+		}
+		void* base = nullptr;
+		sceKernelGetMemBlockBase(block, &base);
+		report(kind.name, static_cast<uint8_t*>(base), kind.size);
+		sceKernelFreeMemBlock(block);
+	}
+	std::fclose(out);
+}
+
 // Autostart `copy_bench=1`: how fast can a movie picture (RGB32, 1.15 MB) go into
 // EE RAM (the heap)? Writes ux0:data/VitaPS2/copybench.txt: MB/s and whether the
 // copy is right, for memcpy, the DMA engine, NEON with prefetch and memcpy split
@@ -1293,6 +1388,11 @@ namespace
 					if(key == "vif1_log")
 					{
 						Vif1Log::g_afterSeconds = static_cast<uint32_t>(std::atoi(value.c_str()));
+						continue;
+					}
+					if(key == "mem_bench")
+					{
+						RunMemBench();
 						continue;
 					}
 					if(key == "copy_bench")

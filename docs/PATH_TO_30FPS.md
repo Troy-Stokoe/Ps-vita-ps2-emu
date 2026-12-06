@@ -573,3 +573,42 @@ short programs. With the emulation-thread cuts it would at best balance at ~150 
 (about 6.5 fps). RE4 at 10 fps with general changes needs the EE (85 ms a game frame) cut by about
 half, which nothing tried so far has done (EE code is memory/latency bound: 40% fewer
 instructions gave 0-1%).
+
+## 6 Dec 2026: what the EE's 85 ms is (measurements)
+
+`runs/re4/eespeed.sh` gives EE host time per executed guest cycle from perf.csv. Executed cycles a
+second = vblanks/s x 294.912M/60 x (1 - idle/total). Note: the `ee_idle` column is
+idle / (idle + total), and total already holds idle, so idle/total = r / (1 - r). Read raw, the Vita
+seemed to skip half as much as the PC; corrected, both skip the same share.
+
+- RE4 gameplay: **~41.5 ns per executed guest cycle** (~18 Vita cycles), ~2.2M guest cycles of real
+  work per game frame (the same on the PC), ~85% of emulated EE time skipped as idle.
+- **Not memory-bus contention:** with `gs_ceiling=1` (GPU thread drops all draws) the EE runs at 41.6 /
+  41.3 ns per guest cycle, the same as with it (41.6 / 41.6).
+- **Not TLB misses:** `mem_bench=1` (new, main_vita.cpp; `runs/re4/mb.sh`) chases random 64-byte lines in
+  heap memory:
+
+  | Working set | Latency |
+  |---|---|
+  | 256 KB | 58 ns |
+  | 2 MB | 148 ns |
+  | 8-16 MB | 279 ns |
+
+  Keeping the reads inside 64 KB or 1 MB regions changes nothing, so large pages would not help.
+  (The 32 MB and memblock cases didn't finish within the run; sleep longer next time.)
+- **Not float/VU0 code:** hot EE instructions (by sample share, flgl2 dump) are 42% integer ALU, 13%
+  loads, 6% stores, 12% branches, 8% FPU, 5% VU0 macro, 5% lqc2/sqc2.
+- **Not library code:** grouped by function, the hottest is 3.2% and the top 20 are 36%. They are RE4's
+  own code: a frustum test, a bit-table lookup, game logic. Library code is small: memset 1.5%, a
+  sin/cos range reduction 1.8%. Native SDK replacements would give a few percent at most.
+
+So it is ~2.2M guest instructions of ordinary game code a frame at ~18 cycles each. Play's JIT emits
+~20 ARM instructions per EE instruction (EE_RECOMPILER.md), so that is about one instruction a cycle,
+near what an A9 gets. Yet EeRec's ~40% fewer instructions moved EE time only 2-3%. The open question
+is which of these holds:
+- (a) the cost is per guest instruction (then the main JIT must emit fewer instructions per guest
+  instruction for all code, not only traces);
+- (b) it is stalls in guest data and JIT code (then code and data layout matter, not counts).
+
+Without performance counters, the way to tell is to run a captured hot RE4 function in a loop on
+the Vita with warm caches, and compare its ns per guest instruction with the in-game 41.5.
