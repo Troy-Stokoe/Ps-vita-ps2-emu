@@ -479,3 +479,24 @@ What is left that is general, by size:
 - The interrupt path (4-5 ms: native BIOS dispatch and a native libtimer handler, the latter by
   code signature since it is SDK code in each game).
 - IOP 21 ms (game sound driver code, spread out).
+
+### 5 Dec (night, last): on-Vita compiling, and RAM placement
+
+Can the EE code be compiled on the Vita before the game starts? In effect it already is:
+- The persistent JIT cache (patches 0064/0065) saves compiled blocks and loads them at boot.
+- Tier 2 (`tier2=1`) and EeRec (`eerec=1`) are on-Vita optimizing compilers with their own caches.
+- Neither helps RE4, because the EE is memory bound (EeRec: 40% fewer ARM instructions, 0-1%).
+
+Measured tonight (Vita RE4 gameplay, current build, direct_ring_ref on):
+- **Tier 2 in gameplay** (`tier2=1`, second pass so the caches are warm): 5.02 to 4.73 fps.
+  EE time is unchanged (86.0 vs 85.8 ms a game frame), and the emulation thread gains 5 ms of
+  idle. The cold first pass is 3.98 to 2.67. No loading hang in either pass (the read-ahead
+  polling fix held). **Stays off.**
+- **PS2 RAM placement** (host hooks for the EE and GS RAM allocations, `ram_phycont`):
+  - GS RAM in a PHYCONT memblock: 5.23 to 5.08.
+  - EE RAM in PHYCONT: the 32 MB allocation fails (0x80024302).
+  - EE RAM in a plain USER_RW memblock: 5.11 to 5.17 average, inside the noise; EE time unchanged.
+  - **Removed** (the hooks are not kept).
+
+So nothing on the EE compile side moves RE4, wherever it runs. The levers left are the ones in the
+list above: bytes moved (the VIF1 ring copy), the interrupt path, and the IOP.
