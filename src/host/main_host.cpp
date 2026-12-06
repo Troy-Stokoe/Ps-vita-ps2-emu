@@ -415,7 +415,8 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--vu-no-clamp")) CVuBasicBlock::g_extraCompileHints |= VUShared::COMPILEHINT_NO_CLAMPING; //vu_no_clamp
 		else if(!std::strcmp(argv[i], "--vif-no-ref-hold")) CVpu::g_refHold = false;
 		else if(!std::strcmp(argv[i], "--vif-overflow-at-once")) CVpu::g_overflowAtOnce = true; //test: a full VIF1 ring goes to the overflow queue at once
-		else if(!std::strcmp(argv[i], "--direct-ring-ref")) CVpu::g_directRingRef = true; //threaded VU1: DIRECT packets stay in the VIF1 ring (no copy)
+		else if(!std::strcmp(argv[i], "--direct-ring-ref")) CVpu::g_directRingRef = true; //threaded VU1: DIRECT packets stay in the VIF1 ring (no copy; the default)
+		else if(!std::strcmp(argv[i], "--no-direct-ring-ref")) CVpu::g_directRingRef = false;
 		else if(!std::strcmp(argv[i], "--vu1-idle-wait")) Ee::CSubSystem::g_idleVu1Wait = true; //the EE idle: wait for the VU1 worker instead of running emulated time on
 		else if(!std::strcmp(argv[i], "--vif-zero-copy")) CVpu::g_vifZeroCopy = true; //VIF1 DMA data from EE RAM read in place by the VU1 thread
 		else if(!std::strcmp(argv[i], "--vif-dbf-predict") && (i + 1 < argc)) CVif::g_vifDbfPredict = std::atoi(argv[++i]); //VIF1_STAT from the queued commands (1), or checked against the waited value (2)

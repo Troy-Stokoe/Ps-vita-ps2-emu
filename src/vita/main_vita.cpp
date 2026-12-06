@@ -424,7 +424,7 @@ namespace
 		else if(key == "gpu_world_cache_mb") CGSH_Hardware::g_retainedBudgetMb = value; //W2 (24)
 		else if(key == "gpu_world_runs") CGSH_Hardware::g_retainedRunsOn = value != 0; //W2 (on)
 		else if(key == "gpu_world_merge") CGSH_Hardware::g_retainedMerge = value != 0; //consecutive retained batches with the same uniforms as one draw (on)
-		else if(key == "direct_ring_ref") CVpu::g_directRingRef = value != 0; //threaded VU1: DIRECT packets stay in the VIF1 ring, the GS keeps its image data there (off)
+		else if(key == "direct_ring_ref") CVpu::g_directRingRef = value != 0; //threaded VU1: DIRECT packets stay in the VIF1 ring, the GS keeps its image data there (on)
 		else if(key == "vu1_idle_wait") Ee::CSubSystem::g_idleVu1Wait = value != 0; //threaded VU1: the EE idle waits for the worker instead of running emulated time on (off)
 		else if(key == "vu1_vblank_sync") Ee::CSubSystem::g_vblankVu1Sync = value != 0; //threaded VU1: wait for the worker at each vblank (off since 28 Nov: +9% RE4)
 		else if(key == "gif_fast_packed") CGIF::g_fastPacked = value != 0; //GIF PACKED data by the loop with its state in registers (on)

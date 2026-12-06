@@ -8,7 +8,7 @@
 +	//kick (and the GS thread, for its image data) refers to the ring, which keeps that part of it
 +	//until the last reference goes; the EE thread does not write over it (it waits for the GS
 +	//thread, or uses the overflow queue)
-+	static inline bool g_directRingRef = false;
++	static inline bool g_directRingRef = true; //on since 5 Dec 2026: Vita RE4 +2 to 2.6% fps (worker VIFdirect 17.5 to 8.3 ms a game frame)
 +	static inline uint64 g_ringRefKicks = 0, g_ringRefBytes = 0, g_ringRefFull = 0; //worker
 +	static inline uint64 g_ringRefWaits = 0, g_ringRefOverflows = 0; //EE thread
 +	static inline bool g_overflowAtOnce = false; //test: a full ring goes to the overflow queue without waiting
