@@ -659,3 +659,31 @@ as before, so exceptions and the executor see the same state.
   NEON registers within a block, MAC flags only when read); hot blocks laid out in execution order
   (address order halves the miss cost past 48 KB); Thumb-2 encoding (about 30% smaller code) would be
   a large code generator rewrite for perhaps 5-8% of EE time.
+
+## 6 Dec 2026: Thumb-2 JIT code (patches 0164/0165, setting `thumb`, off)
+
+The AArch32 assembler can write every instruction as Thumb-2 (`CAArch32Assembler::SetThumb`; the
+code generator's `CCodeGen_AArch32::SetThumb`, Vita setting `thumb=1`, `--thumb` in jit_arm_dump and
+vu_arm_dump). Each ARM encoding the generators emit is translated at one place (`WriteThumb`): 16 bits
+when a form exists and is safe, conditional instructions behind an IT, NEON/VFP re-encoded, branches
+16 bits backward and 32 bits forward, "ldr pc, [pc, #-4]" jumps aligned. 16-bit forms set the flags
+outside an IT, so they are used only while the flags are dead: the code generator marks each
+statement's start dead unless the previous one left flags for it (pinned subs, CMPSELECT_P1/P2).
+Functions, chained thunks and link entries get the low address bit (CMemoryFunction::SetThumb, link
+entry offsets | 1); the JIT cache relocates Thumb movw/movt and its fingerprint includes the mode.
+Constants that only ARM can encode (rotated across bit 0, 0x80000007) go through a register.
+
+- Checks on the PC: all 221,470 EE branch targets of an RE4 RAM dump compile; the hot blocks'
+  Thumb code disassembles to the same instructions as the ARM code (279 of 279, apart from the
+  stack slot order that also differs between two ARM runs), and every flag reader still reads the
+  flags of an ARM flag setter; VU1 microcode (vu_arm_dump) the same. On the Vita: RE4 gameplay
+  pictures normal, no crash (one bug found there: CMemoryFunction::CreateInstance dropped the mode).
+- Size: hot blocks 10% smaller (weighted 1,112 -> 1,002 bytes), all of RAM 19% smaller. 65% of the
+  instructions stay 32-bit: context loads/stores through fp (r11, a high register; 36% of them have
+  an offset under 128 and would be 16 bits with a low base register), NEON/VFP, movw/movt, forward
+  branches.
+- Vita RE4 gameplay (two pairs, after 55 s): EE 40.9/40.7 ns per guest cycle off, 41.1/40.5 on; game
+  fps 4.97/5.07 off, 5.08/5.15 on. No measurable gain: the 10% the hot paths lose is not enough, and
+  mixed 16/32-bit code fetches no better per byte here. Left off. Further steps (low context base
+  register, forward branch relaxation) would bring the hot code to perhaps 80%; not worth it on this
+  result alone.

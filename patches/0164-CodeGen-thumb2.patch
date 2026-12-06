@@ -1,0 +1,1113 @@
+--- a/include/AArch32Assembler.h
++++ b/include/AArch32Assembler.h
+@@ -195,6 +195,27 @@
+ 
+ 	void SetStream(Framework::CStream*);
+ 
++	//Thumb-2: every instruction below is written as its Thumb-2 equivalent (16 bits
++	//when one exists and is safe), conditional ones behind an IT. The code must be
++	//entered with the low address bit set. Ldr_Pc only supports (rPC, -4): jump
++	//through the word that follows (aligned here).
++	void SetThumb(bool thumb)
++	{
++		m_thumb = thumb;
++	}
++	bool IsThumb() const
++	{
++		return m_thumb;
++	}
++	//The condition flags are not read before the next instruction that sets them:
++	//16-bit Thumb forms (which set the flags outside an IT) may be used until then
++	void SetFlagsDead()
++	{
++		m_flagsLive = false;
++	}
++	//Thumb-2 modified immediate (i:imm3:imm8) for value, if there is one
++	static bool ThumbEncodeImmediate(uint32 value, uint32& encoded);
++
+ 	LABEL CreateLabel();
+ 	void ClearLabels();
+ 	void MarkLabel(LABEL);
+@@ -394,6 +415,24 @@
+ 	void CreateLabelReference(LABEL);
+ 	void WriteWord(uint32);
+ 
++	//Thumb-2 (see SetThumb)
++	struct THUMBBRANCHREF
++	{
++		LABEL label;
++		size_t offset;
++		CONDITION condition;
++	};
++	void WriteThumb(uint32);
++	void WriteThumbCore(uint32, bool inIt);
++	void WriteThumb16(uint16);
++	void WriteThumb32(uint16, uint16);
++	void WriteThumbBranch(CONDITION, int32 offset, bool wide);
++	bool WriteThumbDataProcessing(uint32, bool inIt);
++	bool WriteThumbLoadStore(uint32, bool inIt);
++	bool m_thumb = false;
++	bool m_flagsLive = true;
++	std::vector<THUMBBRANCHREF> m_thumbBranchRefs;
++
+ 	static uint32 FPSIMD_EncodeSd(SINGLE_REGISTER);
+ 	static uint32 FPSIMD_EncodeSn(SINGLE_REGISTER);
+ 	static uint32 FPSIMD_EncodeSm(SINGLE_REGISTER);
+--- a/include/Jitter_CodeGen_AArch32.h
++++ b/include/Jitter_CodeGen_AArch32.h
+@@ -41,6 +41,10 @@
+ 		static void SetGuestMemoryOps(bool);
+ 		static bool GetGuestMemoryOps();
+ 		static bool GetChainedFrames();
++		//Thumb-2 code (denser: fewer instruction cache misses). Functions and link
++		//entries then have the low address bit set. Set before generating any code.
++		static void SetThumb(bool);
++		static bool GetThumb();
+ 		// The thunk that unwinds a chained frame and jumps to 'target' (one per
+ 		// target, in JIT memory). For code loaded from a JIT cache.
+ 		static uintptr_t GetChainedThunk(uintptr_t target);
+--- a/include/MemoryFunction.h
++++ b/include/MemoryFunction.h
+@@ -25,6 +25,11 @@
+ 
+ 	void* GetCode() const;
+ 	size_t GetSize() const;
++	//Thumb code: called with the low address bit set
++	void SetThumb(bool thumb)
++	{
++		m_thumb = thumb;
++	}
+ 
+ 	void BeginModify();
+ 	void EndModify();
+@@ -37,6 +42,7 @@
+ 
+ 	void* m_code;
+ 	size_t m_size;
++	bool m_thumb = false;
+ #if defined(__EMSCRIPTEN__)
+ 	emscripten::val m_wasmModule;
+ #endif
+--- a/src/AArch32Assembler.cpp
++++ b/src/AArch32Assembler.cpp
+@@ -1,5 +1,6 @@
+ #include <assert.h>
+ #include <stdexcept>
++#include <cstdio>
+ #include "AArch32Assembler.h"
+ #include "LiteralPool.h"
+ 
+@@ -90,6 +91,19 @@
+ 
+ void CAArch32Assembler::ResolveLabelReferences()
+ {
++	for(const auto& reference : m_thumbBranchRefs)
++	{
++		auto label(m_labels.find(reference.label));
++		if(label == m_labels.end())
++		{
++			throw std::runtime_error("Invalid label.");
++		}
++		int32 offset = static_cast<int32>(label->second) - static_cast<int32>(reference.offset + 4);
++		m_stream->Seek(reference.offset, Framework::STREAM_SEEK_SET);
++		WriteThumbBranch(reference.condition, offset, true);
++		m_stream->Seek(0, Framework::STREAM_SEEK_END);
++	}
++	m_thumbBranchRefs.clear();
+ 	for(const auto& labelReferencePair : m_labelReferences)
+ 	{
+ 		auto label(m_labels.find(labelReferencePair.first));
+@@ -122,6 +136,19 @@
+ 	{
+ 		auto literalPos = static_cast<uint32>(literalPool.GetLiteralPosition(literalRef.value));
+ 		m_stream->Seek(literalRef.offset, Framework::STREAM_SEEK_SET);
++		if(m_thumb)
++		{
++			//movw rd, #offset; add rd, pc (pc: the add + 4); nop
++			auto offset = literalPos - static_cast<uint32>(literalRef.offset + 8);
++			if(offset > 0xFFFF)
++			{
++				throw std::runtime_error("Literal offset too large.");
++			}
++			Movw(literalRef.rd, static_cast<uint16>(offset));
++			WriteThumb16(static_cast<uint16>(0x4478 | ((literalRef.rd & 8) << 4) | (literalRef.rd & 7)));
++			WriteThumb16(0xBF00);
++			continue;
++		}
+ 		static const uint32 opcodeSize = 8;
+ 		static const uint32 offsetMax = 0x40000;
+ 		auto offset = literalPos - literalRef.offset - opcodeSize;
+@@ -215,8 +242,8 @@
+ 	literalRef.value = literal;
+ 	literalRef.rd = rd;
+ 	m_literal128Refs.push_back(literalRef);
+-	WriteWord(0);
+-	WriteWord(0);
++	m_stream->Write32(0);
++	m_stream->Write32(0);
+ }
+ 
+ void CAArch32Assembler::And(REGISTER rd, REGISTER rn, REGISTER rm)
+@@ -231,6 +258,20 @@
+ 
+ void CAArch32Assembler::BCc(CONDITION condition, LABEL label)
+ {
++	if(m_thumb)
++	{
++		auto position = static_cast<size_t>(m_stream->Tell());
++		auto markedLabel = m_labels.find(label);
++		if(markedLabel != m_labels.end())
++		{
++			//Backward: the distance is known, 16 bits when it fits
++			WriteThumbBranch(condition, static_cast<int32>(markedLabel->second) - static_cast<int32>(position + 4), false);
++			return;
++		}
++		m_thumbBranchRefs.push_back({label, position, condition});
++		m_stream->Write32(0);
++		return;
++	}
+ 	CreateLabelReference(label);
+ 	uint32 opcode = (condition << 28) | (0x0A000000);
+ 	WriteWord(opcode);
+@@ -414,6 +455,17 @@
+ 
+ void CAArch32Assembler::Ldr_Pc(REGISTER rt, int32 offset)
+ {
++	if(m_thumb)
++	{
++		//Jump through the next word, kept 4-byte aligned: ldr.w pc, [pc, #0]
++		if((rt != rPC) || (offset != -4))
++		{
++			throw std::runtime_error("Thumb: unsupported Ldr_Pc.");
++		}
++		if(m_stream->Tell() & 2) WriteThumb16(0xBF00);
++		WriteThumb32(0xF8DF, 0xF000);
++		return;
++	}
+ 	bool add = true;
+ 	uint32 absOffset = offset;
+ 	if(offset < 0)
+@@ -1659,5 +1711,739 @@
+ 
+ void CAArch32Assembler::WriteWord(uint32 value)
+ {
++	if(m_thumb)
++	{
++		WriteThumb(value);
++		return;
++	}
+ 	m_stream->Write32(value);
+ }
++
++//////////////////////////////////////////////////
++// Thumb-2: each ARM instruction above, written as its Thumb-2 equivalent
++//////////////////////////////////////////////////
++
++static void ThrowThumb(uint32 value)
++{
++	char message[64];
++	snprintf(message, sizeof(message), "Thumb: no translation for ARM 0x%08X.", value);
++#if defined(__vita__)
++	if(FILE* file = fopen("ux0:data/VitaPS2/thumb_error.txt", "a"))
++	{
++		fputs(message, file);
++		fputc(10, file);
++		fclose(file);
++	}
++#endif
++	throw std::runtime_error(message);
++}
++
++void CAArch32Assembler::WriteThumb16(uint16 value)
++{
++	m_stream->Write16(value);
++}
++
++void CAArch32Assembler::WriteThumb32(uint16 first, uint16 second)
++{
++	m_stream->Write16(first);
++	m_stream->Write16(second);
++}
++
++void CAArch32Assembler::WriteThumbBranch(CONDITION condition, int32 offset, bool wide)
++{
++	assert((offset & 1) == 0);
++	if(!wide)
++	{
++		if((condition == CONDITION_AL) && (offset >= -2048) && (offset <= 2046))
++		{
++			WriteThumb16(static_cast<uint16>(0xE000 | ((offset >> 1) & 0x7FF)));
++			return;
++		}
++		if((condition != CONDITION_AL) && (offset >= -256) && (offset <= 254))
++		{
++			WriteThumb16(static_cast<uint16>(0xD000 | (condition << 8) | ((offset >> 1) & 0xFF)));
++			return;
++		}
++	}
++	uint32 s = (offset < 0) ? 1 : 0;
++	uint32 imm11 = (offset >> 1) & 0x7FF;
++	if(condition == CONDITION_AL)
++	{
++		//B.W (T4): +-16 MB
++		if((offset < -(1 << 24)) || (offset >= (1 << 24))) throw std::runtime_error("Thumb: branch too far.");
++		uint32 i1 = (offset >> 23) & 1;
++		uint32 i2 = (offset >> 22) & 1;
++		uint32 j1 = (~i1 ^ s) & 1;
++		uint32 j2 = (~i2 ^ s) & 1;
++		uint32 imm10 = (offset >> 12) & 0x3FF;
++		WriteThumb32(static_cast<uint16>(0xF000 | (s << 10) | imm10), static_cast<uint16>(0x9000 | (j1 << 13) | (j2 << 11) | imm11));
++	}
++	else
++	{
++		//B<c>.W (T3): +-1 MB
++		if((offset < -(1 << 20)) || (offset >= (1 << 20))) throw std::runtime_error("Thumb: branch too far.");
++		uint32 j1 = (offset >> 18) & 1;
++		uint32 j2 = (offset >> 19) & 1;
++		uint32 imm6 = (offset >> 12) & 0x3F;
++		WriteThumb32(static_cast<uint16>(0xF000 | (s << 10) | (condition << 6) | imm6), static_cast<uint16>(0x8000 | (j1 << 13) | (j2 << 11) | imm11));
++	}
++}
++
++bool CAArch32Assembler::ThumbEncodeImmediate(uint32 value, uint32& encoded)
++{
++	if(value <= 0xFF)
++	{
++		encoded = value;
++		return true;
++	}
++	uint32 b0 = value & 0xFF;
++	uint32 b1 = (value >> 8) & 0xFF;
++	if(value == (b0 | (b0 << 16)))
++	{
++		encoded = 0x100 | b0;
++		return true;
++	}
++	if(value == ((b1 << 8) | (b1 << 24)))
++	{
++		encoded = 0x200 | b1;
++		return true;
++	}
++	if(value == (b0 * 0x01010101))
++	{
++		encoded = 0x300 | b0;
++		return true;
++	}
++	for(uint32 rotate = 8; rotate < 32; rotate++)
++	{
++		uint32 unrotated = (value << rotate) | (value >> (32 - rotate));
++		if((unrotated <= 0xFF) && (unrotated & 0x80))
++		{
++			encoded = (rotate << 7) | (unrotated & 0x7F);
++			return true;
++		}
++	}
++	return false;
++}
++
++void CAArch32Assembler::WriteThumb(uint32 value)
++{
++	uint32 condition = value >> 28;
++	if(condition == 0xF)
++	{
++		if((value & 0xFE000000) == 0xF2000000)
++		{
++			//Advanced SIMD data processing: 1111 001U -> 111U 1111
++			uint32 thumb = 0xEF000000 | (((value >> 24) & 1) << 28) | (value & 0x00FFFFFF);
++			WriteThumb32(static_cast<uint16>(thumb >> 16), static_cast<uint16>(thumb));
++			return;
++		}
++		if((value & 0xFF000000) == 0xF4000000)
++		{
++			//Advanced SIMD element load/store: 1111 0100 -> 1111 1001
++			uint32 thumb = 0xF9000000 | (value & 0x00FFFFFF);
++			WriteThumb32(static_cast<uint16>(thumb >> 16), static_cast<uint16>(thumb));
++			return;
++		}
++		ThrowThumb(value);
++	}
++	if(condition != CONDITION_AL)
++	{
++		//IT <cond>, one instruction
++		WriteThumb16(static_cast<uint16>(0xBF08 | (condition << 4)));
++		WriteThumbCore((value & 0x0FFFFFFF) | (CONDITION_AL << 28), true);
++		return;
++	}
++	WriteThumbCore(value, false);
++}
++
++void CAArch32Assembler::WriteThumbCore(uint32 value, bool inIt)
++{
++	uint32 rd12 = (value >> 12) & 0xF;
++	uint32 rn16 = (value >> 16) & 0xF;
++	uint32 rm0 = value & 0xF;
++	uint32 rs8 = (value >> 8) & 0xF;
++
++	uint32 group = (value >> 24) & 0xF;
++	if((group == 0xC) || (group == 0xD) || (group == 0xE))
++	{
++		//VFP / coprocessor: the same 32 bits
++		if(inIt) ThrowThumb(value);
++		if((value & 0x0FFFFFFF) == 0x0EF1FA10) m_flagsLive = true; //vmrs APSR_nzcv, fpscr
++		WriteThumb32(static_cast<uint16>(value >> 16), static_cast<uint16>(value));
++		return;
++	}
++	if((value & 0x0FF000F0) == 0x01200070)
++	{
++		WriteThumb16(static_cast<uint16>(0xBE00 | (value & 0xFF))); //bkpt
++		return;
++	}
++	if((value & 0x0FFFFFD0) == 0x012FFF10)
++	{
++		//bx/blx rm
++		WriteThumb16(static_cast<uint16>(((value & 0x20) ? 0x4780 : 0x4700) | (rm0 << 3)));
++		return;
++	}
++	if((value & 0x0FFF0FF0) == 0x016F0F10)
++	{
++		WriteThumb32(static_cast<uint16>(0xFAB0 | rm0), static_cast<uint16>(0xF080 | (rd12 << 8) | rm0)); //clz
++		return;
++	}
++	if((value & 0x0FB00000) == 0x03000000)
++	{
++		//movw/movt (always 32 bits: the JIT cache relocates them)
++		uint32 imm16 = ((value >> 4) & 0xF000) | (value & 0xFFF);
++		bool top = (value & 0x00400000) != 0;
++		WriteThumb32(static_cast<uint16>((top ? 0xF2C0 : 0xF240) | (((imm16 >> 11) & 1) << 10) | (imm16 >> 12)),
++		             static_cast<uint16>((((imm16 >> 8) & 7) << 12) | (rd12 << 8) | (imm16 & 0xFF)));
++		return;
++	}
++	if((value & 0x0FA000F0) == 0x00800090)
++	{
++		//umull/smull rdlo (12), rdhi (16), rn (0), rm (8)
++		bool isSigned = (value & 0x00400000) != 0;
++		if(value & 0x00100000) ThrowThumb(value);
++		WriteThumb32(static_cast<uint16>((isSigned ? 0xFB80 : 0xFBA0) | rm0), static_cast<uint16>((rd12 << 12) | (rn16 << 8) | rs8));
++		return;
++	}
++	if((value & 0x0FD0F0F0) == 0x0710F010)
++	{
++		//sdiv/udiv rd (16), rn (0), rm (8)
++		bool isUnsigned = (value & 0x00200000) != 0;
++		WriteThumb32(static_cast<uint16>((isUnsigned ? 0xFBB0 : 0xFB90) | rm0), static_cast<uint16>(0xF0F0 | (rn16 << 8) | rs8));
++		return;
++	}
++	if((value & 0x0FE00070) == 0x07E00050)
++	{
++		//ubfx
++		uint32 widthMinus1 = (value >> 16) & 0x1F;
++		uint32 lsb = (value >> 7) & 0x1F;
++		WriteThumb32(static_cast<uint16>(0xF3C0 | rm0), static_cast<uint16>(((lsb >> 2) << 12) | (rd12 << 8) | ((lsb & 3) << 6) | widthMinus1));
++		return;
++	}
++	if((value & 0x0FEF0FF0) == 0x06AF0070)
++	{
++		//sxtb/sxth
++		bool half = (value & 0x00100000) != 0;
++		if((rd12 < 8) && (rm0 < 8))
++		{
++			WriteThumb16(static_cast<uint16>((half ? 0xB200 : 0xB240) | (rm0 << 3) | rd12));
++		}
++		else
++		{
++			WriteThumb32(half ? 0xFA0F : 0xFA4F, static_cast<uint16>(0xF080 | (rd12 << 8) | rm0));
++		}
++		return;
++	}
++	if((value & 0x0E000000) == 0x08000000)
++	{
++		//ldmia rn! / stmdb rn!
++		uint32 list = value & 0xFFFF;
++		bool load = (value & 0x00100000) != 0;
++		uint32 mode = (value >> 21) & 0xF; //P U - W
++		if(load && (mode != 0x5)) ThrowThumb(value);
++		if(!load && (mode != 0x9)) ThrowThumb(value);
++		if(list & (1 << rSP)) ThrowThumb(value);
++		uint32 count = 0;
++		uint32 single = 0;
++		for(uint32 i = 0; i < 16; i++)
++		{
++			if(list & (1 << i))
++			{
++				count++;
++				single = i;
++			}
++		}
++		if(count == 0) ThrowThumb(value);
++		if(load)
++		{
++			if((rn16 == rSP) && ((list & ~0x80FF) == 0))
++			{
++				WriteThumb16(static_cast<uint16>(0xBC00 | (((list >> 15) & 1) << 8) | (list & 0xFF))); //pop
++			}
++			else if(count == 1)
++			{
++				WriteThumb32(static_cast<uint16>(0xF850 | rn16), static_cast<uint16>((single << 12) | 0xB04)); //ldr rt, [rn], #4
++			}
++			else
++			{
++				if((list & (1 << rPC)) && (list & (1 << rLR))) ThrowThumb(value);
++				WriteThumb32(static_cast<uint16>(0xE8B0 | rn16), static_cast<uint16>(list));
++			}
++		}
++		else
++		{
++			if(list & (1 << rPC)) ThrowThumb(value);
++			if((rn16 == rSP) && ((list & ~0x40FF) == 0))
++			{
++				WriteThumb16(static_cast<uint16>(0xB400 | (((list >> 14) & 1) << 8) | (list & 0xFF))); //push
++			}
++			else if(count == 1)
++			{
++				WriteThumb32(static_cast<uint16>(0xF840 | rn16), static_cast<uint16>((single << 12) | 0xD04)); //str rt, [rn, #-4]!
++			}
++			else
++			{
++				WriteThumb32(static_cast<uint16>(0xE920 | rn16), static_cast<uint16>(list));
++			}
++		}
++		return;
++	}
++	if(((value & 0x0C000000) == 0x04000000) || (((value & 0x0E000090) == 0x00000090) && ((value & 0x60) != 0)))
++	{
++		if(!WriteThumbLoadStore(value, inIt)) ThrowThumb(value);
++		return;
++	}
++	if((value & 0x0C000000) == 0)
++	{
++		if(!WriteThumbDataProcessing(value, inIt)) ThrowThumb(value);
++		return;
++	}
++	ThrowThumb(value);
++}
++
++bool CAArch32Assembler::WriteThumbLoadStore(uint32 value, bool)
++{
++	uint32 rn = (value >> 16) & 0xF;
++	uint32 rt = (value >> 12) & 0xF;
++	bool pre = (value & (1 << 24)) != 0;
++	bool up = (value & (1 << 23)) != 0;
++	bool writeBack = (value & (1 << 21)) != 0;
++	bool load = (value & (1 << 20)) != 0;
++	if(!pre || writeBack) return false;
++	if(rn == rPC) return false;
++	if((value & 0x0C000000) == 0x04000000)
++	{
++		//ldr/str/ldrb/strb
++		bool byte = (value & (1 << 22)) != 0;
++		if(!byte && !load && (rt == rPC)) return false;
++		if(!(value & (1 << 25)))
++		{
++			uint32 imm = value & 0xFFF;
++			if(!up)
++			{
++				if(imm > 0xFF) return false;
++				uint16 first = static_cast<uint16>((byte ? 0xF800 : 0xF840) | (load ? 0x10 : 0) | rn);
++				WriteThumb32(first, static_cast<uint16>((rt << 12) | 0xC00 | imm));
++				return true;
++			}
++			if(!byte)
++			{
++				if((rt < 8) && (rn < 8) && ((imm & 3) == 0) && (imm <= 124))
++				{
++					WriteThumb16(static_cast<uint16>((load ? 0x6800 : 0x6000) | ((imm >> 2) << 6) | (rn << 3) | rt));
++				}
++				else if((rn == rSP) && (rt < 8) && ((imm & 3) == 0) && (imm <= 1020))
++				{
++					WriteThumb16(static_cast<uint16>((load ? 0x9800 : 0x9000) | (rt << 8) | (imm >> 2)));
++				}
++				else
++				{
++					WriteThumb32(static_cast<uint16>((load ? 0xF8D0 : 0xF8C0) | rn), static_cast<uint16>((rt << 12) | imm));
++				}
++			}
++			else
++			{
++				if((rt < 8) && (rn < 8) && (imm <= 31))
++				{
++					WriteThumb16(static_cast<uint16>((load ? 0x7800 : 0x7000) | (imm << 6) | (rn << 3) | rt));
++				}
++				else
++				{
++					WriteThumb32(static_cast<uint16>((load ? 0xF890 : 0xF880) | rn), static_cast<uint16>((rt << 12) | imm));
++				}
++			}
++			return true;
++		}
++		//register offset: lsl #0-3 only
++		uint32 rm = value & 0xF;
++		uint32 type = (value >> 5) & 3;
++		uint32 amount = (value >> 7) & 0x1F;
++		if(!up || (value & 0x10) || (type != 0) || (amount > 3)) return false;
++		if((rm == rSP) || (rm == rPC)) return false;
++		if((amount == 0) && (rt < 8) && (rn < 8) && (rm < 8))
++		{
++			uint16 base = byte ? (load ? 0x5C00 : 0x5400) : (load ? 0x5800 : 0x5000);
++			WriteThumb16(static_cast<uint16>(base | (rm << 6) | (rn << 3) | rt));
++		}
++		else
++		{
++			uint16 base = byte ? (load ? 0xF810 : 0xF800) : (load ? 0xF850 : 0xF840);
++			WriteThumb32(static_cast<uint16>(base | rn), static_cast<uint16>((rt << 12) | (amount << 4) | rm));
++		}
++		return true;
++	}
++	//ldrh/strh/ldrsb/ldrsh/ldrd/strd
++	if(!up) return false;
++	uint32 sh = (value >> 5) & 3;
++	bool immediate = (value & (1 << 22)) != 0;
++	uint32 imm8 = ((value >> 4) & 0xF0) | (value & 0xF);
++	uint32 rm = value & 0xF;
++	if(!load && (sh != 1))
++	{
++		//ldrd (sh 2) / strd (sh 3): no register offset in Thumb
++		if(!immediate || (imm8 & 3) || (rt & 1)) return false;
++		bool dualLoad = (sh == 2);
++		WriteThumb32(static_cast<uint16>((dualLoad ? 0xE9D0 : 0xE9C0) | rn), static_cast<uint16>((rt << 12) | ((rt + 1) << 8) | (imm8 >> 2)));
++		return true;
++	}
++	//0: strh 1: ldrh 2: ldrsb 3: ldrsh
++	uint32 kind = load ? ((sh == 1) ? 1 : sh) : 0;
++	if(immediate)
++	{
++		if((kind <= 1) && (rt < 8) && (rn < 8) && !(imm8 & 1) && (imm8 <= 62))
++		{
++			WriteThumb16(static_cast<uint16>((load ? 0x8800 : 0x8000) | ((imm8 >> 1) << 6) | (rn << 3) | rt));
++			return true;
++		}
++		static const uint16 base32[4] = {0xF8A0, 0xF8B0, 0xF990, 0xF9B0};
++		WriteThumb32(static_cast<uint16>(base32[kind] | rn), static_cast<uint16>((rt << 12) | imm8));
++		return true;
++	}
++	if((rm == rSP) || (rm == rPC)) return false;
++	if((rt < 8) && (rn < 8) && (rm < 8))
++	{
++		static const uint16 base16[4] = {0x5200, 0x5A00, 0x5600, 0x5E00};
++		WriteThumb16(static_cast<uint16>(base16[kind] | (rm << 6) | (rn << 3) | rt));
++		return true;
++	}
++	static const uint16 base32[4] = {0xF820, 0xF830, 0xF910, 0xF930};
++	WriteThumb32(static_cast<uint16>(base32[kind] | rn), static_cast<uint16>((rt << 12) | rm));
++	return true;
++}
++
++bool CAArch32Assembler::WriteThumbDataProcessing(uint32 value, bool inIt)
++{
++	//ARM opcode -> Thumb-2 data processing op (-1: none)
++	static const int thumbOp[16] = {0, 4, 13, 14, 8, 10, 11, -1, 0, 4, 13, 8, 2, 2, 1, 3};
++	uint32 op = (value >> 21) & 0xF;
++	bool setFlags = (value & (1 << 20)) != 0;
++	uint32 rn = (value >> 16) & 0xF;
++	uint32 rd = (value >> 12) & 0xF;
++	bool isCompare = (op >= ALU_OPCODE_TST) && (op <= ALU_OPCODE_CMN);
++	bool isMove = (op == ALU_OPCODE_MOV) || (op == ALU_OPCODE_MVN);
++	if(thumbOp[op] < 0) return false;
++	if(isCompare && !setFlags) return false;
++	if(setFlags && inIt) return false;
++	//PC as a real operand is not supported (compares have no rd, moves no rn)
++	bool usesPc = (!isCompare && (rd == rPC) && (op != ALU_OPCODE_MOV)) || (!isMove && (rn == rPC));
++	if(isCompare) rd = 0xF;
++	if(isMove) rn = 0xF;
++	//16-bit forms set the flags outside an IT block
++	bool flags16 = setFlags ? !inIt : (inIt || !m_flagsLive);
++	if(setFlags) m_flagsLive = true;
++	auto low = [](uint32 r) { return r < 8; };
++
++	if(!(value & (1 << 25)))
++	{
++		uint32 rm = value & 0xF;
++		uint32 type = (value >> 5) & 3;
++		if(value & 0x10)
++		{
++			//Register shifted by register: mov only (lsl/lsr/asr/ror rd, rm, rs)
++			if((op != ALU_OPCODE_MOV) || setFlags) return false;
++			uint32 rs = (value >> 8) & 0xF;
++			if((rd == rPC) || (rm == rPC) || (rs == rPC)) return false;
++			(void)usesPc;
++			if(flags16 && (rd == rm) && low(rd) && low(rs))
++			{
++				static const uint16 base16[4] = {0x4080, 0x40C0, 0x4100, 0x41C0};
++				WriteThumb16(static_cast<uint16>(base16[type] | (rs << 3) | rd));
++			}
++			else
++			{
++				WriteThumb32(static_cast<uint16>(0xFA00 | (type << 5) | rm), static_cast<uint16>(0xF000 | (rd << 8) | rs));
++			}
++			return true;
++		}
++		uint32 amount = (value >> 7) & 0x1F;
++		bool shifted = (type != 0) || (amount != 0);
++		if(rm == rPC) return false;
++		if(op == ALU_OPCODE_MOV)
++		{
++			if(rd == rPC)
++			{
++				if(shifted || setFlags) return false;
++				WriteThumb16(static_cast<uint16>(0x4700 | (rm << 3))); //bx rm (mov pc, rm)
++				return true;
++			}
++			if(!shifted && !setFlags)
++			{
++				WriteThumb16(static_cast<uint16>(0x4600 | ((rd & 8) << 4) | (rm << 3) | (rd & 7)));
++				return true;
++			}
++			if(flags16 && low(rd) && low(rm) && (type != 3))
++			{
++				static const uint16 base16[3] = {0x0000, 0x0800, 0x1000};
++				WriteThumb16(static_cast<uint16>(base16[type] | (amount << 6) | (rm << 3) | rd));
++				return true;
++			}
++			if((rd == rSP) || (rm == rSP)) return false;
++		}
++		else if(!shifted)
++		{
++			if(usesPc) return false;
++			switch(op)
++			{
++			case ALU_OPCODE_ADD:
++				if(!setFlags && (rd == rn) && !((rd == rPC) || (rm == rPC)))
++				{
++					WriteThumb16(static_cast<uint16>(0x4400 | ((rd & 8) << 4) | (rm << 3) | (rd & 7)));
++					return true;
++				}
++				if(!setFlags && (rd == rm) && (rn != rSP))
++				{
++					WriteThumb16(static_cast<uint16>(0x4400 | ((rd & 8) << 4) | (rn << 3) | (rd & 7)));
++					return true;
++				}
++				if(flags16 && low(rd) && low(rn) && low(rm))
++				{
++					WriteThumb16(static_cast<uint16>(0x1800 | (rm << 6) | (rn << 3) | rd));
++					return true;
++				}
++				break;
++			case ALU_OPCODE_SUB:
++				if(flags16 && low(rd) && low(rn) && low(rm))
++				{
++					WriteThumb16(static_cast<uint16>(0x1A00 | (rm << 6) | (rn << 3) | rd));
++					return true;
++				}
++				break;
++			case ALU_OPCODE_CMP:
++				if(low(rn) && low(rm))
++				{
++					WriteThumb16(static_cast<uint16>(0x4280 | (rm << 3) | rn));
++				}
++				else
++				{
++					WriteThumb16(static_cast<uint16>(0x4500 | ((rn & 8) << 4) | (rm << 3) | (rn & 7)));
++				}
++				return true;
++			case ALU_OPCODE_TST:
++				if(low(rn) && low(rm))
++				{
++					WriteThumb16(static_cast<uint16>(0x4200 | (rm << 3) | rn));
++					return true;
++				}
++				break;
++			case ALU_OPCODE_CMN:
++				if(low(rn) && low(rm))
++				{
++					WriteThumb16(static_cast<uint16>(0x42C0 | (rm << 3) | rn));
++					return true;
++				}
++				break;
++			case ALU_OPCODE_MVN:
++				if(flags16 && low(rd) && low(rm))
++				{
++					WriteThumb16(static_cast<uint16>(0x43C0 | (rm << 3) | rd));
++					return true;
++				}
++				break;
++			case ALU_OPCODE_AND:
++			case ALU_OPCODE_EOR:
++			case ALU_OPCODE_ADC:
++			case ALU_OPCODE_SBC:
++			case ALU_OPCODE_ORR:
++			case ALU_OPCODE_BIC:
++				if(flags16 && low(rd) && low(rn) && low(rm))
++				{
++					bool commutative = (op != ALU_OPCODE_SBC) && (op != ALU_OPCODE_BIC);
++					uint32 other = (rd == rn) ? rm : ((commutative && (rd == rm)) ? rn : 0xFF);
++					if(other != 0xFF)
++					{
++						uint16 base = 0;
++						switch(op)
++						{
++						case ALU_OPCODE_AND: base = 0x4000; break;
++						case ALU_OPCODE_EOR: base = 0x4040; break;
++						case ALU_OPCODE_ADC: base = 0x4140; break;
++						case ALU_OPCODE_SBC: base = 0x4180; break;
++						case ALU_OPCODE_ORR: base = 0x4300; break;
++						default: base = 0x4380; break;
++						}
++						WriteThumb16(static_cast<uint16>(base | (other << 3) | rd));
++						return true;
++					}
++				}
++				break;
++			default:
++				break;
++			}
++		}
++		//32 bits, shifted register
++		if(usesPc || (rm == rSP)) return false;
++		if((rd == rSP) && !(((op == ALU_OPCODE_ADD) || (op == ALU_OPCODE_SUB)) && (rn == rSP))) return false;
++		if((rn == rSP) && !((op == ALU_OPCODE_ADD) || (op == ALU_OPCODE_SUB) || (op == ALU_OPCODE_CMP) || (op == ALU_OPCODE_CMN))) return false;
++		WriteThumb32(static_cast<uint16>(0xEA00 | (thumbOp[op] << 5) | (setFlags ? 0x10 : 0) | rn),
++		             static_cast<uint16>(((amount >> 2) << 12) | (rd << 8) | ((amount & 3) << 6) | (type << 4) | rm));
++		return true;
++	}
++
++	//Immediate
++	uint32 imm8 = value & 0xFF;
++	uint32 rotate = ((value >> 8) & 0xF) * 2;
++	uint32 imm = (rotate == 0) ? imm8 : ((imm8 >> rotate) | (imm8 << (32 - rotate)));
++	if(usesPc || (isMove && (rd == rPC))) return false;
++	auto writeModified = [&](uint32 thumbOpcode, uint32 encoded) {
++		WriteThumb32(static_cast<uint16>(0xF000 | (((encoded >> 11) & 1) << 10) | (thumbOpcode << 5) | (setFlags ? 0x10 : 0) | rn),
++		             static_cast<uint16>((((encoded >> 8) & 7) << 12) | (rd << 8) | (encoded & 0xFF)));
++	};
++	auto writePlain12 = [&](uint16 first, uint32 imm12) {
++		WriteThumb32(static_cast<uint16>(first | (((imm12 >> 11) & 1) << 10) | rn), static_cast<uint16>((((imm12 >> 8) & 7) << 12) | (rd << 8) | (imm12 & 0xFF)));
++	};
++	uint32 encoded = 0;
++	switch(op)
++	{
++	case ALU_OPCODE_MOV:
++		if(flags16 && low(rd) && (imm <= 0xFF))
++		{
++			WriteThumb16(static_cast<uint16>(0x2000 | (rd << 8) | imm));
++			return true;
++		}
++		if(rd == rSP) return false;
++		if(ThumbEncodeImmediate(imm, encoded))
++		{
++			writeModified(2, encoded);
++			return true;
++		}
++		if(setFlags) return false;
++		if(imm <= 0xFFFF)
++		{
++			Movw(static_cast<REGISTER>(rd), static_cast<uint16>(imm));
++			return true;
++		}
++		if(ThumbEncodeImmediate(~imm, encoded))
++		{
++			writeModified(3, encoded);
++			return true;
++		}
++		if(inIt) return false;
++		Movw(static_cast<REGISTER>(rd), static_cast<uint16>(imm));
++		Movt(static_cast<REGISTER>(rd), static_cast<uint16>(imm >> 16));
++		return true;
++	case ALU_OPCODE_MVN:
++		if(rd == rSP) return false;
++		if(ThumbEncodeImmediate(imm, encoded))
++		{
++			writeModified(3, encoded);
++			return true;
++		}
++		if(!setFlags && (~imm <= 0xFFFF))
++		{
++			Movw(static_cast<REGISTER>(rd), static_cast<uint16>(~imm));
++			return true;
++		}
++		return false;
++	case ALU_OPCODE_CMP:
++	case ALU_OPCODE_CMN:
++	{
++		bool cmp = (op == ALU_OPCODE_CMP);
++		if(rn == rSP) return false;
++		if(cmp && low(rn) && (imm <= 0xFF))
++		{
++			WriteThumb16(static_cast<uint16>(0x2800 | (rn << 8) | imm));
++			return true;
++		}
++		if(ThumbEncodeImmediate(imm, encoded))
++		{
++			writeModified(cmp ? 13 : 8, encoded);
++			return true;
++		}
++		uint32 negated = 0 - imm;
++		if((imm != 0) && ThumbEncodeImmediate(negated, encoded))
++		{
++			writeModified(cmp ? 8 : 13, encoded);
++			return true;
++		}
++		return false;
++	}
++	case ALU_OPCODE_ADD:
++	case ALU_OPCODE_SUB:
++	{
++		bool add = (op == ALU_OPCODE_ADD);
++		if(!setFlags && (rd == rSP) && (rn == rSP) && !(imm & 3) && (imm <= 508))
++		{
++			WriteThumb16(static_cast<uint16>((add ? 0xB000 : 0xB080) | (imm >> 2)));
++			return true;
++		}
++		if(add && !setFlags && low(rd) && (rn == rSP) && !(imm & 3) && (imm <= 1020))
++		{
++			WriteThumb16(static_cast<uint16>(0xA800 | (rd << 8) | (imm >> 2)));
++			return true;
++		}
++		if(flags16 && low(rd) && low(rn))
++		{
++			if((rd == rn) && (imm <= 0xFF))
++			{
++				WriteThumb16(static_cast<uint16>((add ? 0x3000 : 0x3800) | (rd << 8) | imm));
++				return true;
++			}
++			if(imm <= 7)
++			{
++				WriteThumb16(static_cast<uint16>((add ? 0x1C00 : 0x1E00) | (imm << 6) | (rn << 3) | rd));
++				return true;
++			}
++		}
++		if((rd == rSP) && (rn != rSP)) return false;
++		if(ThumbEncodeImmediate(imm, encoded))
++		{
++			writeModified(add ? 8 : 13, encoded);
++			return true;
++		}
++		if(!setFlags && (imm <= 0xFFF))
++		{
++			writePlain12(add ? 0xF200 : 0xF2A0, imm); //addw/subw
++			return true;
++		}
++		uint32 negated = 0 - imm;
++		if(ThumbEncodeImmediate(negated, encoded))
++		{
++			writeModified(add ? 13 : 8, encoded);
++			return true;
++		}
++		return false;
++	}
++	case ALU_OPCODE_RSB:
++		if((imm == 0) && flags16 && low(rd) && low(rn))
++		{
++			WriteThumb16(static_cast<uint16>(0x4240 | (rn << 3) | rd)); //negs
++			return true;
++		}
++		if((rd == rSP) || (rn == rSP)) return false;
++		if(ThumbEncodeImmediate(imm, encoded))
++		{
++			writeModified(14, encoded);
++			return true;
++		}
++		return false;
++	default:
++		break;
++	}
++	//and/eor/adc/sbc/tst/teq/orr/bic
++	if((rd == rSP) || (rn == rSP)) return false;
++	if(ThumbEncodeImmediate(imm, encoded))
++	{
++		writeModified(thumbOp[op], encoded);
++		return true;
++	}
++	//and <-> bic, orr -> orn with the inverted immediate
++	if(ThumbEncodeImmediate(~imm, encoded))
++	{
++		if(op == ALU_OPCODE_AND)
++		{
++			writeModified(1, encoded);
++			return true;
++		}
++		if(op == ALU_OPCODE_BIC)
++		{
++			writeModified(0, encoded);
++			return true;
++		}
++		if(op == ALU_OPCODE_ORR)
++		{
++			writeModified(3, encoded);
++			return true;
++		}
++	}
++	return false;
++}
+--- a/src/Jitter_CodeGen_AArch32.cpp
++++ b/src/Jitter_CodeGen_AArch32.cpp
+@@ -449,6 +449,18 @@
+ 	return g_chainedFrames;
+ }
+ 
++static bool g_thumb = false;
++
++void CCodeGen_AArch32::SetThumb(bool thumb)
++{
++	g_thumb = thumb;
++}
++
++bool CCodeGen_AArch32::GetThumb()
++{
++	return g_thumb;
++}
++
+ static bool g_chainedFramesForPin()
+ {
+ 	return g_chainedFrames;
+@@ -468,7 +480,8 @@
+ 
+ uint32 CCodeGen_AArch32::GetLinkEntryOffset() const
+ {
+-	return m_linkEntryOffset;
++	//Thumb: the low bit makes code + offset an entry address
++	return m_linkEntryOffset | (g_thumb ? 1 : 0);
+ }
+ 
+ namespace
+@@ -490,11 +503,12 @@
+ 			static std::map<uintptr_t, std::unique_ptr<CMemoryFunction>> thunks;
+ 			std::lock_guard<std::mutex> lock(mutex);
+ 			auto thunkIterator = thunks.find(target);
+-			if(thunkIterator != thunks.end()) return reinterpret_cast<uintptr_t>(thunkIterator->second->GetCode());
++			if(thunkIterator != thunks.end()) return reinterpret_cast<uintptr_t>(thunkIterator->second->GetCode()) | (g_thumb ? 1 : 0);
+ 
+ 			Framework::CMemStream stream;
+ 			CAArch32Assembler assembler;
+ 			assembler.SetStream(&stream);
++			assembler.SetThumb(g_thumb);
+ 			if(std::find(g_indirectDispatchTargets.begin(), g_indirectDispatchTargets.end(), target) != g_indirectDispatchTargets.end())
+ 			{
+ 				const auto& info = g_indirectDispatch;
+@@ -532,7 +546,7 @@
+ 			assembler.ResolveLabelReferences();
+ 			auto& thunk = thunks[target];
+ 			thunk = std::make_unique<CMemoryFunction>(stream.GetBuffer(), stream.GetSize());
+-			return reinterpret_cast<uintptr_t>(thunk->GetCode());
++			return reinterpret_cast<uintptr_t>(thunk->GetCode()) | (g_thumb ? 1 : 0);
+ 		}
+ 	};
+ }
+@@ -604,6 +618,7 @@
+ {
+ 	m_stream = stream;
+ 	m_assembler.SetStream(stream);
++	m_assembler.SetThumb(g_thumb);
+ }
+ 
+ void CCodeGen_AArch32::RegisterExternalSymbols(CObjectFile* objectFile) const
+@@ -675,14 +690,20 @@
+ 		    });
+ 	}
+ 
++	m_assembler.SetFlagsDead();
+ 	Emit_Prolog();
+ 
+ 	m_flagsNextReg = INVALID_FLAGS_REGISTER;
++	auto previousOp = OP_NOP;
+ 	for(const auto& statement : statements)
+ 	{
+ 		//Flags set by the previous statement only (Emit_PinnedSubs)
+ 		m_flagsValidReg = m_flagsNextReg;
+ 		m_flagsNextReg = INVALID_FLAGS_REGISTER;
++		//No other statement reads flags it didn't set (Thumb: 16-bit forms may set them):
++		//only after a pinned subs and between the two halves of a CMPSELECT
++		if((m_flagsValidReg == INVALID_FLAGS_REGISTER) && (previousOp != OP_CMPSELECT_P1)) m_assembler.SetFlagsDead();
++		previousOp = statement.op;
+ 		if((statement.op == OP_SUB) && Emit_PinnedSubs(statement)) continue;
+ 
+ 		bool found = false;
+@@ -775,7 +796,16 @@
+ 		//Every chained function may clamp: the masks stay loaded across the chain
+ 		LoadClampConstants();
+ 		m_assembler.Mov(CAArch32Assembler::r0, CAArch32Assembler::rSP);
+-		m_assembler.Bic(CAArch32Assembler::rSP, CAArch32Assembler::rSP, CAArch32Assembler::MakeImmediateAluOperand(0xF, 0));
++		if(g_thumb)
++		{
++			//No bic into sp in Thumb
++			m_assembler.Bic(CAArch32Assembler::r12, CAArch32Assembler::r0, CAArch32Assembler::MakeImmediateAluOperand(0xF, 0));
++			m_assembler.Mov(CAArch32Assembler::rSP, CAArch32Assembler::r12);
++		}
++		else
++		{
++			m_assembler.Bic(CAArch32Assembler::rSP, CAArch32Assembler::rSP, CAArch32Assembler::MakeImmediateAluOperand(0xF, 0));
++		}
+ 		m_assembler.Sub(CAArch32Assembler::rSP, CAArch32Assembler::rSP, CAArch32Assembler::MakeImmediateAluOperand(0xC, 0));
+ 		m_assembler.Stmdb(CAArch32Assembler::rSP, (1 << CAArch32Assembler::r0));
+ 		m_assembler.Sub(CAArch32Assembler::rSP, CAArch32Assembler::rSP, CAArch32Assembler::MakeImmediateAluOperand(g_chainedStackSize >> 8, 12));
+@@ -804,7 +834,16 @@
+ 
+ 	//Align stack to 16 bytes boundary
+ 	m_assembler.Mov(CAArch32Assembler::r0, CAArch32Assembler::rSP);
+-	m_assembler.Bic(CAArch32Assembler::rSP, CAArch32Assembler::rSP, CAArch32Assembler::MakeImmediateAluOperand(0xF, 0));
++	if(g_thumb)
++	{
++		//No bic into sp in Thumb
++		m_assembler.Bic(CAArch32Assembler::r12, CAArch32Assembler::r0, CAArch32Assembler::MakeImmediateAluOperand(0xF, 0));
++		m_assembler.Mov(CAArch32Assembler::rSP, CAArch32Assembler::r12);
++	}
++	else
++	{
++		m_assembler.Bic(CAArch32Assembler::rSP, CAArch32Assembler::rSP, CAArch32Assembler::MakeImmediateAluOperand(0xF, 0));
++	}
+ 	m_assembler.Sub(CAArch32Assembler::rSP, CAArch32Assembler::rSP, CAArch32Assembler::MakeImmediateAluOperand(0xC, 0));
+ 	m_assembler.Stmdb(CAArch32Assembler::rSP, (1 << CAArch32Assembler::r0));
+ 
+@@ -890,6 +929,9 @@
+ 		shadowConstant = __builtin_rotateleft32(shadowConstant, 2);
+ 	}
+ 
++	//Thumb-2 has no rotation across bit 0 (0x80000007): such constants go in a register
++	uint32 thumbEncoded = 0;
++	if((shiftAmount != 0xFF) && g_thumb && !CAArch32Assembler::ThumbEncodeImmediate(constant, thumbEncoded)) return false;
+ 	if(shiftAmount != 0xFF)
+ 	{
+ 		immediate = static_cast<uint8>(shadowConstant);
+@@ -1495,8 +1537,15 @@
+ 
+ 	//No value should be saved in r4 at this point (register is spilled before)
+ 	LoadConstantPtrInRegister(g_callAddressRegister, src1->GetConstantPtr());
+-	m_assembler.Mov(CAArch32Assembler::rLR, CAArch32Assembler::rPC);
+-	m_assembler.Mov(CAArch32Assembler::rPC, g_callAddressRegister);
++	if(g_thumb)
++	{
++		m_assembler.Blx(g_callAddressRegister);
++	}
++	else
++	{
++		m_assembler.Mov(CAArch32Assembler::rLR, CAArch32Assembler::rPC);
++		m_assembler.Mov(CAArch32Assembler::rPC, g_callAddressRegister);
++	}
+ 
+ 	if(stackAlloc != 0)
+ 	{
+--- a/src/MemoryFunction.cpp
++++ b/src/MemoryFunction.cpp
+@@ -191,6 +191,7 @@
+ 	}
+ 	m_code = nullptr;
+ 	m_size = 0;
++	m_thumb = false;
+ #if defined(MEMFUNC_USE_WASM)
+ 	m_wasmModule = emscripten::val();
+ #endif
+@@ -206,6 +207,7 @@
+ 	Reset();
+ 	std::swap(m_code, rhs.m_code);
+ 	std::swap(m_size, rhs.m_size);
++	std::swap(m_thumb, rhs.m_thumb);
+ #if defined(MEMFUNC_USE_WASM)
+ 	std::swap(m_wasmModule, rhs.m_wasmModule);
+ #endif
+@@ -215,7 +217,7 @@
+ void CMemoryFunction::operator()(void* context)
+ {
+ 	typedef void (*FctType)(void*);
+-	auto fct = reinterpret_cast<FctType>(m_code);
++	auto fct = reinterpret_cast<FctType>(reinterpret_cast<uintptr_t>(m_code) | (m_thumb ? 1 : 0));
+ 	fct(context);
+ }
+ 
+@@ -264,6 +266,8 @@
+ 	result.m_code = reinterpret_cast<void*>(WasmCreateFunction(m_wasmModule.as_handle()));
+ 	return result;
+ #else
+-	return CMemoryFunction(GetCode(), GetSize());
++	CMemoryFunction result(GetCode(), GetSize());
++	result.m_thumb = m_thumb;
++	return result;
+ #endif
+ }

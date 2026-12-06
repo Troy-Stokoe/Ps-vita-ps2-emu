@@ -44,6 +44,7 @@ int main(int argc, char** argv)
 	{
 		if(!std::strcmp(argv[i], "--out") && (i + 1 < argc)) outDir = argv[++i];
 		else if(!std::strcmp(argv[i], "--unchained")) chained = false;
+		else if(!std::strcmp(argv[i], "--thumb")) Jitter::CCodeGen_AArch32::SetThumb(true); //Thumb-2 code (disassemble with -M force-thumb)
 		else if(!std::strcmp(argv[i], "--no-vu0-macro-flags")) CCOP_VU::g_macroFlagRuns = false;
 		else if(!std::strcmp(argv[i], "--vu0-macro-flags")) CCOP_VU::g_macroFlagRuns = true; //VU0 macro flag runs (COP_VU.h)
 		else if(!std::strcmp(argv[i], "--region")) regions = true; //compile a tier 2 region where there is one

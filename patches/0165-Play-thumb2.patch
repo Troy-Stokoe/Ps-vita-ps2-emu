@@ -1,0 +1,50 @@
+--- a/Source/BasicBlock.cpp
++++ b/Source/BasicBlock.cpp
+@@ -115,6 +115,9 @@
+ 	}
+ 
+ 	m_function = CMemoryFunction(stream.GetBuffer(), stream.GetSize());
++#if defined(__arm__) && !defined(__aarch64__)
++	m_function.SetThumb(Jitter::CCodeGen_AArch32::GetThumb());
++#endif
+ 
+ 	auto& jitStats = EmuProfile::g_jit;
+ 	jitStats.translateUs.fetch_add(translatedUs - startUs, std::memory_order_relaxed);
+@@ -990,6 +993,7 @@
+ 		CJitCache::ApplyReloc(code.data(), reloc.type, reloc.offset, value);
+ 	}
+ 	m_function = CMemoryFunction(code.data(), code.size());
++	m_function.SetThumb(Jitter::CCodeGen_AArch32::GetThumb());
+ 	m_linkEntryOffset = entry.linkEntryOffset;
+ 	m_linkBlockTrampolineOffset[LINK_SLOT_NEXT] = entry.trampolineOffset[0];
+ 	m_linkBlockTrampolineOffset[LINK_SLOT_BRANCH] = entry.trampolineOffset[1];
+--- a/Source/JitCache.cpp
++++ b/Source/JitCache.cpp
+@@ -329,7 +329,14 @@
+ 	uint32 movw, movt;
+ 	std::memcpy(&movw, code + offset, 4);
+ 	std::memcpy(&movt, code + offset + 4, 4);
+-	auto imm16 = [](uint32 instruction) { return ((instruction >> 4) & 0xF000) | (instruction & 0xFFF); };
++	auto imm16 = [](uint32 instruction) {
++		if((instruction >> 28) != 0xE)
++		{
++			// Thumb-2 (first halfword in the low half): imm4:i:imm3:imm8
++			return ((instruction & 0xF) << 12) | (((instruction >> 10) & 1) << 11) | (((instruction >> 28) & 7) << 8) | ((instruction >> 16) & 0xFF);
++		}
++		return ((instruction >> 4) & 0xF000) | (instruction & 0xFFF);
++	};
+ 	return static_cast<uintptr_t>(imm16(movw) | (imm16(movt) << 16));
+ }
+ 
+@@ -340,6 +347,11 @@
+ 	{
+ 		// MOVW/MOVT: imm16 = imm4 (bits 19-16) : imm12 (bits 11-0).
+ 		auto encode = [](uint32 instruction, uint32 imm16) {
++			if((instruction >> 28) != 0xE)
++			{
++				// Thumb-2 (see ReadMovwMovt)
++				return (instruction & ~0x70FF040Fu) | (imm16 >> 12) | (((imm16 >> 11) & 1) << 10) | (((imm16 >> 8) & 7) << 28) | ((imm16 & 0xFF) << 16);
++			}
+ 			return (instruction & 0xFFF0F000) | ((imm16 & 0xF000) << 4) | (imm16 & 0x0FFF);
+ 		};
+ 		uint32 movw, movt;

@@ -58,6 +58,7 @@ int main(int argc, char** argv)
 	{
 		if(!std::strcmp(argv[i], "--out") && (i + 1 < argc)) out = argv[++i];
 		else if(!std::strcmp(argv[i], "--short-minmax")) VUShared::g_shortComparable = true;
+		else if(!std::strcmp(argv[i], "--thumb")) Jitter::CCodeGen_AArch32::SetThumb(true); //Thumb-2 code
 		else if(!std::strcmp(argv[i], "--flags-dead-outside")) CVuBasicBlock::g_flagsDeadOutside = true;
 		else if(!std::strcmp(argv[i], "--no-clamp")) CVuBasicBlock::g_extraCompileHints |= VUShared::COMPILEHINT_NO_CLAMPING;
 	}
