@@ -687,3 +687,42 @@ Constants that only ARM can encode (rotated across bit 0, 0x80000007) go through
   mixed 16/32-bit code fetches no better per byte here. Left off. Further steps (low context base
   register, forward branch relaxation) would bring the hot code to perhaps 80%; not worth it on this
   result alone.
+
+## 6 Dec 2026: VU0 macro code and more Thumb, measured (patch 0166, setting `vu0_vector_moves`, off)
+
+Where the hot VU0 blocks' time goes (`ee_vu0_share.py`; main path = link entry to the first exit,
+conditional branches not taken; RE4 gameplay run bf1on). VU0 blocks are 13% of EE samples. Their
+main path is 11.2 ARM instructions per EE instruction:
+- integer work (addresses, lqc2/sqc2 range checks, GPRs) 36%, 32-bit context loads/stores 13%;
+- 128-bit context traffic (`add ip, fp` + vld1/vst1) 16%;
+- clamps (vmin.s32 + vmin.u32 per operand) 7%;
+- flags 10% per FMAC (sticky accumulate 4-7 instructions), plus about 70 instructions where each
+  FMAC run ends: MAC flag from the last result (constant loads, vtbl, vpaddl), the sticky flags
+  from the accumulator, and two flag pipeline ring writes.
+Weighted by samples, lqc2 is the hottest VU0 instruction (2.95% of instruction slots); all FMAC
+instructions together are about 3%, vmr32 0.19%, qmtc2 0.39%.
+
+What helps, measured on the main path:
+- **QMFC2/QMTC2 as one 128-bit move** (`CCOP_VU::g_vectorMoves`, Vita `vu0_vector_moves=1`, host
+  `--vector-moves`, jit_arm_dump `--vector-moves`; in the JIT cache fingerprint). The four 32-bit
+  word moves made the VF register "aliased", so the allocator never kept it in a NEON register.
+  11.2 -> 10.7 per EE instruction. Exact on the PC (RE4 gameplay, 12 frames identical, same
+  primitive count). Vita RE4 gameplay (two pairs): EE 41.2/41.0 ns per guest cycle off,
+  41.0/40.9 on; game fps 5.12/5.15 off, 5.17/5.29 on: within noise. No crash; the pictures could
+  not be checked (the screen showed the shell during the runs). Left off.
+- **VF registers kept across guest memory ops** (measured with them marked safe): 10.7 -> 10.3. Not
+  done: a memory handler can start or stop VU0 (VIF0 MSCAL by DMA, waits on VU0), which copies
+  the VF registers between the EE and VU0 contexts, so they would have to be stored before and
+  reloaded after only the slow path's handler call: a register allocator change for about 0.5%.
+- **The flag pipeline ring in macro mode**: the EE context's pipeTime never moves, so only the
+  newest slot matters, but CFC2, Vu0StateChanged's flush and the forwarded loads all read the ring;
+  skipping it saves about 20 instructions per FMAC run (about 1% of EE time) at that risk. Not done.
+- Clamps can't be dropped exactly (an FMAC result can overflow to infinity; the next clamp turns it
+  into the PS2's maximum).
+
+Altogether the VU0 macro code can lose perhaps 2-3% of EE time: it is not a large lever.
+
+**More Thumb, estimated** (hot blocks, Thumb code): a low context base register would make 4.4% of
+the bytes 16-bit instead of 32-bit, short forward branches 2.1%. That is hot code at about 84% of
+ARM instead of 90%. The first 10% gave nothing measurable, and the context register is r11 in
+EeRec and VuRec too. Not done.

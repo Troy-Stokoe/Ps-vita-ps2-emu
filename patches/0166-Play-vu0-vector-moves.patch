@@ -1,0 +1,42 @@
+--- a/Source/ee/COP_VU.cpp
++++ b/Source/ee/COP_VU.cpp
+@@ -305,6 +305,13 @@
+ {
+ 	if(m_nFT == 0) return;
+ 
++	if(g_vectorMoves)
++	{
++		m_codeGen->MD_PushRel(offsetof(CMIPS, m_State.nCOP2[m_nFS]));
++		m_codeGen->MD_PullRel(offsetof(CMIPS, m_State.nGPR[m_nFT]));
++		return;
++	}
++
+ 	for(unsigned int i = 0; i < 4; i++)
+ 	{
+ 		m_codeGen->PushRel(offsetof(CMIPS, m_State.nCOP2[m_nFS].nV[i]));
+@@ -374,6 +381,13 @@
+ {
+ 	if(m_nFS == 0) return;
+ 
++	if(g_vectorMoves)
++	{
++		m_codeGen->MD_PushRel(offsetof(CMIPS, m_State.nGPR[m_nFT]));
++		m_codeGen->MD_PullRel(offsetof(CMIPS, m_State.nCOP2[m_nFS]));
++		return;
++	}
++
+ 	for(unsigned int i = 0; i < 4; i++)
+ 	{
+ 		m_codeGen->PushRel(offsetof(CMIPS, m_State.nGPR[m_nFT].nV[i]));
+--- a/Source/ee/COP_VU.h
++++ b/Source/ee/COP_VU.h
+@@ -19,6 +19,9 @@
+ 	//the other non-FMAC COP2 instructions that touch them, stores, syscalls, COP0, the block's
+ 	//branch and delay slot) the MAC flag and the sticky flags are the ones the full updates give.
+ 	static inline bool g_macroFlagRuns = true; //on since 27 Nov 2026: Vita EE 91.7 to 87.0 ms a game frame (RE4), pictures right
++	//QMFC2/QMTC2 as one 128-bit move: the VF register is no longer accessed by 32-bit words, so the
++	//register allocator can keep it in a NEON register through the block
++	static inline bool g_vectorMoves = false;
+ 	static inline uint64 g_macroFlagsSkipped = 0; //FMAC instructions compiled without their MAC update (whole run)
+ 	//The block being compiled (CBasicBlock::CompileRange): runs only look at [begin, end)
+ 	static void BeginMacroBlock(uint32 begin, uint32 end);

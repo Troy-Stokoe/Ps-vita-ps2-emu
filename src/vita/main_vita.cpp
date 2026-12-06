@@ -685,6 +685,7 @@ namespace
 		else if(key == "direct_pool") CVpu::g_directPool = value != 0; //DIRECT packets in reused shared buffers (exact; on)
 		else if(key == "dma_chain_prefetch") Dmac::CChannel::g_chainPrefetch = value != 0; //DMA source chains prefetch the next tag and its data (off until measured)
 		else if(key == "vu0_macro_flags") CCOP_VU::g_macroFlagRuns = value != 0; //VU0 macro FMAC runs skip the MAC update but the last (exact; on)
+		else if(key == "vu0_vector_moves") CCOP_VU::g_vectorMoves = value != 0; //QMFC2/QMTC2 as one 128-bit move: VF registers stay in NEON registers (CCOP_VU::g_vectorMoves)
 		else if(key == "readback_neon_check") CGSH_Hardware::g_readbackNeonCheck = value != 0; //each direct read-back also read by glReadPixels, differences counted (perf.csv rb_neon_differ)
 		else if(key == "readback_neon") CGSH_Hardware::g_readbackNeon = value != 0; //read-backs copy the target's texture memory with NEON block loads (exact; on)
 		else if(key == "pump_keep_batch") CGSH_Hardware::g_pumpKeepBatch = value != 0; //the GS batch stays open across pumps, flushed at flips (exact on the PC; off until measured)

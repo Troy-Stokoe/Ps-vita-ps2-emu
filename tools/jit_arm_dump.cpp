@@ -47,6 +47,8 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--thumb")) Jitter::CCodeGen_AArch32::SetThumb(true); //Thumb-2 code (disassemble with -M force-thumb)
 		else if(!std::strcmp(argv[i], "--no-vu0-macro-flags")) CCOP_VU::g_macroFlagRuns = false;
 		else if(!std::strcmp(argv[i], "--vu0-macro-flags")) CCOP_VU::g_macroFlagRuns = true; //VU0 macro flag runs (COP_VU.h)
+		else if(!std::strcmp(argv[i], "--vector-moves")) CCOP_VU::g_vectorMoves = true; //QMFC2/QMTC2 as 128-bit moves (COP_VU.h)
+		else if(!std::strcmp(argv[i], "--vector-moves")) CCOP_VU::g_vectorMoves = true; //QMFC2/QMTC2 as 128-bit moves (COP_VU.h)
 		else if(!std::strcmp(argv[i], "--region")) regions = true; //compile a tier 2 region where there is one
 		else if(!std::strcmp(argv[i], "--tier2")) tier2 = true;    //a Tier2.h region: its IR (and ARM code in TIER2_DUMP)
 		else if(!std::strcmp(argv[i], "--find-regions") && (i + 2 < argc))

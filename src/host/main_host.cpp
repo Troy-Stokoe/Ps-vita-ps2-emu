@@ -393,6 +393,8 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--dma-chain-prefetch")) Dmac::CChannel::g_chainPrefetch = true; //DMA source chains prefetch the next tag and its data
 		else if(!std::strcmp(argv[i], "--no-vu0-macro-flags")) CCOP_VU::g_macroFlagRuns = false;
 		else if(!std::strcmp(argv[i], "--vu0-macro-flags")) CCOP_VU::g_macroFlagRuns = true; //VU0 macro flag runs (COP_VU.h)
+		else if(!std::strcmp(argv[i], "--vector-moves")) CCOP_VU::g_vectorMoves = true; //QMFC2/QMTC2 as 128-bit moves (COP_VU.h)
+		else if(!std::strcmp(argv[i], "--no-vector-moves")) CCOP_VU::g_vectorMoves = false;
 		else if(!std::strcmp(argv[i], "--pump-keep-batch")) CGSH_Hardware::g_pumpKeepBatch = true; //the batch stays open across GS pumps (flushed at flips)
 		else if(!std::strcmp(argv[i], "--no-clut-load-keep-batch")) CGSH_Hardware::g_clutLoadKeepBatch = false;
 		else if(!std::strcmp(argv[i], "--clut-load-keep-batch")) CGSH_Hardware::g_clutLoadKeepBatch = true; //CLUT loads end the batch only when needed
