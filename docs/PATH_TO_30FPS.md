@@ -444,3 +444,38 @@ direct_ring_ref still reaches the overflow queue in one case. A GIF DMA resumed 
 writes to the ring while the kick being relayed holds it, and that kick's data cannot be moved. Only
 the 256 KB stress ring hit it (about 120 times a run, 2 runs of 6 not exact). The 4 MB ring never
 did on the PC or the Vita. Hence off until that case or the overflow queue is fixed.
+
+**Update, 5 Dec:** direct_ring_ref is **on by default** (the measured +2 to 2.6%). `direct_ring_ref=0` (Vita) or `--no-direct-ring-ref` (host) turns it off. The overflow queue fix stays open.
+
+### 5 Dec (night, later): the next lever, looked for and tried
+
+Where the emulation thread goes now (the limit; Vita RE4 with direct_ring_ref on, ms per game frame):
+- EE 86, VIFcopy 21, IOP 11 (+ kernel 7, io 3), VIFqueue 11, relayDirect 9, relayWorld 7, EEioDma 5.
+- The VU1 worker is idle 31 ms and the GPU thread 41 ms.
+
+Fresh hot spots (`hot1`, 70 s of gameplay):
+- **EE samples** are flat. The interrupt path is the only general block: the BIOS dispatch at
+  0x1FC0xxxx is 2.4% and libtimer's TIMER1 handler 2.1-2.8%, about 4-5 ms a game frame together.
+  Syscalls are ~150 a second each at most (WaitSema, SleepThread, iWakeupThread).
+- **IOP:** 11% of samples land in the 0x200-0x21F bucket. It holds the BIOS's thread finish,
+  return-from-exception and idle stubs, so most of it is likely the IOP idle, not a cost.
+
+Since EeRec's 40% fewer instructions gained 0-1%, the EE is memory bound and shares the bus with
+the other threads. So the levers are bytes moved. Tried:
+- **Smaller VIF1 ring, to fit the caches (no code change):**
+  - 1 MB: 5.13 to 4.49 fps; 512 KB: 5.07 to 3.84.
+  - The ring overflows (VIFqueue 33-59 ms), as on 26 Nov.
+  - On the PC, these rings also hit direct_ring_ref's in-a-relay overflows (~150 a run; 1 of 3
+    runs not exact at 512 KB).
+  - **4 MB stays.**
+- **`relay_prefetch`** (the DIRECT packet's lines prefetched before the relay's GIF parse; the data
+  is cold in the ring): 5.15 to 5.12 fps, relayDirect 9.3 to 10.2. **Removed.**
+- Safe zero copy was not retried: it lost ~32% (4.92 to 3.34 fps) to the end-of-DMA wait, which is
+  structural.
+
+What is left that is general, by size:
+- The EE JIT as a whole (86 ms, memory bound: a large rework, each step below the noise).
+- The VIF1 ring copy (21 ms: only zero copy removes it, and RE4's DMA-end interrupt forces the wait).
+- The interrupt path (4-5 ms: native BIOS dispatch and a native libtimer handler, the latter by
+  code signature since it is SDK code in each game).
+- IOP 21 ms (game sound driver code, spread out).
