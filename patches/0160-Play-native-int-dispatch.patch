@@ -1,0 +1,281 @@
+--- a/Source/ee/PS2OS.h
++++ b/Source/ee/PS2OS.h
+@@ -88,6 +88,12 @@
+ 	//brings (middleware waiting for a file): the VM counts the rest of the EE's
+ 	//time slice as idle.
+ 	static inline bool g_hleIdleRequest = false;
++	//Interrupt dispatch done here instead of by the BIOS code at 0x1FC00200 (INTC and DMAC
++	//handler lists scanned natively; only the game's handlers and the alarm handler run as EE
++	//code, each returning to a stub that resumes the scan). Fewer EE instructions per
++	//interrupt, so the timing differs from the default.
++	static inline bool g_nativeIntDispatch = false;
++	static inline uint32 g_nativeIntStats[3] = {}; //interrupts, handler calls, resumes
+ 
+ 	void HandleInterrupt(int32);
+ 	void HandleSyscall();
+@@ -399,6 +405,22 @@
+ 	void AssembleDmacHandler();
+ 	void AssembleIntcHandler();
+ 	void AssembleAlarmHandler();
++	void AssembleNativeIntResume();
++	void NativeIntBegin();
++	void NativeIntStep(bool resumed);
++	void NativeIntFinish();
++	struct NATIVE_INT
++	{
++		bool active = false;
++		bool dmac = false;
++		bool inLine = false;    //scanning the handler list of the current line/channel
++		bool alarmDone = false; //TIMER3: the alarm handler ran after the list
++		uint32 pending = 0;     //INTC: STAT & MASK; DMAC: the channel bits
++		int32 index = 0;        //INTC: position in the line order; DMAC: channel (14 down to 0)
++		uint32 line = 0;
++		uint32 nextIdPtr = 0;
++	};
++	NATIVE_INT m_nativeInt;
+ 	void AssembleThreadEpilog();
+ 	void AssembleIdleThreadProc();
+ 
+--- a/Source/ee/PS2OS.cpp
++++ b/Source/ee/PS2OS.cpp
+@@ -48,6 +48,7 @@
+ #define BIOS_ADDRESS_THREADEPILOG 0x1FC03000
+ #define BIOS_ADDRESS_IDLETHREADPROC 0x1FC03100
+ #define BIOS_ADDRESS_ALARMHANDLER 0x1FC03200
++#define BIOS_ADDRESS_NATIVEINTRESUME 0x1FC03400
+ 
+ #define BIOS_ID_BASE 1
+ 
+@@ -62,6 +63,7 @@
+ 
+ #define SYSCALL_CUSTOM_RESCHEDULE 0x666
+ #define SYSCALL_CUSTOM_EXITINTERRUPT 0x667
++#define SYSCALL_CUSTOM_NATIVEINTRESUME 0x668
+ 
+ #define SYSCALL_NAME_GSSETCRT "osGsSetCrt"
+ #define SYSCALL_NAME_EXIT "osExit"
+@@ -268,6 +270,7 @@
+ 	AssembleThreadEpilog();
+ 	AssembleIdleThreadProc();
+ 	AssembleAlarmHandler();
++	AssembleNativeIntResume();
+ 	CreateIdleThread();
+ 
+ 	m_ee.m_State.nPC = BIOS_ADDRESS_IDLETHREADPROC;
+@@ -979,6 +982,193 @@
+ 	assembler.NOP();
+ }
+ 
++void CPS2OS::AssembleNativeIntResume()
++{
++	//Where the game's interrupt handlers return to with g_nativeIntDispatch
++	CMIPSAssembler assembler(reinterpret_cast<uint32*>(&m_bios[BIOS_ADDRESS_NATIVEINTRESUME - BIOS_ADDRESS_BASE]));
++	assembler.ADDIU(CMIPS::V1, CMIPS::R0, SYSCALL_CUSTOM_NATIVEINTRESUME);
++	assembler.SYSCALL();
++	assembler.BEQ(CMIPS::R0, CMIPS::R0, 0xFFFD);
++	assembler.NOP();
++}
++
++namespace
++{
++	//The INTC lines in the order the BIOS code at 0x1FC00200 tests them
++	const uint32 g_nativeIntLines[] =
++	    {
++	        CINTC::INTC_LINE_GS,
++	        CINTC::INTC_LINE_VBLANK_START,
++	        CINTC::INTC_LINE_VBLANK_END,
++	        CINTC::INTC_LINE_VIF0,
++	        CINTC::INTC_LINE_VIF1,
++	        CINTC::INTC_LINE_VU1,
++	        CINTC::INTC_LINE_IPU,
++	        CINTC::INTC_LINE_TIMER0,
++	        CINTC::INTC_LINE_TIMER1,
++	        CINTC::INTC_LINE_TIMER2,
++	        CINTC::INTC_LINE_TIMER3,
++	};
++	const int32 g_nativeIntLineCount = sizeof(g_nativeIntLines) / sizeof(g_nativeIntLines[0]);
++	//The stack pointers the BIOS code gives: the dispatcher's frame, and below it the
++	//INTC/DMAC list walker's (what the game's handlers see)
++	const uint32 g_nativeIntFrame = BIOS_ADDRESS_KERNELSTACK_TOP - 0x230;
++	const uint32 g_nativeIntHandlerSp = g_nativeIntFrame - 0x20;
++
++	void SetGpr32(CMIPS& cpu, unsigned int reg, uint32 value)
++	{
++		cpu.m_State.nGPR[reg].nV[0] = value;
++		cpu.m_State.nGPR[reg].nV[1] = (value & 0x80000000) ? 0xFFFFFFFF : 0;
++	}
++}
++
++//Same state changes as the BIOS code's entry: kernel stack, EPC saved at frame + 0x220, IE off
++void CPS2OS::NativeIntBegin()
++{
++	g_nativeIntStats[0]++;
++	auto& state = m_ee.m_State;
++	SetGpr32(m_ee, CMIPS::K0, g_nativeIntFrame);
++	SetGpr32(m_ee, CMIPS::SP, g_nativeIntFrame);
++	*reinterpret_cast<uint32*>(m_ram + g_nativeIntFrame + 0x220) = state.nCOP0[CCOP_SCU::EPC];
++	state.nCOP0[CCOP_SCU::STATUS] &= ~CMIPS::STATUS_IE;
++
++	m_nativeInt = NATIVE_INT();
++	m_nativeInt.active = true;
++	if(state.nCOP0[CCOP_SCU::CAUSE] & CCOP_SCU::CAUSE_IP_3)
++	{
++		m_nativeInt.dmac = true;
++		uint32 stat = m_ee.m_pMemoryMap->GetWord(CDMAC::D_STAT);
++		m_nativeInt.pending = stat & (stat >> 16);
++		m_nativeInt.index = 0x0E;
++	}
++	else
++	{
++		uint32 stat = m_ee.m_pMemoryMap->GetWord(CINTC::INTC_STAT);
++		uint32 mask = m_ee.m_pMemoryMap->GetWord(CINTC::INTC_MASK);
++		m_nativeInt.pending = stat & mask;
++		m_nativeInt.index = 0;
++	}
++	NativeIntStep(false);
++}
++
++//Runs the scan until the next EE call (a handler, or the alarm handler) or the end
++void CPS2OS::NativeIntStep(bool resumed)
++{
++	auto& state = m_ee.m_State;
++	auto& ni = m_nativeInt;
++	if(resumed && ni.inLine)
++	{
++		//A handler returned: the list goes on while v0 >= 0 (64 bits)
++		if(state.nGPR[CMIPS::V0].nV[1] & 0x80000000) ni.inLine = false;
++	}
++	while(true)
++	{
++		if(ni.inLine)
++		{
++			uint32 nextId = *reinterpret_cast<uint32*>(m_ram + ni.nextIdPtr);
++			if(nextId == 0)
++			{
++				ni.inLine = false;
++				continue;
++			}
++			uint32 id = nextId - 1;
++			uint32 base = ni.dmac ? (BIOS_ADDRESS_DMACHANDLER_BASE + id * sizeof(DMACHANDLER)) : (BIOS_ADDRESS_INTCHANDLER_BASE + id * sizeof(INTCHANDLER));
++			ni.nextIdPtr = base + offsetof(INTCHANDLER, nextId);
++			uint32 address = 0, arg = 0, gp = 0, match = 0;
++			if(ni.dmac)
++			{
++				auto handler = reinterpret_cast<const DMACHANDLER*>(m_ram + base);
++				match = handler->channel;
++				address = handler->address;
++				arg = handler->arg;
++				gp = handler->gp;
++			}
++			else
++			{
++				auto handler = reinterpret_cast<const INTCHANDLER*>(m_ram + base);
++				match = handler->cause;
++				address = handler->address;
++				arg = handler->arg;
++				gp = handler->gp;
++			}
++			if(match != ni.line) continue;
++			g_nativeIntStats[1]++;
++			SetGpr32(m_ee, CMIPS::A0, ni.line);
++			SetGpr32(m_ee, CMIPS::A1, arg);
++			SetGpr32(m_ee, CMIPS::GP, gp);
++			SetGpr32(m_ee, CMIPS::SP, g_nativeIntHandlerSp);
++			SetGpr32(m_ee, CMIPS::RA, BIOS_ADDRESS_NATIVEINTRESUME);
++			state.nPC = address;
++			return;
++		}
++		//The line or channel is done: TIMER3 also runs the alarm handler (EE code)
++		if(!ni.dmac && (ni.index > 0) && (ni.line == CINTC::INTC_LINE_TIMER3) && !ni.alarmDone)
++		{
++			ni.alarmDone = true;
++			SetGpr32(m_ee, CMIPS::SP, g_nativeIntFrame);
++			SetGpr32(m_ee, CMIPS::RA, BIOS_ADDRESS_NATIVEINTRESUME);
++			state.nPC = BIOS_ADDRESS_ALARMHANDLER;
++			return;
++		}
++		//Next line or channel with its bit set
++		bool found = false;
++		if(ni.dmac)
++		{
++			while(ni.index >= 0)
++			{
++				uint32 channel = ni.index--;
++				uint32 bit = 1 << channel;
++				if(!(ni.pending & bit)) continue;
++				m_ee.m_pMemoryMap->SetWord(CDMAC::D_STAT, bit);
++				ni.line = channel;
++				found = true;
++				break;
++			}
++		}
++		else
++		{
++			while(ni.index < g_nativeIntLineCount)
++			{
++				uint32 line = g_nativeIntLines[ni.index++];
++				if(!(ni.pending & (1 << line))) continue;
++				m_ee.m_pMemoryMap->SetWord(CINTC::INTC_STAT, 1 << line);
++				ni.line = line;
++				ni.alarmDone = false;
++				found = true;
++				break;
++			}
++		}
++		if(!found) break;
++		ni.inLine = true;
++		ni.nextIdPtr = ni.dmac ? BIOS_ADDRESS_STATE_ITEM(dmacHandlerQueueBase) : BIOS_ADDRESS_STATE_ITEM(intcHandlerQueueBase);
++	}
++	//Done: what the BIOS code does at its end (IE on), then exit as SYSCALL_CUSTOM_EXITINTERRUPT
++	//does. At the entry (no handler ran), the exit waits for the stub's call.
++	ni.active = false;
++	state.nCOP0[CCOP_SCU::STATUS] |= CMIPS::STATUS_IE;
++	SetGpr32(m_ee, CMIPS::SP, g_nativeIntFrame);
++	SetGpr32(m_ee, CMIPS::K0, g_nativeIntFrame);
++	if(!resumed)
++	{
++		state.nPC = BIOS_ADDRESS_NATIVEINTRESUME;
++		return;
++	}
++	NativeIntFinish();
++}
++
++void CPS2OS::NativeIntFinish()
++{
++	auto& state = m_ee.m_State;
++	state.nCOP0[CCOP_SCU::STATUS] &= ~(CMIPS::STATUS_EXL);
++	state.nPC = *reinterpret_cast<const uint32*>(m_ram + g_nativeIntFrame + 0x220);
++	if(m_currentThreadId != m_idleThreadId)
++	{
++		auto thread = m_threads[m_currentThreadId];
++		ThreadLoadContext(thread, true);
++	}
++	ThreadShakeAndBake();
++}
++
+ uint32* CPS2OS::GetCustomSyscallTable()
+ {
+ 	return (uint32*)&m_ram[BIOS_ADDRESS_CUSTOMSYSCALL_BASE];
+@@ -1439,6 +1629,7 @@
+ 
+ 	FRAMEWORK_MAYBE_UNUSED bool interrupted = m_ee.GenerateInterrupt(BIOS_ADDRESS_INTERRUPTHANDLER);
+ 	assert(interrupted);
++	if(g_nativeIntDispatch) NativeIntBegin();
+ }
+ 
+ void CPS2OS::HandleReturnFromException()
+@@ -3260,6 +3451,14 @@
+ 		//Reschedule
+ 		ThreadShakeAndBake();
+ 	}
++	else if(func == SYSCALL_CUSTOM_NATIVEINTRESUME)
++	{
++		g_nativeIntStats[2]++;
++		if(m_nativeInt.active)
++			NativeIntStep(true);
++		else
++			NativeIntFinish();
++	}
+ 	else if(func == SYSCALL_CUSTOM_EXITINTERRUPT)
+ 	{
+ 		//Execute ERET

@@ -1,0 +1,88 @@
+--- a/Source/ee/Vpu.h
++++ b/Source/ee/Vpu.h
+@@ -178,6 +178,13 @@
+ 	static inline bool g_vifSourcePrefetch = false;
+ 	//vif_zero_copy: VIF1 DMA data from EE main RAM is not copied into the queue; the worker reads it there
+ 	static inline bool g_vifZeroCopy = false;
++	//Host test: copied records remember their EE RAM source; the worker compares the two when it
++	//takes the record (would zero copy without the hold have read changed data?)
++	static inline bool g_refCheck = false;
++	static inline uint32 g_slowWorkerUs = 0; //host test: the worker spins this long per ring record (a slow worker, a full ring)
++	static inline const uint8* g_refCheckRam = nullptr;
++	static inline size_t g_refCheckRamSize = 0;
++	static inline std::atomic<uint64> g_refCheckStats[4] = {}; //records checked, changed, bytes changed, records changed by a DMA write only
+ 	static inline std::atomic<uint64> g_vif1StatReads = 0;
+ 	static inline bool g_vifStatNoWait = false; //vif_stat_nowait: measurement only
+ 	static inline std::atomic<uint64> g_vifStatNoWaits = 0;
+@@ -411,6 +418,7 @@
+ 		ASYNC_RECORD_SKIP = 2, //filler to the end of the ring
+ 		ASYNC_RECORD_PATH3 = 4, //GIF DMA (PATH3) data: to the GIF after the VIF1 work before it
+ 		ASYNC_RECORD_REF = 8,   //vif_zero_copy: the data stays in EE RAM, the record holds its address
++		ASYNC_RECORD_CHECK = 16, //g_refCheck (host test): a copy that also holds its EE RAM source address
+ 	};
+ 	struct ASYNC_RECORD
+ 	{
+--- a/Source/ee/Vpu.cpp
++++ b/Source/ee/Vpu.cpp
+@@ -277,6 +277,24 @@
+ 				m_asyncInProgress = true;
+ 				const uint8* recordData = reinterpret_cast<const uint8*>(record + 1);
+ 				if(ref) std::memcpy(&recordData, record->reserved, sizeof(recordData));
++				if(g_slowWorkerUs)
++				{
++					auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(g_slowWorkerUs);
++					while(std::chrono::steady_clock::now() < until) {}
++				}
++				if(record->flags & ASYNC_RECORD_CHECK)
++				{
++					const uint8* source = nullptr;
++					std::memcpy(&source, record->reserved, sizeof(source));
++					g_refCheckStats[0]++;
++					if(std::memcmp(source, recordData, record->size) != 0)
++					{
++						g_refCheckStats[1]++;
++						uint32 changed = 0;
++						for(uint32 i = 0; i < record->size; i++) changed += (source[i] != recordData[i]);
++						g_refCheckStats[2] += changed;
++					}
++				}
+ 				m_vif->BeginAsyncPacket(const_cast<uint8*>(recordData), record->size, (record->flags & ASYNC_RECORD_TAG) != 0);
+ 			}
+ 			else if(m_asyncOverflow.load(std::memory_order_acquire))
+@@ -529,6 +547,7 @@
+ 				auto record = reinterpret_cast<ASYNC_RECORD*>(m_asyncRing + m_asyncHeldOffset);
+ 				std::memcpy(m_asyncRing + recordEnd, data, size);
+ 				record->size = 0x10 + size;
++				if((record->flags & ASYNC_RECORD_CHECK) && (data != m_asyncHeldData + 0x10)) record->flags &= ~ASYNC_RECORD_CHECK;
+ 			}
+ 			m_asyncHeldEnd += dataSize;
+ 			g_asyncStats.merged.store(g_asyncStats.merged.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); //EE thread only: no read-modify-write
+@@ -641,7 +660,14 @@
+ 			m_lastRefEnd = write + need;
+ 		}
+ 		else
++		{
+ 			std::memcpy(record + 1, data, size);
++			if(g_refCheck && (data >= g_refCheckRam) && (data + size <= g_refCheckRam + g_refCheckRamSize))
++			{
++				record->flags |= ASYNC_RECORD_CHECK;
++				std::memcpy(record->reserved, &data, sizeof(data));
++			}
++		}
+ 		//vif_merge: a tag announcing data (QWC != 0) waits for it
+ 		if(g_asyncMerge && tagIncluded && (size == 0x10) && ((*reinterpret_cast<const uint32*>(data) & 0xFFFF) != 0))
+ 		{
+--- a/Source/ee/Vif1.cpp
++++ b/Source/ee/Vif1.cpp
+@@ -120,6 +120,11 @@
+ 			source = m_ram + address;
+ 		}
+ 		if(CVpu::g_vifZeroCopy || g_vifDbfPredict) ScanQueued(source, size, tagIncluded);
++		if(CVpu::g_refCheck)
++		{
++			CVpu::g_refCheckRam = m_ram;
++			CVpu::g_refCheckRamSize = PS2::EE_RAM_SIZE;
++		}
+ 		//vif_zero_copy: EE main RAM data by reference (the DMA's end waits until the worker took it:
+ 		//CVpu::RefsConsumed); not after an interrupt bit (a stall the EE resolves could hold it), not MFIFO
+ 		if(CVpu::g_vifZeroCopy && ScanAllowsRef() && m_vpu.RefAllowed() && (source >= m_ram) && (source + size <= m_ram + PS2::EE_RAM_SIZE))

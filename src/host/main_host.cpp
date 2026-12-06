@@ -415,6 +415,9 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--vu-no-clamp")) CVuBasicBlock::g_extraCompileHints |= VUShared::COMPILEHINT_NO_CLAMPING; //vu_no_clamp
 		else if(!std::strcmp(argv[i], "--vif-no-ref-hold")) CVpu::g_refHold = false;
 		else if(!std::strcmp(argv[i], "--vif-overflow-at-once")) CVpu::g_overflowAtOnce = true; //test: a full VIF1 ring goes to the overflow queue at once
+		else if(!std::strcmp(argv[i], "--vif-ref-check")) CVpu::g_refCheck = true; //test: would VIF1 zero copy without the hold read changed data?
+		else if(!std::strcmp(argv[i], "--vif-worker-spin-us") && (i + 1 < argc)) CVpu::g_slowWorkerUs = std::atoi(argv[++i]); //test: a slow VU1 worker
+		else if(!std::strcmp(argv[i], "--native-int")) CPS2OS::g_nativeIntDispatch = true; //EE interrupt dispatch in C++ instead of BIOS code
 		else if(!std::strcmp(argv[i], "--direct-ring-ref")) CVpu::g_directRingRef = true; //threaded VU1: DIRECT packets stay in the VIF1 ring (no copy; the default)
 		else if(!std::strcmp(argv[i], "--no-direct-ring-ref")) CVpu::g_directRingRef = false;
 		else if(!std::strcmp(argv[i], "--vu1-idle-wait")) Ee::CSubSystem::g_idleVu1Wait = true; //the EE idle: wait for the VU1 worker instead of running emulated time on
@@ -831,6 +834,10 @@ int main(int argc, char** argv)
 				for(int r = 0; r < 256; r++)
 					if(CVpu::g_quietByRegister[d][r]) std::printf("VIF %s 0x%X0 waited for the worker: %llu\n", d ? "write" : "read", r, (unsigned long long)CVpu::g_quietByRegister[d][r].load());
 			std::printf("VIF1_STAT reads: %llu\n", (unsigned long long)CVpu::g_vif1StatReads.load());
+			if(CVpu::g_refCheck)
+				std::printf("VIF1 ref check: %llu records, %llu changed before the worker took them (%llu bytes)\n",(unsigned long long)CVpu::g_refCheckStats[0].load(), (unsigned long long)CVpu::g_refCheckStats[1].load(), (unsigned long long)CVpu::g_refCheckStats[2].load());
+			if(CPS2OS::g_nativeIntDispatch)
+				std::printf("native interrupt dispatch: %u interrupts, %u handler calls, %u resumes\n", CPS2OS::g_nativeIntStats[0], CPS2OS::g_nativeIntStats[1], CPS2OS::g_nativeIntStats[2]);
 			std::printf("DIRECT ring refs: %llu kicks, %.1f MB, %llu with the hold table full; ring waits on holds %llu, to overflow %llu (in a relay %llu, GS %llu), detached %llu\n",
 			            (unsigned long long)CVpu::g_ringRefKicks, CVpu::g_ringRefBytes / 1048576.0, (unsigned long long)CVpu::g_ringRefFull, (unsigned long long)CVpu::g_ringRefWaits, (unsigned long long)CVpu::g_ringRefOverflows, (unsigned long long)CVpu::g_ringRefOverflowsInRelay, (unsigned long long)CVpu::g_ringRefOverflowsGs, (unsigned long long)CVpu::g_ringRefDetached);
 			std::printf("idle VU1 waits: %llu of %llu idle checks, %llu ms\n", (unsigned long long)CVpu::g_idleWaits, (unsigned long long)CVpu::g_idleChecks, (unsigned long long)(CVpu::g_idleWaitUs / 1000));

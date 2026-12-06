@@ -362,6 +362,7 @@ namespace
 		else if(key == "spu_irq_adaptive_max") Iop::CSubSystem::g_spuIrqAdaptiveMax = std::max(100, static_cast<int>(value));
 		else if(key == "vif_publish_batch") CVpu::g_publishBatch = std::max<uint32>(1, static_cast<uint32>(value)); //VIF1 ring records published to the worker in batches (1: each)
 		else if(key == "spu_irq_edge") Iop::CSubSystem::g_spuIrqEdge = value != 0;
+		else if(key == "native_int") CPS2OS::g_nativeIntDispatch = value != 0; //EE interrupt dispatch in C++ instead of BIOS code
 		else if(key == "spu_irq_ticks") Iop::CSubSystem::g_spuIrqCheckDelay = std::max(100, static_cast<int>(value)); //1000 by default
 		else if(key == "iop_stay_in_slice") settings.iopStayInSlice = value != 0;
 		else if(key == "iop_thread") settings.iopThread = value != 0;
@@ -497,6 +498,7 @@ namespace
 		else if(key == "feed_prefetch_dest") GsTransferWrite::g_prefetchDest = value != 0; //transfer writes prefetch the GS memory block 2 ahead for writing (off until measured)
 		else if(key == "direct_prefetch") CVpu::g_directPrefetch = value != 0; //the worker's DIRECT copies prefetch their source (off until measured)
 		else if(key == "vif_stat_nowait") CVpu::g_vifStatNoWait = value != 0; //measurement only: VIF status reads do not wait for the VU1 worker (not exact)
+		else if(key == "vif_ref_hold") CVpu::g_refHold = value != 0; //off only to measure: zero copy's DMA end does not wait for the worker
 		else if(key == "vif_zero_copy") CVpu::g_vifZeroCopy = value != 0; //VIF1 DMA data from EE RAM read in place by the VU1 thread (off)
 		else if(key == "vif_dbf_predict") CVif::g_vifDbfPredict = static_cast<int>(value); //VIF1_STAT from the queued commands (1), or checked against the waited value (2) (0)
 		else if(key == "vif_source_prefetch") CVpu::g_vifSourcePrefetch = value != 0; //the EE thread prefetches VIF1 source data ahead of its copy (off until measured)

@@ -500,3 +500,37 @@ Measured tonight (Vita RE4 gameplay, current build, direct_ring_ref on):
 
 So nothing on the EE compile side moves RE4, wherever it runs. The levers left are the ones in the
 list above: bytes moved (the VIF1 ring copy), the interrupt path, and the IOP.
+
+### 6 Dec (early): the interrupt path, the IOP, and VIF1 zero copy again
+
+**Native EE interrupt dispatch (`native_int`, patch 0160, off).** Play's BIOS code at 0x1FC00200
+(INTC/DMAC handler lists) now runs in C++: only the game's handlers and the alarm handler run as
+EE code, each returning to a stub (`syscall 0x668`) that resumes the scan; the exit does what
+`SYSCALL_CUSTOM_EXITINTERRUPT` does. Same register and stack state for the handlers (sp, gp, a0,
+a1, EPC saved at the BIOS frame + 0x220). RE4: ~48k interrupts per 600 vblanks, about one handler
+each.
+- PC: screenshots identical with and without (two runs each).
+- Vita, three pairs: 5.03 to 5.15, 5.13 to 5.11, 5.18 to 5.19 fps. EE time falls 1-3 ms a game
+  frame each time, but VU1quiet rises by about as much. **Off** (in the noise).
+- Not in save states: a state saved inside a handler with it on would not resume the scan.
+
+**IOP (21 ms):** nothing clear left. The interrupt entry/exit is already lean C++; IOPkernel is
+the sound driver's own HLE calls (~250k libsd calls, ~125k each of the intrman suspend/resume
+calls per 70 s); fewer SPU2 interrupts made it poll more (26-28 Nov). The 11% of IOP samples at
+0x200-0x21F are the idle stub (idle time is already skipped).
+
+**VIF1 zero copy, its ceiling (patch 0161 test tools):**
+- Host `--vif-ref-check`: copied records also keep their EE RAM source, and the worker compares
+  the two when it takes a record. RE4: 0 of 1.75M records changed before the worker took them;
+  0 also with the worker slowed until the ring stays full (`--vif-worker-spin-us 5/20`, up to
+  10,600 records queued). RE4 never writes over VIF1 data the worker has yet to read.
+- Zero copy without the DMA-end hold (`vif_zero_copy=1 vif_ref_hold=0`, new Vita setting; measure
+  only, unsafe in general): PC screenshots identical. Vita: VIFcopy 21 ms goes, but VU1quiet goes
+  2.8 to 21 ms and the worker's idle 30 to 23 (VIFdirect 8 to 18: ring refs do not cover EE RAM
+  data). 5.10 to 5.15 fps.
+- So a safe version (an EE store check on pages the worker still reads) is not worth building now.
+
+**What this shows:** the emulation thread and the VU1 worker are now balanced. Work taken off the
+emulation thread alone turns into waiting for VU1 (`VU1quiet`). The next gains need the worker
+cut too (VU1native 73, VU1hle 41, VIFunpack 18, VIFcmd 10, VIFdirect 8 ms a game frame), or both
+at once (zero copy plus ring refs for EE RAM data, and native_int).
