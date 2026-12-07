@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <tuple>
 #include <cinttypes>
@@ -60,6 +61,7 @@ uint32_t VuRec::g_programPromoteV128 = 6;
 bool VuRec::g_programNoQuota = true;
 bool VuRec::g_programKnownMasks = true;
 bool VuRec::g_programMacSink = true;
+bool VuRec::g_programFlagScan = false;
 bool VuRec::g_programBackground = false;
 uint32_t VuRec::g_programRebuilds = ~0U;
 std::function<void()> VuRec::g_programWorkerStart;
@@ -946,6 +948,412 @@ namespace
 			}
 		}
 	}
+	std::atomic<uint64_t> g_flagScanCompares{0}; //(flag ring time compares FoldFlagScans decided, in all)
+
+	//Flag ring scans across blocks (g_programFlagScan). A flag read checks the 8 slots of a ring
+	//(pipeMac/pipeSticky/pipeClip): time[(index + i) & 7] <= pipeTime + relative, newest ready
+	//slot wins. The queue work before it is often in another block or member (a loop body that
+	//queues, then a reader after it), so the block's own tracking (CheckFlagPipeline) cannot fold
+	//it. This pass follows, at every point of the stitched program, each slot's time minus
+	//pipeTime as a range, indexed by distance below the ring's index (1: the newest). Values are
+	//related to the fields through "tokens": SSA loads of pipeTime or an index, with how far the
+	//field has moved since. A compare whose answer is the same for the whole range becomes a
+	//constant (the optimizer then folds the selects and drops the loads).
+	//Exact while pipeTime stays below 2^31 - 512 in a run: RunProgram checks it is below 2^30 at
+	//the entry (BeginProgramContext sets 0) and a run is far shorter than 2^30 pipe cycles, so the
+	//signed compares of times are compares of their differences
+	void FoldFlagScans(CFunction& f)
+	{
+		constexpr int RINGS = 3;
+		constexpr int64_t LIMIT = 256; //ranges beyond: unbounded (so the fixed point ends)
+		constexpr int64_t INF = INT64_MAX / 4;
+		constexpr size_t MAX_TOKENS = 16;
+		const uint32_t ringBase[RINGS] = {offsetof(MIPSSTATE, pipeMac), offsetof(MIPSSTATE, pipeSticky), offsetof(MIPSSTATE, pipeClip)};
+		const uint32_t TIMES = offsetof(FLAG_PIPELINE, pipeTimes), VALUES = offsetof(FLAG_PIPELINE, values);
+		const uint32_t PIPE_TIME = offsetof(MIPSSTATE, pipeTime);
+		struct RANGE
+		{
+			int64_t lo = -INF, hi = INF;
+			bool operator==(const RANGE& o) const { return (lo == o.lo) && (hi == o.hi); }
+		};
+		using TOKENS = std::vector<std::pair<ValueId, int32_t>>; //field now = token + delta (index: & 7)
+		struct STATE
+		{
+			bool reached = false;
+			TOKENS pt, idx[RINGS];
+			RANGE rel[RINGS][FLAG_PIPELINE_SLOTS]; //[d - 1]: time[(index - d) & 7] - pipeTime
+		};
+		//What a value is, from its instruction alone: pipeTime load + c (1), index load + c (2),
+		//(index load + c) & 7 (3)
+		struct SYM
+		{
+			int kind = 0, ring = 0;
+			ValueId token = 0;
+			int32_t c = 0;
+		};
+		std::vector<SYM> syms(f.insts.size());
+		std::vector<uint8_t> symDone(f.insts.size(), 0);
+		auto constOf = [&](ValueId v, uint32_t& out) {
+			if(!v || (v >= f.insts.size())) return false;
+			const auto& d = f.insts[v];
+			if((d.op != Op::Const) || (d.type != Type::I32)) return false;
+			out = d.cst[0];
+			return true;
+		};
+		std::function<SYM(ValueId, int)> symOf = [&](ValueId v, int depth) -> SYM {
+			if(!v || (v >= syms.size()) || (depth > 16)) return {};
+			if(symDone[v]) return syms[v];
+			SYM s;
+			const auto& d = f.insts[v];
+			uint32_t k = 0;
+			if(d.type == Type::I32)
+			{
+				if(d.op == Op::LoadField)
+				{
+					if(d.offset == PIPE_TIME) s = {1, 0, v, 0};
+					for(int r = 0; r < RINGS; r++)
+						if(d.offset == ringBase[r]) s = {2, r, v, 0};
+				}
+				else if((d.op == Op::Add) || (d.op == Op::Sub))
+				{
+					bool right = constOf(d.b, k);
+					if(right || ((d.op == Op::Add) && constOf(d.a, k)))
+					{
+						SYM o = symOf(right ? d.a : d.b, depth + 1);
+						if((o.kind == 1) || (o.kind == 2))
+						{
+							s = o;
+							s.c = static_cast<int32_t>(static_cast<uint32_t>(o.c) + ((d.op == Op::Add) ? k : 0U - k));
+						}
+					}
+				}
+				else if(d.op == Op::And)
+				{
+					bool right = constOf(d.b, k) && (k == FLAG_PIPELINE_SLOTS - 1);
+					if(right || (constOf(d.a, k) && (k == FLAG_PIPELINE_SLOTS - 1)))
+					{
+						SYM o = symOf(right ? d.a : d.b, depth + 1);
+						if((o.kind == 2) || (o.kind == 3))
+						{
+							s = o;
+							s.kind = 3;
+						}
+					}
+				}
+			}
+			syms[v] = s;
+			symDone[v] = 1;
+			return s;
+		};
+		auto find = [](const TOKENS& t, ValueId v, int32_t& delta) {
+			for(const auto& e : t)
+				if(e.first == v)
+				{
+					delta = e.second;
+					return true;
+				}
+			return false;
+		};
+		auto addToken = [&](TOKENS& t, ValueId v) {
+			t.erase(std::remove_if(t.begin(), t.end(), [&](const auto& e) { return e.first == v; }), t.end());
+			if(t.size() >= MAX_TOKENS) t.erase(t.begin());
+			t.push_back({v, 0});
+		};
+		auto widen = [&](RANGE& r) {
+			if(r.lo < -LIMIT) r.lo = -INF;
+			if(r.hi > LIMIT) r.hi = INF;
+		};
+		auto shiftRange = [&](RANGE& r, int64_t by) {
+			if(r.lo != -INF) r.lo += by;
+			if(r.hi != INF) r.hi += by;
+			widen(r);
+		};
+		std::vector<STATE> in(f.blocks.size());
+		in[0].reached = true;
+		auto merge = [&](uint32_t target, const STATE& s) {
+			auto& t = in[target];
+			if(!t.reached)
+			{
+				t = s;
+				t.reached = true;
+				return true;
+			}
+			bool changed = false;
+			auto keep = [&](TOKENS& mine, const TOKENS& other) {
+				size_t before = mine.size();
+				mine.erase(std::remove_if(mine.begin(), mine.end(),
+				                          [&](const auto& e) {
+					                          int32_t delta = 0;
+					                          return !find(other, e.first, delta) || (delta != e.second);
+				                          }),
+				           mine.end());
+				changed |= (mine.size() != before);
+			};
+			keep(t.pt, s.pt);
+			for(int r = 0; r < RINGS; r++)
+			{
+				keep(t.idx[r], s.idx[r]);
+				for(uint32_t d = 0; d < FLAG_PIPELINE_SLOTS; d++)
+				{
+					RANGE old = t.rel[r][d];
+					t.rel[r][d].lo = std::min(old.lo, s.rel[r][d].lo);
+					t.rel[r][d].hi = std::max(old.hi, s.rel[r][d].hi);
+					widen(t.rel[r][d]);
+					changed |= !(old == t.rel[r][d]);
+				}
+			}
+			return changed;
+		};
+		auto walk = [&](uint32_t b, bool rewrite, uint64_t& decided) {
+			STATE s = in[b];
+			//time loads in this block: the range relative to pipeTime when loaded, the pipeTime moves since
+			struct TIME
+			{
+				RANGE range;
+				int64_t shift;
+				uint32_t generation;
+			};
+			std::unordered_map<ValueId, TIME> times;
+			int64_t shift = 0;       //how far pipeTime moved in this block, so far
+			uint32_t generation = 0; //(a pipeTime store of an unknown value: a new one)
+			auto clearPt = [&]() {
+				s.pt.clear();
+				for(auto& ring : s.rel)
+					for(auto& r : ring) r = RANGE();
+				generation++;
+			};
+			auto clearRing = [&](int r) {
+				s.idx[r].clear();
+				for(auto& x : s.rel[r]) x = RANGE();
+			};
+			auto clearAll = [&]() {
+				clearPt();
+				for(int r = 0; r < RINGS; r++) clearRing(r);
+			};
+			//A value as pipeTime now + rel
+			auto ptRel = [&](ValueId v, int64_t& rel) {
+				SYM sym = symOf(v, 0);
+				int32_t delta = 0;
+				if((sym.kind != 1) || !find(s.pt, sym.token, delta)) return false;
+				rel = static_cast<int64_t>(sym.c) - delta;
+				return true;
+			};
+			//A value as a slot of ring r: its distance below the index now (1..8)
+			auto slotOf = [&](int r, ValueId v, uint32_t& distance) {
+				SYM sym = symOf(v, 0);
+				int32_t delta = 0;
+				if((sym.ring != r) || !((sym.kind == 3) || ((sym.kind == 2) && (sym.c == 0))) || !find(s.idx[r], sym.token, delta)) return false;
+				uint32_t j = static_cast<uint32_t>(sym.c - delta) & (FLAG_PIPELINE_SLOTS - 1);
+				distance = FLAG_PIPELINE_SLOTS - j;
+				return true;
+			};
+			//A field store not of a known kind over [lo, hi): what it may overwrite is unknown
+			auto overwrite = [&](uint64_t lo, uint64_t hi) {
+				if((lo < PIPE_TIME + 4) && (PIPE_TIME < hi)) clearPt();
+				for(int r = 0; r < RINGS; r++)
+				{
+					uint64_t index = ringBase[r], ringTimes = ringBase[r] + TIMES;
+					if(((lo < index + 4) && (index < hi)) || ((lo < ringTimes + 4 * FLAG_PIPELINE_SLOTS) && (ringTimes < hi))) clearRing(r);
+				}
+			};
+			for(ValueId id : f.blocks[b].insts)
+			{
+				auto& i = f.insts[id];
+				switch(i.op)
+				{
+				case Op::LoadField:
+					if(i.type != Type::I32) break;
+					if(i.offset == PIPE_TIME) addToken(s.pt, id);
+					for(int r = 0; r < RINGS; r++)
+						if(i.offset == ringBase[r]) addToken(s.idx[r], id);
+					break;
+				case Op::LoadRef:
+				{
+					if(i.type != Type::I32) break;
+					const auto& base = f.insts[i.a];
+					uint32_t d = 0;
+					if((base.op == Op::FieldRef) && (i.scale == 4))
+						for(int r = 0; r < RINGS; r++)
+							if((base.offset == ringBase[r] + TIMES) && slotOf(r, i.b, d)) times[id] = {s.rel[r][d - 1], shift, generation};
+					break;
+				}
+				case Op::Cmp:
+				{
+					if(i.type != Type::I32) break;
+					if(!times.count(i.a) && !times.count(i.b)) break; //(not a ring time compare)
+					//each operand: a time load or pipeTime + constant, relative to pipeTime now
+					auto rangeOf = [&](ValueId v, RANGE& out) {
+						auto found = times.find(v);
+						if(found != times.end())
+						{
+							if(found->second.generation != generation) return false;
+							out = found->second.range;
+							shiftRange(out, found->second.shift - shift);
+							return true;
+						}
+						int64_t rel = 0;
+						if(!ptRel(v, rel)) return false;
+						out = {rel, rel};
+						return true;
+					};
+					RANGE ra, rb;
+					if(!rangeOf(i.a, ra) || !rangeOf(i.b, rb)) break;
+					//a - b
+					int64_t lo = ((ra.lo == -INF) || (rb.hi == INF)) ? -INF : ra.lo - rb.hi;
+					int64_t hi = ((ra.hi == INF) || (rb.lo == -INF)) ? INF : ra.hi - rb.lo;
+					int answer = -1;
+					auto decide = [&](bool always, bool never) { answer = always ? 1 : (never ? 0 : -1); };
+					switch(i.cond)
+					{
+					case Cond::LE: case Cond::BE: decide(hi <= 0, lo > 0); break;
+					case Cond::LT: case Cond::BL: decide(hi < 0, lo >= 0); break;
+					case Cond::GE: case Cond::AE: decide(lo >= 0, hi < 0); break;
+					case Cond::GT: case Cond::AB: decide(lo > 0, hi <= 0); break;
+					case Cond::EQ: decide((lo == 0) && (hi == 0), (hi < 0) || (lo > 0)); break;
+					case Cond::NE: decide((hi < 0) || (lo > 0), (lo == 0) && (hi == 0)); break;
+					default: break;
+					}
+					if(answer < 0) break;
+					decided++;
+					if(rewrite)
+					{
+						i = CInst();
+						i.op = Op::Const;
+						i.type = Type::I32;
+						i.cst[0] = static_cast<uint32_t>(answer);
+					}
+					break;
+				}
+				case Op::StoreField:
+				{
+					uint32_t size = (i.type == Type::V128) ? 16 : 4;
+					if((i.type == Type::I32) && (i.offset == PIPE_TIME))
+					{
+						int64_t rel = 0;
+						if(!ptRel(i.a, rel))
+						{
+							clearPt();
+							break;
+						}
+						//pipeTime += rel
+						for(auto& t : s.pt) t.second = static_cast<int32_t>(t.second + rel);
+						for(auto& ring : s.rel)
+							for(auto& r : ring) shiftRange(r, -rel);
+						shift += rel;
+						break;
+					}
+					int ring = -1;
+					for(int r = 0; r < RINGS; r++)
+						if((i.type == Type::I32) && (i.offset == ringBase[r])) ring = r;
+					if(ring >= 0)
+					{
+						uint32_t d = 0;
+						if(!slotOf(ring, i.a, d))
+						{
+							clearRing(ring);
+							break;
+						}
+						//index += j (the slot at distance d is the new index)
+						uint32_t j = (FLAG_PIPELINE_SLOTS - d) & (FLAG_PIPELINE_SLOTS - 1);
+						RANGE old[FLAG_PIPELINE_SLOTS];
+						std::copy(std::begin(s.rel[ring]), std::end(s.rel[ring]), old);
+						for(uint32_t e = 0; e < FLAG_PIPELINE_SLOTS; e++) s.rel[ring][(e + j) % FLAG_PIPELINE_SLOTS] = old[e];
+						for(auto& t : s.idx[ring]) t.second = static_cast<int32_t>((t.second + j) & (FLAG_PIPELINE_SLOTS - 1));
+						break;
+					}
+					overwrite(i.offset, static_cast<uint64_t>(i.offset) + size);
+					break;
+				}
+				case Op::StoreRef:
+				case Op::StoreRefMasked:
+				{
+					const CInst* root = &f.insts[i.a];
+					while((root->op == Op::AddRef) && root->a) root = &f.insts[root->a];
+					if(root->op == Op::LoadPtrField) break; //(VU memory)
+					const auto& base = f.insts[i.a];
+					if(base.op != Op::FieldRef)
+					{
+						clearAll();
+						break;
+					}
+					uint32_t scale = (i.op == Op::StoreRef) ? i.scale : 1;
+					uint32_t size = (i.type == Type::V128) ? 16 : 4;
+					uint32_t k = 0;
+					bool handled = false;
+					bool slot = (i.op == Op::StoreRef) && (i.type == Type::I32) && (scale == 4);
+					for(int r = 0; r < RINGS; r++)
+					{
+						uint32_t d = 0;
+						if(slot && (base.offset == ringBase[r] + TIMES))
+						{
+							handled = true;
+							if(!slotOf(r, i.b, d))
+							{
+								clearRing(r);
+								break;
+							}
+							int64_t rel = 0;
+							s.rel[r][d - 1] = ptRel(i.c, rel) ? RANGE{rel, rel} : RANGE();
+							widen(s.rel[r][d - 1]);
+						}
+						else if(slot && (base.offset == ringBase[r] + VALUES))
+						{
+							//(the values are not followed; the index stays within the ring)
+							handled = true;
+							if(!slotOf(r, i.b, d) && !(constOf(i.b, k) && (k < FLAG_PIPELINE_SLOTS)) && (symOf(i.b, 0).kind != 3)) clearAll();
+						}
+					}
+					if(handled) break;
+					k = 0;
+					if(!i.b || constOf(i.b, k))
+						overwrite(base.offset + static_cast<uint64_t>(k) * scale, base.offset + static_cast<uint64_t>(k) * scale + size);
+					else if(base.offset == offsetof(MIPSSTATE, nCOP2VI))
+						overwrite(base.offset, base.offset + sizeof(MIPSSTATE::nCOP2VI)); //(a VI register number)
+					else
+						overwrite(base.offset, 0x100000000ULL);
+					break;
+				}
+				case Op::Call:
+					if(!ContextFreeCall(f, i)) clearAll();
+					break;
+				default:
+					break;
+				}
+			}
+			return s;
+		};
+		std::vector<uint8_t> queued(f.blocks.size(), 0);
+		std::vector<uint32_t> work = {0};
+		queued[0] = 1;
+		uint64_t ignored = 0;
+		while(!work.empty())
+		{
+			uint32_t b = work.back();
+			work.pop_back();
+			queued[b] = 0;
+			if(f.blocks[b].insts.empty()) continue;
+			STATE out = walk(b, false, ignored);
+			const auto& last = f.insts[f.blocks[b].insts.back()];
+			auto push = [&](uint32_t t) {
+				if(merge(t, out) && !queued[t])
+				{
+					queued[t] = 1;
+					work.push_back(t);
+				}
+			};
+			if(last.op == Op::Jmp) push(last.target);
+			if(last.op == Op::CondJmp)
+			{
+				push(last.target);
+				push(last.next);
+			}
+		}
+		uint64_t decided = 0;
+		for(uint32_t b = 0; b < f.blocks.size(); b++)
+			if(in[b].reached && !f.blocks[b].insts.empty()) walk(b, true, decided);
+		g_flagScanCompares += decided;
+	}
+
 	//A member is entered with nPC equal to its start (the program's entry: RunProgram checks; the
 	//others: the stitched dispatch compares nPC with it): nPC stored as that constant first, so the
 	//blocks' nPC-relative branch targets fold. The delayed jump is none at a member's entry (every
@@ -1616,7 +2024,8 @@ namespace
 		key.size = static_cast<uint32_t>(roots);
 		key.hints = CACHE_VERSION | (g_programStickyDead << 8) | (g_programPromote << 9) | (g_programNoQuota << 10) | (g_promoteFields << 11) |
 		            (g_splitSticky << 12) | ((g_scheduleMaxLive & 0xF) << 13) | ((g_programPromoteI32 & 0xF) << 17) | ((g_programPromoteV128 & 0xF) << 21) |
-		            (g_macLiveness << 25) | (g_programKnownMasks << 26) | (g_programMacSink << 27);
+		            (g_macLiveness << 25) | (g_programKnownMasks << 26) | (g_programMacSink << 27) |
+		            (g_programFlagScan << 28);
 		key.hash.nD0 = hash;
 		key.hash.nD1 = 0;
 		return key;
@@ -1744,6 +2153,7 @@ namespace
 		};
 		program.ir = StitchProgram(clones, dynamic, &program.blockMember, &program.memberEntry);
 		KnownProgramFields(program.ir, program.entry & 0x3FFF);
+		if(g_programFlagScan) FoldFlagScans(program.ir);
 		lap(1);
 		//Fields as SSA values across the whole program (calls: stored before, loaded again after)
 		g_promoteAcrossCalls = g_programPromote;
@@ -2489,6 +2899,7 @@ bool VuRec::RunProgram(CVpu& vpu, uint32_t address)
 	if(context.m_State.nPC != (address & 0x3FFF)) return false; //(KnownEntryPc)
 	if(context.m_State.nDelayedJumpAddr != MIPS_INVALID_PC) return false;
 	if(context.m_State.savedNextBlockIntRegIdx != 0) return false; //(KnownProgramFields)
+	if(g_programFlagScan && (context.m_State.pipeTime >= 0x40000000)) return false; //(FoldFlagScans)
 	PROGRAM* program = Find(context, address);
 	if(!program)
 	{
@@ -2534,6 +2945,7 @@ std::string VuRec::ProgramSummary()
 	    << s.compileMs << " ms; " << s.pendingRuns << " starts while being made, " << s.discarded << " made for changed code\n";
 	if(g_programKnownMasks) out << "  known masks: " << g_knownBranchesFolded.load() << " branches made jumps, " << g_knownStoresRemoved.load() << " stores of what a field held removed\n";
 	if(g_programMacSink) out << "  MAC flag work moved to exits: " << g_macSinkStores.load() << " stores, " << g_macSinkDeadExits.load() << " exits without it, " << g_macSinkLiveExits.load() << " with it\n";
+	if(g_programFlagScan) out << "  flag ring scans: " << g_flagScanCompares.load() << " slot time compares decided\n";
 	out << "  persistent cache: " << s.cacheHits << " programs loaded, " << s.cacheStale << " stale, " << s.cacheStored << " stored, " << s.cacheUncacheable
 	    << " not storable (a pointer it cannot relocate)\n";
 	out << "  compile ms: members " << s.phaseMs[0] << ", stitch " << s.phaseMs[1] << ", optimize " << s.phaseMs[2] << ", schedule " << s.phaseMs[3]

@@ -224,7 +224,19 @@ verify against the JIT, off by default).
   change. The emulation thread is about 94% busy in every run and is the limit; about 50 ms/s of
   it is still waiting on the VU1 worker (VIFlock).
 
-Next: flag ring reads across members (the 8-slot MAC scan of member 13B0, 6.7% of program
-1408, is entered from 5 exits whose last entries are the same relative to the index and
-pipeTime: fold it to one slot load), the remaining field stores (stfield), and the kicks. Clip
-flag work stays: clip readers follow the skinning loop.
+- **Flag ring scans across blocks (`vuaot_flag_scan`, off until a Vita A/B; host
+  `--vuaot-flag-scan`).** A flag read checks all 8 slots of its ring (time <= pipeTime +
+  relative; the newest ready slot wins). `FoldFlagScans` follows, through the stitched program,
+  each slot's time minus pipeTime as a range, by distance below the ring's index. SSA loads of
+  pipeTime and of the index are "tokens" with how far the field has moved since, so queue work in
+  one member (stores of pipeTime + c at index + k) and a scan in the next relate. Joins keep the
+  hull of the ranges; ranges past +-256 become unbounded. A time compare whose answer is the same
+  for the whole range becomes a constant; the optimizer folds the selects and drops the loads.
+  Exact while pipeTime stays below 2^31 - 512 in a run: RunProgram checks it is below 2^30 at the
+  entry (BeginProgramContext sets 0). Member 13B0's MAC scan (115 ARM, 6.9% of program 1408)
+  becomes one slot load (values[(index + 4) & 7]); the clip scans of members 1418-1460 go from 92
+  to 20 ARM. PC, default program setup, 150 frames: **20.87 -> 19.77 ARM instructions per VU
+  cycle** (-5.3%), 5,880 compares decided, 0 mismatches in 38,897 runs; 600 frames: 20.96 ->
+  19.59, 0 mismatches in 615,986 runs. Not measured on the Vita yet (offline).
+
+Next: the remaining field stores (stfield) and the kicks.

@@ -34,6 +34,9 @@ namespace VuRec
 	//MAC results a member leaves queued for the code after it: the queue work moves to the exits
 	//whose next code may read them (none at the others)
 	extern bool g_programMacSink;
+	//Flag ring slot times followed across blocks and members (time minus pipeTime by distance
+	//below the index): the 8-slot scans of a flag read fold where the answer is known (FoldFlagScans)
+	extern bool g_programFlagScan;
 	//Programs made on a thread of their own (the JIT runs them until they are ready; a relearnt
 	//one runs as it was)
 	extern bool g_programBackground;
