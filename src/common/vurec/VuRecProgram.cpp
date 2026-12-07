@@ -62,6 +62,7 @@ bool VuRec::g_programNoQuota = true;
 bool VuRec::g_programKnownMasks = true;
 bool VuRec::g_programMacSink = true;
 bool VuRec::g_programFlagScan = false;
+bool VuRec::g_programSinkJumps = false;
 bool VuRec::g_programBackground = false;
 uint32_t VuRec::g_programRebuilds = ~0U;
 std::function<void()> VuRec::g_programWorkerStart;
@@ -2025,7 +2026,7 @@ namespace
 		key.hints = CACHE_VERSION | (g_programStickyDead << 8) | (g_programPromote << 9) | (g_programNoQuota << 10) | (g_promoteFields << 11) |
 		            (g_splitSticky << 12) | ((g_scheduleMaxLive & 0xF) << 13) | ((g_programPromoteI32 & 0xF) << 17) | ((g_programPromoteV128 & 0xF) << 21) |
 		            (g_macLiveness << 25) | (g_programKnownMasks << 26) | (g_programMacSink << 27) |
-		            (g_programFlagScan << 28);
+		            (g_programFlagScan << 28) | (g_programSinkJumps << 29);
 		key.hash.nD0 = hash;
 		key.hash.nD1 = 0;
 		return key;
@@ -2161,6 +2162,7 @@ namespace
 		g_promoteMaxI32 = g_programPromoteI32;
 		g_promoteMaxV128 = g_programPromoteV128;
 		g_contextFreeCall = ContextFreeCall;
+		g_sinkThroughJumps = g_programSinkJumps;
 		if(!g_programProgress.empty())
 		{
 			g_markEntry = program.entry;
@@ -2176,6 +2178,7 @@ namespace
 					std::fclose(file);
 				}
 		g_contextFreeCall = nullptr;
+		g_sinkThroughJumps = false;
 		g_promoteAcrossCalls = false;
 		g_promoteStraight = false;
 		g_promoteMaxI32 = 0;

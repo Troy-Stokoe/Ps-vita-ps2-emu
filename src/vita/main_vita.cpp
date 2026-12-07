@@ -774,6 +774,7 @@ namespace
 		else if(key == "vurec_mac_liveness") VuRec::g_macLiveness = value != 0; //VuRec: MAC flag updates nothing reads skipped (on)
 		else if(key == "vuaot_known_masks") VuRec::g_programKnownMasks = value != 0; //vuaot: stall checks folded where the pending write masks are known (on)
 		else if(key == "vuaot_mac_sink") VuRec::g_programMacSink = value != 0; //vuaot: MAC queue work a member leaves only at exits whose next code may read it (on)
+		else if(key == "vuaot_sink_jumps") VuRec::g_programSinkJumps = value != 0; //vuaot: stores before a quota check block sunk onto its exit (off)
 		else if(key == "vuaot_flag_scan") VuRec::g_programFlagScan = value != 0; //vuaot: flag ring scans folded across blocks (off)
 		else if(key == "vurec_sticky_segments") VuRec::g_stickySegments = value != 0; //VuRec: sticky flags in groups ending at status readers (on)
 		else if(key == "vurec_sticky_dead") VuRec::g_stickyDead = value != 0; //VuRec: no sticky flags while no status reader is loaded (off)

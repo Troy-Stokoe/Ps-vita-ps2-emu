@@ -1843,9 +1843,13 @@ namespace
 		bool SinkStores(OPT_STATS& stats)
 		{
 			size_t count = m_f.blocks.size();
-			std::vector<uint32_t> preds(count, 0);
-			for(const auto& block : m_f.blocks)
-				for(uint32_t t : Successors(block)) preds[t]++;
+			std::vector<uint32_t> preds(count, 0), predOf(count, ~0U);
+			for(uint32_t b = 0; b < count; b++)
+				for(uint32_t t : Successors(m_f.blocks[b]))
+				{
+					preds[t]++;
+					predOf[t] = b; //(the only one, where preds[t] is 1)
+				}
 			//Exit paths: blocks from which every path leaves without coming back (no cycles)
 			std::vector<uint8_t> exitOnly(count, 0);
 			auto order = ReversePostOrder();
@@ -1885,9 +1889,24 @@ namespace
 					auto read = [&](uint32_t offset, uint32_t size) {
 						for(uint32_t w = offset; w < offset + size; w += 4) sinkable.erase(w);
 					};
-					for(size_t n = block.insts.size(); n-- > 0 && !sinkable.empty();)
+					//This block, then (g_sinkThroughJumps) the blocks before it that only jump into the
+					//next one scanned, each its only way in: one straight line ending in the branch
+					std::vector<uint32_t> line = {b};
+					if(g_sinkThroughJumps)
+						for(;;)
+						{
+							uint32_t next = line.back();
+							if((preds[next] != 1) || (line.size() >= 8)) break;
+							uint32_t p = predOf[next];
+							if((p == ~0U) || m_f.blocks[p].insts.empty() || (m_f.insts[m_f.blocks[p].insts.back()].op != Op::Jmp)) break;
+							if(std::find(line.begin(), line.end(), p) != line.end()) break;
+							line.push_back(p);
+						}
+					for(size_t l = 0; (l < line.size()) && !sinkable.empty(); l++)
+					for(size_t n = m_f.blocks[line[l]].insts.size(); n-- > 0 && !sinkable.empty();)
 					{
-						ValueId id = block.insts[n];
+						auto& scan = m_f.blocks[line[l]];
+						ValueId id = scan.insts[n];
 						const auto& inst = m_f.insts[id];
 						switch(inst.op)
 						{
@@ -1899,7 +1918,7 @@ namespace
 							if(all)
 							{
 								sunk.push_back(id);
-								block.insts.erase(block.insts.begin() + n);
+								scan.insts.erase(scan.insts.begin() + n);
 							}
 							else
 							{
@@ -2126,6 +2145,7 @@ thread_local bool (*VuRec::g_contextFreeCall)(const CFunction&, const CInst&) = 
 thread_local uint32_t VuRec::g_promoteMaxI32 = 0;
 thread_local uint32_t VuRec::g_promoteMaxV128 = 0;
 bool VuRec::g_splitSticky = false;
+thread_local bool VuRec::g_sinkThroughJumps = false;
 
 std::string VuRec::CheckSsa(const CFunction& f)
 {

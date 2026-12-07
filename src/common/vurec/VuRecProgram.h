@@ -37,6 +37,8 @@ namespace VuRec
 	//Flag ring slot times followed across blocks and members (time minus pipeTime by distance
 	//below the index): the 8-slot scans of a flag read fold where the answer is known (FoldFlagScans)
 	extern bool g_programFlagScan;
+	//Stores before a quota check block moved onto its exit (SinkStores through jumps)
+	extern bool g_programSinkJumps;
 	//Programs made on a thread of their own (the JIT runs them until they are ready; a relearnt
 	//one runs as it was)
 	extern bool g_programBackground;

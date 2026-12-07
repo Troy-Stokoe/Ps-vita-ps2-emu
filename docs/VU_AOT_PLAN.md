@@ -239,4 +239,22 @@ verify against the JIT, off by default).
   cycle** (-5.3%), 5,880 compares decided, 0 mismatches in 38,897 runs; 600 frames: 20.96 ->
   19.59, 0 mismatches in 615,986 runs. Not measured on the Vita yet (offline).
 
+- **Stores sunk through jumps onto the quota exits (off: Vita `vuaot_sink_jumps`, host
+  `--vuaot-sink-jumps`).** SinkStores moves stores that are dead on a branch's hot way onto its
+  exit path, but only from the block ending in that branch. In a stitched program the quota check
+  is a block of its own (`ldfield [8]; condjmp -> exit`) and the stores (cycleQuota, pipeTime, the
+  registers) are in the block that jumps to it. With `g_sinkThroughJumps` (set only around the
+  program's Optimize) the scan carries on backwards through blocks that end in a jump into the
+  next one scanned and are its only way in (up to 8). PC, default program setup with the flag
+  scan, 150 frames: **19.77 -> 19.34 ARM instructions per VU cycle** (-2.2%), 0 mismatches in
+  38,897 runs; st cycleQuota 0.16 -> 0.09, st pipeTime 0.12 -> 0.08. 600 frames: 19.59 ->
+  19.16 with the flag scan, 20.96 -> 20.33 without it (-3.0%), 0 mismatches in 615,986 runs each.
+- Tried and dropped: copying the delay slot chain after a join for the way that stored a
+  known branch target, so the reload of nDelayedJumpAddr and its branch fold. Every chain that
+  passed the other checks (2,551 in 150 frames of builds) defines values used after it, so a copy needs phis at
+  every merge, in the hot program with vector values (phi moves through the stack), for at most
+  the load (0.08 ARM per VU cycle) and a branch.
+- Not dead: the pipeFmacWrite "clear writes" (a zero vector per instruction slot). The block's
+  end writes only the nonzero mask lanes, so the clears are what zero the rest.
+
 Next: the remaining field stores (stfield) and the kicks.

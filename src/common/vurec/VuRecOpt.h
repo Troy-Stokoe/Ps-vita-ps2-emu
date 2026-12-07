@@ -46,6 +46,9 @@ namespace VuRec
 	//At most this many I32 / V128 fields promoted, the most used (0, 0: no limit)
 	extern thread_local uint32_t g_promoteMaxI32;
 	extern thread_local uint32_t g_promoteMaxV128;
+	//SinkStores also takes stores from the blocks before the exit branch's block, back through
+	//single-way jumps into blocks with no other way in (VU program mode: the quota check is its own block)
+	extern thread_local bool g_sinkThroughJumps;
 	extern bool g_splitSticky;   //sticky accumulation as two OR chains (off: more registers alive, slower on the Vita)
 	//Each use after its definition (dominated by it; phi arguments: at their predecessor's end):
 	//"" when so, else what is not

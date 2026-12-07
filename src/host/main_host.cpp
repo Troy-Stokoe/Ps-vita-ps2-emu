@@ -419,6 +419,7 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--vuaot-quota")) VuRec::g_programNoQuota = false; //vuaot: members keep their quota exits
 		else if(!std::strcmp(argv[i], "--vuaot-no-known-masks")) VuRec::g_programKnownMasks = false; //vuaot: stall checks kept where the pending write masks are known
 		else if(!std::strcmp(argv[i], "--vuaot-no-mac-sink")) VuRec::g_programMacSink = false; //vuaot: MAC queue work a member leaves at every exit
+		else if(!std::strcmp(argv[i], "--vuaot-sink-jumps")) VuRec::g_programSinkJumps = true; //vuaot: stores before a quota check block sunk onto its exit
 		else if(!std::strcmp(argv[i], "--vuaot-flag-scan")) VuRec::g_programFlagScan = true; //vuaot: flag ring scans folded across blocks (FoldFlagScans)
 		else if(!std::strcmp(argv[i], "--vuaot-no-sticky-dead")) VuRec::g_programStickyDead = false; //vuaot: sticky flag work kept even with no status reader in micro memory
 		else if(!std::strcmp(argv[i], "--vuaot-no-promote")) VuRec::g_programPromote = false; //vuaot: fields not promoted across calls / in programs without loops
