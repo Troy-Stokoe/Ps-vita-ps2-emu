@@ -437,6 +437,8 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--vu-split")) CVpu::g_splitPrograms = true; //VU1 programs on their own thread, VIF1 going on meanwhile
 		else if(!std::strcmp(argv[i], "--direct-ring-ref")) CVpu::g_directRingRef = true; //threaded VU1: DIRECT packets stay in the VIF1 ring (no copy; the default)
 		else if(!std::strcmp(argv[i], "--no-direct-ring-ref")) CVpu::g_directRingRef = false;
+		else if(!std::strcmp(argv[i], "--kick-preparse")) CGIF::g_kickPreparse = true; //threaded VU1: XGKICK packets parsed into GS writes on the worker
+		else if(!std::strcmp(argv[i], "--spu-steal-writes")) CPS2VM::g_spuStealWrites = true; //threaded SPU: a register read applies the queued writes itself
 		else if(!std::strcmp(argv[i], "--vu1-idle-wait")) Ee::CSubSystem::g_idleVu1Wait = true; //the EE idle: wait for the VU1 worker instead of running emulated time on
 		else if(!std::strcmp(argv[i], "--vif-zero-copy")) CVpu::g_vifZeroCopy = true; //VIF1 DMA data from EE RAM read in place by the VU1 thread
 		else if(!std::strcmp(argv[i], "--vif-dbf-predict") && (i + 1 < argc)) CVif::g_vifDbfPredict = std::atoi(argv[++i]); //VIF1_STAT from the queued commands (1), or checked against the waited value (2)
@@ -878,6 +880,8 @@ int main(int argc, char** argv)
 			std::printf("image data to the GS: %.1f MB by reference, %.1f MB copied\n", CGSHandler::g_imageNoCopyBytes / 1048576.0, CGSHandler::g_imageCopyBytes / 1048576.0);
 			std::printf("relay: %llu kicks (%.1f MB), %llu DIRECT (%.1f MB), %llu replaced; %llu register writes\n",(unsigned long long)a.kicks.load(), a.kickBytes.load() / 1048576.0,
 			            (unsigned long long)a.directs.load(), a.directBytes.load() / 1048576.0, (unsigned long long)a.customs.load(), (unsigned long long)CGSHandler::g_writeBufferTotal);
+			std::printf("kicks parsed on the worker: %llu\n", (unsigned long long)CVpu::g_kicksPreparsed.load());
+			std::printf("SPU reads that waited: mixer in a block %llu, writes queued %llu, blocks over the lag %llu; writes applied by the reader %llu\n", (unsigned long long)CPS2VM::g_spuReadWaitReasons[0], (unsigned long long)CPS2VM::g_spuReadWaitReasons[1], (unsigned long long)CPS2VM::g_spuReadWaitReasons[2], (unsigned long long)CPS2VM::g_spuWritesStolen);
 			std::printf("VU0 macro FMAC instructions compiled without their MAC update: %llu\n", (unsigned long long)CCOP_VU::g_macroFlagsSkipped);
 			if(CVif::g_unpackStats)
 			{

@@ -628,6 +628,8 @@ namespace
 		else if(key == "gpu_world_runs") CGSH_Hardware::g_retainedRunsOn = value != 0; //W2 (on)
 		else if(key == "gpu_world_merge") CGSH_Hardware::g_retainedMerge = value != 0; //consecutive retained batches with the same uniforms as one draw (on)
 		else if(key == "direct_ring_ref") CVpu::g_directRingRef = value != 0; //threaded VU1: DIRECT packets stay in the VIF1 ring, the GS keeps its image data there (on)
+		else if(key == "kick_preparse") CGIF::g_kickPreparse = value != 0; //threaded VU1: XGKICK packets parsed into GS writes on the worker, the relay appends them
+		else if(key == "spu_steal_writes") CPS2VM::g_spuStealWrites = value != 0; //threaded SPU: a register read applies the queued writes itself instead of waiting for the mixer thread
 		else if(key == "vu1_idle_wait") Ee::CSubSystem::g_idleVu1Wait = value != 0; //threaded VU1: the EE idle waits for the worker instead of running emulated time on (off)
 		else if(key == "import_call_cache") CIopBios::g_importCallCache = value != 0; //IOP module calls found by stub address, not by scan and name lookup (exact)
 		else if(key == "direct_exits") CBasicBlock::g_directExits = value != 0; //linked JIT block exits as a direct b instead of ldr pc and a literal (exact; on)

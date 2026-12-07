@@ -808,3 +808,28 @@ RE4 gameplay on the Vita, `gp.sh` 100 s runs, two rounds each, game fps:
 
 The emulation thread is not what limits RE4 now: the VU1 worker is (its RE4 paths `Re4Skin`
 and `Re4Vu1Hle`). Next: VU1 programs translated ahead of time for any game (plan to come).
+
+## 7 Dec 2026: XGKICK packets parsed on the worker, SPU reads that apply queued writes (both off)
+
+Where the emulation thread goes now (Vita, RE4 gameplay, ms per second, after 50 s): default
+(`Re4Skin`): EE 440, VIFcopy 105, IOP 65 (+ kernel 40, io 18), VIFqueue 54, relayDirect 52,
+relayWorld 35, VIFlock 9-18, VU1relay 13-15, SPUread 13. With `re4_skin=0` (skinning through VuRec,
+the general path) the XGKICK relay is large: VU1relay 82-87, VIFlock 52-56.
+
+- **`kick_preparse` (Vita, host `--kick-preparse`):** the VU1 worker parses each XGKICK packet
+  (PACKED/REGLIST, no IMAGE or SIGNAL) into GS register writes (`CGIF::Preparse`); the relay
+  appends them and leaves the GIF as its own parse would (`CGIF::SubmitPreparsed`). PC, threaded
+  VU1: all 642,097 kicks preparsed, screenshots identical to two runs without it. Vita,
+  `re4_skin=0`, two pairs: VU1relay 82-87 -> 65-68 ms/s, but the worker's kick time rises by
+  about 50 ms/s and the emulation thread waits for it instead (VIFlock 52-56 -> 69-88); game
+  frames 450/470 against 464/470. Default config: 527/524 against 533/527 (little relay to cut).
+  **Off.** Parsing costs the worker more than it saves the relay, and the worker is the limit
+  whenever the emulation thread gets faster.
+- **SPU reads (SPUread):** on the PC (`--mtspu`, new count) 815 of about 1,050 waits are for
+  queued register writes, 270 for a block being mixed. `spu_steal_writes` (host
+  `--spu-steal-writes`): the reader applies the writes at the queue's front itself under the
+  lock, as the worker would next (PC screenshots identical; 3,043 writes applied by readers).
+  Vita: SPUread 9-11 -> 6-7 ms/s, within the run above (no fps change). **Off;** small.
+- VU1 programs (`docs/VU_AOT_PLAN.md`): only the pipeline timing fields promoted across the
+  program: 24.23 ARM instructions per VU cycle against 24.21 (0 mismatches). The stores it saves
+  come back as phi moves.

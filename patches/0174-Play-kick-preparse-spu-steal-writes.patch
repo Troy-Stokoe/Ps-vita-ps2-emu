@@ -1,0 +1,280 @@
+diff --git a/Source/ee/GIF.h b/Source/ee/GIF.h
+--- a/Source/ee/GIF.h
++++ b/Source/ee/GIF.h
+@@ -73,6 +73,23 @@
+ 	void LoadState(Framework::CZipArchiveReader&);
+ 	void SaveState(Framework::CZipArchiveWriter&);
+ 
++	//PATH1 packets parsed on the VU1 worker (kick_preparse): the GS writes of a whole packet (tags up
++	//to EOP) as an idle GIF makes them, and the state its own parse leaves
++	struct PREPARSED
++	{
++		std::vector<CGSHandler::RegisterWrite> writes;
++		uint64 regList = 0;
++		uint32 qtemp = 0;
++		uint8 cmd = 0;
++		uint8 regs = 0;
++		bool special = false; //FINISH or LABEL among the writes
++	};
++	//false: the packet needs the GIF's own parse (IMAGE data, SIGNAL, reserved descriptors, no EOP)
++	static bool Preparse(const uint8* memory, uint32 memoryMask, uint32 address, uint32 size, PREPARSED&);
++	//What ProcessSinglePacket does with the packet; the GIF must be idle (no active path)
++	void SubmitPreparsed(const PREPARSED&, const CGsPacketMetadata&);
++	static inline bool g_kickPreparse = false;
++
+ private:
+ 	enum
+ 	{
+diff --git a/Source/ee/GIF.cpp b/Source/ee/GIF.cpp
+--- a/Source/ee/GIF.cpp
++++ b/Source/ee/GIF.cpp
+@@ -559,6 +559,131 @@
+ 	return address - start;
+ }
+ 
++bool CGIF::Preparse(const uint8* memory, uint32 memoryMask, uint32 address, uint32 size, PREPARSED& out)
++{
++	//The same writes as ProcessSinglePacket from an idle GIF (PRE's PRIM, then PACKED as ProcessPacked
++	//and REGLIST as ProcessRegList), qwords read with the memory's wrap
++	auto& writes = out.writes;
++	writes.clear();
++	writes.reserve(size / 0x10);
++	out.special = false;
++	uint32 offset = 0;
++	while(offset < size)
++	{
++		TAG tag;
++		memcpy(&tag, memory + ((address + offset) & memoryMask), sizeof(TAG));
++		offset += 0x10;
++		uint32 loops = tag.loops;
++		uint32 regs = tag.nreg ? tag.nreg : 0x10;
++		out.cmd = static_cast<uint8>(tag.cmd);
++		out.regs = static_cast<uint8>(regs);
++		out.regList = tag.regs;
++		uint32 qtemp = QTEMP_INIT;
++		if(tag.cmd >= 2) return false; //IMAGE
++		if(tag.pre && (tag.cmd != 1)) writes.emplace_back(GS_REG_PRIM, static_cast<uint64>(tag.prim));
++		if(tag.cmd == 0)
++		{
++			uint8 descs[16];
++			for(uint32 i = 0; i < 16; i++) descs[i] = static_cast<uint8>((tag.regs >> (i * 4)) & 0x0F);
++			for(uint32 loop = 0; loop < loops; loop++)
++				for(uint32 r = 0; r < regs; r++)
++				{
++					if(offset >= size) return false;
++					uint32 v[4];
++					memcpy(v, memory + ((address + offset) & memoryMask), 0x10);
++					offset += 0x10;
++					uint64 d0 = static_cast<uint64>(v[0]) | (static_cast<uint64>(v[1]) << 32);
++					uint64 d1 = static_cast<uint64>(v[2]) | (static_cast<uint64>(v[3]) << 32);
++					switch(descs[r])
++					{
++					case 0x00: writes.emplace_back(GS_REG_PRIM, v[0]); break;
++					case 0x01: writes.emplace_back(GS_REG_RGBAQ, (v[0] & 0xFF) | ((v[1] & 0xFF) << 8) | ((v[2] & 0xFF) << 16) | (static_cast<uint64>(v[3] & 0xFF) << 24) | (static_cast<uint64>(qtemp) << 32)); break;
++					case 0x02: qtemp = v[2]; writes.emplace_back(GS_REG_ST, d0); break;
++					case 0x03: writes.emplace_back(GS_REG_UV, (v[0] & 0x7FFF) | ((v[1] & 0x7FFF) << 16)); break;
++					case 0x04:
++					{
++						uint64 temp = (v[0] & 0xFFFF) | ((v[1] & 0xFFFF) << 16);
++						temp |= static_cast<uint64>(v[2] & 0x0FFFFFF0) << 28;
++						temp |= static_cast<uint64>(v[3] & 0x00000FF0) << 52;
++						writes.emplace_back((v[3] & 0x8000) ? GS_REG_XYZF3 : GS_REG_XYZF2, temp);
++						break;
++					}
++					case 0x05:
++					{
++						uint64 temp = (v[0] & 0xFFFF) | ((v[1] & 0xFFFF) << 16);
++						temp |= static_cast<uint64>(v[2]) << 32;
++						writes.emplace_back((v[3] & 0x8000) ? GS_REG_XYZ3 : GS_REG_XYZ2, temp);
++						break;
++					}
++					case 0x06: writes.emplace_back(GS_REG_TEX0_1, d0); break;
++					case 0x07: writes.emplace_back(GS_REG_TEX0_2, d0); break;
++					case 0x08: writes.emplace_back(GS_REG_CLAMP_1, d0); break;
++					case 0x09: writes.emplace_back(GS_REG_CLAMP_2, d0); break;
++					case 0x0A: writes.emplace_back(GS_REG_FOG, (d1 >> 36) << 56); break;
++					case 0x0D: writes.emplace_back(GS_REG_XYZ3, d0); break;
++					case 0x0E:
++					{
++						uint8 reg = static_cast<uint8>(d1);
++						if(reg == GS_REG_SIGNAL) return false;
++						if((reg == GS_REG_FINISH) || (reg == GS_REG_LABEL)) out.special = true;
++						writes.emplace_back(reg, d0);
++						break;
++					}
++					case 0x0F: break;
++					default: return false; //0x0B, 0x0C
++					}
++				}
++		}
++		else
++		{
++			uint32 bytes = 0;
++			for(uint32 loop = 0; loop < loops; loop++)
++				for(uint32 r = 0; r < regs; r++)
++				{
++					uint32 regDesc = static_cast<uint32>((tag.regs >> (r * 4)) & 0x0F);
++					if(offset + bytes + 8 > size) return false;
++					uint64 value;
++					memcpy(&value, memory + ((address + offset + bytes) & memoryMask), 8);
++					bytes += 8;
++					if(regDesc == 0x0F) continue;
++					writes.emplace_back(static_cast<uint8>(regDesc), value);
++				}
++			offset += (bytes + 0xF) & ~0xFu;
++		}
++		out.qtemp = qtemp;
++		if(tag.eop) return offset == size;
++	}
++	return false;
++}
++
++void CGIF::SubmitPreparsed(const PREPARSED& packet, const CGsPacketMetadata& packetMetadata)
++{
++	assert(m_activePath == 0);
++	m_signalState = SIGNAL_STATE_NONE;
++	uint32 room = 0;
++	CGSHandler::RegisterWrite* out = m_gs->GetWriteCursor(room);
++	uint32 count = static_cast<uint32>(packet.writes.size());
++	if(count <= room)
++	{
++		memcpy(out, packet.writes.data(), count * sizeof(CGSHandler::RegisterWrite));
++		m_gs->CommitWrites(count);
++	}
++	else
++	{
++		for(const auto& write : packet.writes) m_gs->WriteRegister(write);
++	}
++	//As the parse leaves it: the last tag's fields, its loops done, EOP seen and cleared
++	m_loops = 0;
++	m_cmd = packet.cmd;
++	m_regs = packet.regs;
++	m_regsTemp = packet.regs;
++	m_regList = packet.regList;
++	m_qtemp = packet.qtemp;
++	m_eop = false;
++	if((packetMetadata.pathIndex != 3) && (m_fifoIndex != 0)) DrainFifo();
++	m_gs->ProcessWriteBuffer(&packetMetadata);
++}
++
+ uint32 CGIF::ProcessMultiplePackets(const uint8* memory, uint32 memorySize, uint32 address, uint32 end, const CGsPacketMetadata& packetMetadata)
+ {
+ 	//This will attempt to process everything from [address, end[ even if it contains multiple GIF packets
+diff --git a/Source/ee/Vpu.h b/Source/ee/Vpu.h
+--- a/Source/ee/Vpu.h
++++ b/Source/ee/Vpu.h
+@@ -14,6 +14,7 @@
+ #include "../MIPS.h"
+ #include "../Profiler.h"
+ #include "Convertible.h"
++#include "GIF.h"
+ #include "zip/ZipArchiveWriter.h"
+ #include "zip/ZipArchiveReader.h"
+ 
+@@ -301,6 +302,7 @@
+ 	//"repeats" when the same bytes were relayed in the last REUSE_WINDOW vblanks.
+ 	//[0] XGKICK packets, [1] VIF1 DIRECT transfers; counts and bytes, all and repeated
+ 	static inline bool g_reuseScan = false;
++	static inline std::atomic<uint64> g_kicksPreparsed = 0; //kick_preparse: XGKICK packets parsed on the worker
+ 	static inline uint64 g_reuse[2][4] = {};
+ 	//DIRECT by the first GIF tag's mode (0 PACKED, 1 REGLIST, 2/3 IMAGE): bytes, repeated bytes
+ 	static inline uint64 g_reuseDirectMode[4][2] = {};
+@@ -541,6 +543,7 @@
+ 		uint32 ringEntry = 0;
+ 		uint8 path = 1;               //2: VIF1 DIRECT data (asynchronous VIF1)
+ 		int8 mask = -1;               //0 or 1: MSKPATH3 (asynchronous VIF1)
++		std::unique_ptr<CGIF::PREPARSED> preparsed; //kick_preparse: an XGKICK's packet as GS writes (no packet bytes)
+ 	};
+ 	std::deque<PENDING_KICK> m_pendingKicks;
+ 	static constexpr uint32 DIRECT_POOL_SIZE = 2048;
+diff --git a/Source/ee/Vpu.cpp b/Source/ee/Vpu.cpp
+--- a/Source/ee/Vpu.cpp
++++ b/Source/ee/Vpu.cpp
+@@ -1131,6 +1131,13 @@
+ 			m_pendingKicks.pop_front();
+ 			continue;
+ 		}
++		if(kick->preparsed)
++		{
++			if(activePath != 0) return; //(not after a whole packet: cannot be)
++			m_gif.SubmitPreparsed(*kick->preparsed, metadata);
++			std::lock_guard<std::mutex> lock(m_kickMutex);
++			m_pendingKicks.pop_front();
++			continue;
+ 		}
+ 		auto* packet = &kick->packet;
+ 		if(g_reuseScan && (m_kickOffset == 0)) NoteReuse(0, packet->data(), static_cast<uint32>(packet->size()));
+@@ -1259,6 +1266,21 @@
+ 	}
+ 	size = std::min(size, m_vuMemSize);
+ 
++	if(CGIF::g_kickPreparse && !g_reuseScan)
++	{
++		//Parsed here into the GS writes the EE thread's relay would make (most packets: no IMAGE data or SIGNAL)
++		auto preparsed = std::make_unique<CGIF::PREPARSED>();
++		if(CGIF::Preparse(m_vuMem, memoryMask, address & memoryMask, size, *preparsed))
++		{
++			std::lock_guard<std::mutex> lock(m_kickMutex);
++			PENDING_KICK kick;
++			g_asyncStats.kicks.fetch_add(1, std::memory_order_relaxed);
++			g_asyncStats.kickBytes.fetch_add(size, std::memory_order_relaxed);
++			g_kicksPreparsed.fetch_add(1, std::memory_order_relaxed);
++			kick.preparsed = std::move(preparsed);
++			m_pendingKicks.push_back(std::move(kick));
++			m_hasPendingKicks = true;
++			return;
+ 		}
+ 	}
+ 
+diff --git a/Source/PS2VM.h b/Source/PS2VM.h
+--- a/Source/PS2VM.h
++++ b/Source/PS2VM.h
+@@ -282,5 +282,10 @@
+ 	std::atomic<uint32> m_spuReadAccesses = 0;
+ 	//Register reads may happen while this many audio blocks (~1ms each) are still queued
+ 	static constexpr unsigned int SPU_READ_MAX_LAG = 8;
++public:
++	static inline bool g_spuStealWrites = false; //SPU reads apply the queued register writes themselves (spu_steal_writes)
++	static inline uint64 g_spuWritesStolen = 0;
++	static inline uint64 g_spuReadWaitReasons[3] = {}; //SPU reads that waited: mixer in a block, writes queued, blocks over the lag
++private:
+ 
+ 	CScreenPositionListener* m_gunListener = nullptr;
+diff --git a/Source/PS2VM.cpp b/Source/PS2VM.cpp
+--- a/Source/PS2VM.cpp
++++ b/Source/PS2VM.cpp
+@@ -930,11 +930,31 @@
+ 	auto ready = [this]() { return !m_spuRendering && (m_spuPendingWrites == 0) && (m_spuPendingRenders <= SPU_READ_MAX_LAG); };
+ 	if(!ready())
+ 	{
++		//Why (diagnostics): the mixer in a block, register writes queued, too many blocks queued
++		if(m_spuRendering) g_spuReadWaitReasons[0]++;
++		if(m_spuPendingWrites != 0) g_spuReadWaitReasons[1]++;
++		if(m_spuPendingRenders > SPU_READ_MAX_LAG) g_spuReadWaitReasons[2]++;
+ 		m_spuReadAccesses++;
+-		m_spuIdleWaiters++;
+ 		EmuProfile::WAIT_TIMER waitTimer(EmuProfile::g_spuWaitUs);
+-		m_spuIdleCondition.wait(lock, ready);
+-		m_spuIdleWaiters--;
++		//spu_steal_writes: register writes at the queue's front are applied here, as the worker would
++		//apply them next (the lock keeps it from starting anything meanwhile); the reader only waits
++		//for audio blocks
++		auto writeFirst = [this]() { return !m_spuRendering && !m_spuWork.empty() && (m_spuWork.front().kind != SPU_WORK_RENDER); };
++		while(!ready())
++		{
++			if(g_spuStealWrites && writeFirst())
++			{
++				auto work = m_spuWork.front();
++				m_spuWork.pop_front();
++				m_iop->ApplySpuWrite(work.address, work.value, work.kind == SPU_WORK_WRITE_SPU2);
++				m_spuPendingWrites--;
++				g_spuWritesStolen++;
++				continue;
++			}
++			m_spuIdleWaiters++;
++			m_spuIdleCondition.wait(lock, [&]() { return ready() || (g_spuStealWrites && writeFirst()); });
++			m_spuIdleWaiters--;
++		}
+ 	}
+ 	//The worker can't start the next item while the lock is held
+ 	access();

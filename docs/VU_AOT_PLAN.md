@@ -171,5 +171,11 @@ verify against the JIT, off by default).
   2.3 of 24), the pipeline (`pipeFmacWrite`, `pipeTime`) simulated at translation time instead
   of stored, and the kicks (12 against 9 ms: XGKICK as a port call).
 
+- **Timing fields alone promoted** (pipeFmacWrite and pipeTime, `VUREC_PROMOTE_LO=1744
+  VUREC_PROMOTE_HI=1796 --vuaot-promote 0 0`): 24.23 ARM instructions a VU cycle against 24.21,
+  0 mismatches. Field stores fall (4.20 -> 4.06) but phi moves come back (jmp 0.28). Static timing
+  needs more than promotion: a pass that proves two values at a join differ by a constant on every
+  incoming edge (pipeline write time minus pipeTime), so the stall compares and selects fold.
+
 Next: measure per program on the Vita (ARM per VU cycle, kicks), then static timing and
 program-level flag liveness (stage 2's passes) before more A/B.
