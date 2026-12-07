@@ -21,6 +21,9 @@ namespace VuRec
 	//program's end: the state stays for the next one) or a long path: may be read.
 	//ranges: the micro code the answer depends on
 	bool MacFlagsReadAfter(CMIPS& vu, uint32_t blockEnd, std::vector<CODE_RANGE>& ranges);
+	//The same from code at an address: MAC results a program has not read yet when it goes there
+	//can be seen by that code
+	bool MacFlagsReadFrom(CMIPS& vu, uint32_t address, std::vector<CODE_RANGE>& ranges);
 
 	//Any status reader (FSEQ/FSAND/FSOR) in micro memory: the sticky flags can be seen
 	bool AnyStatusReader(CMIPS& vu, uint32_t memorySize);

@@ -201,5 +201,30 @@ verify against the JIT, off by default).
   82.7/81.2/78.9%. Small but the same way each time; the field stores (stfield 3.5 of 22.8) and
   flag work are still the biggest costs.
 
-Next: program-level flag liveness (MAC/clip flag work nothing reads; stage 2), the remaining
-field stores (stfield), and the kicks.
+- **MAC flag work moved to the exits that need it (`vuaot_mac_sink`, on; host
+  `--vuaot-no-mac-sink`).** A block's last MAC results stay queued when `MacFlagsReadAfter` finds
+  a reader on some way after it, so a loop body whose exit leads to a reader queued them on every
+  pass. Now each member clone, once its exits' targets are known, moves its tail queue work (the
+  pipeMac ring and index stores after which nothing in the member reads pipeMac, with the values
+  only they use: `md.makesz`, index arithmetic, the index load) to just before the exits whose
+  next code may read the flags (`MacFlagsReadFrom`: the same walk from the target; returns and
+  unknown JR targets count as readers). The other exits do none of it. Found from the IR (no Play
+  change); members with a loop, or with moved work not on every way to an exit after it, stay as
+  they are. RE4, 150 frames: 3,046 stores moved, 608 exits without the work and 1,216 with it.
+  Skinning loop body (program 1408, member 12B8) 631 -> 563 ARM instructions per run.
+  Also an exact optimizer peephole: a clamp of a value every lane of which is already finite or
+  kept by the clamp (int conversions, clamps, sign and lane moves of them) is the value (3 clamps
+  in that loop body). PC, default program setup: **22.94 -> 20.87 ARM instructions per VU cycle**
+  (-9.0%; the sink alone 21.06), 0 mismatches in 38,897 runs; 600 frames: 615,986 runs, 0
+  mismatches, 20.96. PC screenshots with the sink vary run to run, but so do three runs without it
+  (the same frames, the same alternatives), so they say nothing here; the verify is the check.
+  Vita (`re4_skin=0`, built before the clamp peephole): `vuaot=2` on warm caches 145,200 runs
+  compared, 0 mismatches. A/B (`vuaot=1`, 120 s, three pairs): game frames 472/465/468 without
+  against 470/460/483 with, VU1 thread busy 66.5/65.8/66.4% against 64.9/66.4/62.8%: no clear
+  change. The emulation thread is about 94% busy in every run and is the limit; about 50 ms/s of
+  it is still waiting on the VU1 worker (VIFlock).
+
+Next: flag ring reads across members (the 8-slot MAC scan of member 13B0, 6.7% of program
+1408, is entered from 5 exits whose last entries are the same relative to the index and
+pipeTime: fold it to one slot load), the remaining field stores (stfield), and the kicks. Clip
+flag work stays: clip readers follow the skinning loop.

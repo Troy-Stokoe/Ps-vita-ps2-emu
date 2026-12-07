@@ -31,6 +31,9 @@ namespace VuRec
 	//The pending FMAC write masks (pipeFmacWrite lanes) followed through the program as sets of
 	//constants: stall checks whose answer is the same on every way in fold, with the branch
 	extern bool g_programKnownMasks;
+	//MAC results a member leaves queued for the code after it: the queue work moves to the exits
+	//whose next code may read them (none at the others)
+	extern bool g_programMacSink;
 	//Programs made on a thread of their own (the JIT runs them until they are ready; a relearnt
 	//one runs as it was)
 	extern bool g_programBackground;

@@ -839,3 +839,7 @@ the general path) the XGKICK relay is large: VU1relay 82-87, VIFlock 52-56.
   a slot already holds go. PC 24.21 -> 22.94 ARM instructions per VU cycle, 0 mismatches (PC and
   Vita). Vita `re4_skin=0`, vuaot on: +2-3 game frames in 120 s and the VU1 thread 2-3 points
   less busy, in three pairs.
+- VU1 programs, MAC flag work moved to the exits that need it (`vuaot_mac_sink`, on;
+  `docs/VU_AOT_PLAN.md`), plus an exact clamp peephole: PC 22.94 -> 20.87 ARM instructions per VU
+  cycle, 0 mismatches (PC and Vita). Vita `re4_skin=0`: no clear change in game frames in three
+  pairs; the emulation thread (about 94% busy) is the limit.

@@ -173,3 +173,16 @@ bool VuRec::AnyStatusReader(CMIPS& vu, uint32_t memorySize)
 	}
 	return false;
 }
+
+bool VuRec::MacFlagsReadFrom(CMIPS& vu, uint32_t address, std::vector<CODE_RANGE>& ranges)
+{
+	std::vector<CODE_RANGE> own;
+	SCAN scan{vu, own};
+	bool result = scan.Path(address, -1, 0);
+	for(auto& r : own)
+	{
+		r.hash = HashRange(vu, r.begin, r.end);
+		ranges.push_back(r);
+	}
+	return result;
+}

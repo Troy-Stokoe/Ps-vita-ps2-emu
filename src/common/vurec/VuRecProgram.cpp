@@ -59,6 +59,7 @@ uint32_t VuRec::g_programPromoteI32 = 6;
 uint32_t VuRec::g_programPromoteV128 = 6;
 bool VuRec::g_programNoQuota = true;
 bool VuRec::g_programKnownMasks = true;
+bool VuRec::g_programMacSink = true;
 bool VuRec::g_programBackground = false;
 uint32_t VuRec::g_programRebuilds = ~0U;
 std::function<void()> VuRec::g_programWorkerStart;
@@ -180,6 +181,278 @@ namespace
 		if(target == reinterpret_cast<uintptr_t>(&MemoryUtils_GetWordProxy))
 			return (call.args.size() == 2) && constantArg(1, port) && ((port == CVpu::VU_ADDR_TOP) || (port == CVpu::VU_ADDR_ITOP));
 		return false;
+	}
+
+	//MAC results a member leaves for the code after it (VuBasicBlock's flag hints keep a block's
+	//last ones queued when MacFlagsReadAfter finds a reader on some way on): the queue stores
+	//(pipeMac's rings and index) after which nothing in the member reads pipeMac move, with the
+	//work only they use, to the exits whose next code may read them (MacFlagsReadFrom; returns,
+	//unknown JR targets: may). An exit where a newer result lands first does none of that work.
+	//Members with a loop, or stores not on every way to an exit after them: left as they are.
+	//ranges: the micro code the answers depend on. Stores moved (0: none)
+	std::atomic<uint64_t> g_macSinkStores{0}, g_macSinkDeadExits{0}, g_macSinkLiveExits{0};
+
+	size_t SinkTailMacWork(CMIPS& context, CFunction& f, const std::map<uint32_t, std::vector<std::pair<uint32_t, size_t>>>& exitTargets,
+	                       const std::vector<uint32_t>& unknownExits, std::vector<CODE_RANGE>& ranges)
+	{
+		const uint32_t lo = offsetof(MIPSSTATE, pipeMac), hi = lo + sizeof(MIPSSTATE::pipeMac);
+		const size_t nb = f.blocks.size();
+		auto successors = [&](uint32_t b) {
+			std::vector<uint32_t> s;
+			const auto& t = f.insts[f.blocks[b].insts.back()];
+			if(t.op == Op::Jmp) s.push_back(t.target);
+			else if(t.op == Op::CondJmp)
+			{
+				s.push_back(t.target);
+				s.push_back(t.next);
+			}
+			return s;
+		};
+		//Order (reverse post order from the entry); a loop: none
+		std::vector<uint32_t> order;
+		{
+			std::vector<uint8_t> color(nb, 0);
+			std::vector<std::pair<uint32_t, size_t>> stack = {{0, 0}};
+			color[0] = 1;
+			while(!stack.empty())
+			{
+				auto& [b, n] = stack.back();
+				auto s = successors(b);
+				if(n < s.size())
+				{
+					uint32_t next = s[n++];
+					if(color[next] == 1) return 0;
+					if(color[next] == 0)
+					{
+						color[next] = 1;
+						stack.push_back({next, 0});
+					}
+					continue;
+				}
+				color[b] = 2;
+				order.push_back(b);
+				stack.pop_back();
+			}
+			std::reverse(order.begin(), order.end());
+		}
+		std::vector<size_t> rank(nb, SIZE_MAX);
+		for(size_t n = 0; n < order.size(); n++) rank[order[n]] = n;
+		//What each instruction does to pipeMac
+		enum KIND : uint8_t { NONE, READ, STORE, BARRIER };
+		auto refBase = [&](ValueId v) -> int { //0: not the context, 1: pipeMac, 2: another field, 3: the context somewhere
+			const auto& d = f.insts[v];
+			if(d.op == Op::FieldRef) return ((d.offset >= lo) && (d.offset < hi)) ? 1 : 2;
+			if((d.op == Op::LoadPtrField) || (d.op == Op::Const)) return 0;
+			return 3;
+		};
+		auto kindOf = [&](const CInst& i) {
+			auto overlaps = [&](uint32_t size) { return (i.offset < hi) && (lo < i.offset + size); };
+			uint32_t size = (i.type == Type::V128) ? 16 : 4;
+			switch(i.op)
+			{
+			case Op::LoadField:
+				return overlaps(size) ? READ : NONE;
+			case Op::StoreField:
+				if(!overlaps(size)) return NONE;
+				return ((i.offset >= lo) && (i.offset + size <= hi)) ? STORE : BARRIER;
+			case Op::LoadRef:
+			case Op::LoadRefMasked:
+			{
+				int base = refBase(i.a);
+				return (base == 1) ? READ : (base == 3) ? BARRIER : NONE;
+			}
+			case Op::StoreRef:
+			case Op::StoreRefMasked:
+			{
+				int base = refBase(i.a);
+				return (base == 1) ? STORE : (base == 3) ? BARRIER : NONE;
+			}
+			case Op::Call:
+				return ContextFreeCall(f, i) ? NONE : BARRIER;
+			default:
+				return NONE;
+			}
+		};
+		//Reads after each block's start (along any way)
+		std::vector<uint8_t> readFrom(nb, 0), storeFrom(nb, 0);
+		std::vector<std::vector<KIND>> kinds(nb);
+		for(uint32_t b : order)
+			for(ValueId id : f.blocks[b].insts) kinds[b].push_back(kindOf(f.insts[id]));
+		//Stores to move: no read or barrier after them. Loads of pipeMac (the index) may move too
+		//when no store that stays comes after them
+		std::vector<uint8_t> isTail(f.insts.size(), 0);
+		size_t tails = 0;
+		for(auto it = order.rbegin(); it != order.rend(); ++it)
+		{
+			uint32_t b = *it;
+			bool read = false;
+			for(uint32_t s : successors(b)) read |= readFrom[s] != 0;
+			const auto& insts = f.blocks[b].insts;
+			for(size_t n = insts.size(); n-- > 0;)
+			{
+				KIND k = kinds[b][n];
+				if((k == READ) || (k == BARRIER)) read = true;
+				else if((k == STORE) && !read)
+				{
+					isTail[insts[n]] = 1;
+					tails++;
+				}
+			}
+			readFrom[b] = read;
+		}
+		if(!tails) return 0;
+		for(auto it = order.rbegin(); it != order.rend(); ++it)
+		{
+			uint32_t b = *it;
+			bool store = false;
+			for(uint32_t s : successors(b)) store |= storeFrom[s] != 0;
+			const auto& insts = f.blocks[b].insts;
+			for(size_t n = insts.size(); n-- > 0;)
+				if((kinds[b][n] == STORE) && !isTail[insts[n]]) store = true;
+			storeFrom[b] = store;
+		}
+		//Users of each value
+		std::vector<std::vector<ValueId>> users(f.insts.size());
+		std::vector<uint32_t> blockOf(f.insts.size(), UINT32_MAX);
+		std::vector<uint32_t> position(f.insts.size(), 0);
+		for(uint32_t b : order)
+			for(size_t n = 0; n < f.blocks[b].insts.size(); n++)
+			{
+				ValueId id = f.blocks[b].insts[n];
+				blockOf[id] = b;
+				position[id] = static_cast<uint32_t>(n);
+				const auto& i = f.insts[id];
+				for(ValueId v : {i.a, i.b, i.c})
+					if(v) users[v].push_back(id);
+				for(ValueId v : i.args) users[v].push_back(id);
+			}
+		//The work only the moved stores use: pure values, and pipeMac loads no staying store follows
+		auto pure = [&](const CInst& i) {
+			switch(i.op)
+			{
+			case Op::Nop: case Op::Phi: case Op::CtxRef: case Op::LoadField: case Op::StoreField: case Op::LoadPtrField:
+			case Op::LoadRef: case Op::LoadRefMasked: case Op::StoreRef: case Op::StoreRefMasked:
+			case Op::GuestLoad: case Op::GuestStore: case Op::Call:
+			case Op::Jmp: case Op::CondJmp: case Op::ExitDyn: case Op::Return: case Op::Bail:
+				return false;
+			default:
+				return true;
+			}
+		};
+		std::vector<uint8_t> moved(isTail);
+		for(auto it = order.rbegin(); it != order.rend(); ++it)
+		{
+			uint32_t b = *it;
+			bool laterStore = false;
+			for(uint32_t s : successors(b)) laterStore |= storeFrom[s] != 0;
+			const auto& insts = f.blocks[b].insts;
+			for(size_t n = insts.size(); n-- > 0;)
+			{
+				ValueId id = insts[n];
+				const auto& i = f.insts[id];
+				if((kinds[b][n] == STORE) && !isTail[id]) laterStore = true;
+				if(moved[id] || users[id].empty()) continue;
+				bool movable = pure(i) || ((kinds[b][n] == READ) && (i.op == Op::LoadField) && !laterStore);
+				if(!movable) continue;
+				if(std::all_of(users[id].begin(), users[id].end(), [&](ValueId u) { return moved[u] != 0; })) moved[id] = 1;
+			}
+		}
+		//Exits: whether the code after them may read the results
+		std::vector<uint32_t> exits;
+		std::vector<uint8_t> live(nb, 0);
+		size_t dead = 0;
+		for(uint32_t b : order)
+		{
+			const auto& t = f.insts[f.blocks[b].insts.back()];
+			if((t.op == Op::Jmp) || (t.op == Op::CondJmp)) continue;
+			exits.push_back(b);
+			if(t.op == Op::Bail) return 0;
+			bool isLive = true;
+			if((t.op == Op::ExitDyn) && (std::find(unknownExits.begin(), unknownExits.end(), b) == unknownExits.end()))
+			{
+				auto found = exitTargets.find(b);
+				if((found != exitTargets.end()) && !found->second.empty())
+				{
+					isLive = false;
+					for(const auto& target : found->second) isLive |= MacFlagsReadFrom(context, target.first, ranges);
+				}
+			}
+			live[b] = isLive;
+			if(!isLive) dead++;
+		}
+		if(!dead) return 0;
+		//Each moved instruction: on every way to each exit it reaches (its block dominates it)
+		std::vector<std::vector<uint8_t>> reach(nb);
+		for(auto it = order.rbegin(); it != order.rend(); ++it)
+		{
+			uint32_t b = *it;
+			reach[b].assign(nb, 0);
+			reach[b][b] = 1;
+			for(uint32_t s : successors(b))
+				for(size_t x = 0; x < nb; x++) reach[b][x] |= reach[s][x];
+		}
+		std::vector<uint8_t> movedIn(nb, 0);
+		for(uint32_t b : order)
+			for(ValueId id : f.blocks[b].insts) movedIn[b] |= moved[id];
+		for(uint32_t b : order)
+		{
+			if(!movedIn[b]) continue;
+			//Reached from the entry without b
+			std::vector<uint8_t> around(nb, 0);
+			if(b != 0)
+			{
+				around[0] = 1;
+				for(uint32_t x : order)
+					if(around[x] && (x != b))
+						for(uint32_t s : successors(x))
+							if(s != b) around[s] = 1;
+			}
+			for(uint32_t e : exits)
+				if(reach[b][e] && around[e]) return 0;
+		}
+		//Copies before each live exit's terminator, in order; the originals go
+		std::vector<ValueId> list;
+		for(uint32_t b : order)
+			for(ValueId id : f.blocks[b].insts)
+				if(moved[id]) list.push_back(id);
+		size_t storesMoved = 0;
+		for(ValueId id : list) storesMoved += isTail[id];
+		for(uint32_t e : exits)
+		{
+			if(!live[e]) continue;
+			std::map<ValueId, ValueId> remap;
+			std::vector<ValueId> copies;
+			for(ValueId id : list)
+			{
+				if(!reach[blockOf[id]][e]) continue;
+				CInst copy = f.insts[id];
+				for(ValueId* v : {&copy.a, &copy.b, &copy.c})
+				{
+					auto found = remap.find(*v);
+					if(*v && (found != remap.end())) *v = found->second;
+				}
+				for(auto& v : copy.args)
+				{
+					auto found = remap.find(v);
+					if(found != remap.end()) v = found->second;
+				}
+				ValueId added = f.Add(copy);
+				remap[id] = added;
+				copies.push_back(added);
+			}
+			auto& insts = f.blocks[e].insts;
+			insts.insert(insts.end() - 1, copies.begin(), copies.end());
+		}
+		for(uint32_t b : order)
+		{
+			if(!movedIn[b]) continue;
+			auto& insts = f.blocks[b].insts;
+			insts.erase(std::remove_if(insts.begin(), insts.end(), [&](ValueId id) { return (id < moved.size()) && moved[id]; }), insts.end());
+		}
+		g_macSinkStores += storesMoved;
+		g_macSinkDeadExits += dead;
+		g_macSinkLiveExits += exits.size() - dead;
+		return storesMoved;
 	}
 
 	//Fields whose value is known at the function's entry (KNOWN_FIELD: offset, value): a forward
@@ -1284,6 +1557,12 @@ namespace
 						if(std::find(dynamicTargets.begin(), dynamicTargets.end(), (pair + 16) & 0x3FFF) == dynamicTargets.end())
 							dynamicTargets.push_back((pair + 16) & 0x3FFF);
 				}
+				if(g_programMacSink)
+				{
+					std::vector<CODE_RANGE> sinkRanges;
+					SinkTailMacWork(context, f, exitTargets, unknownExits, sinkRanges);
+					for(const auto& range : sinkRanges) program.ranges.push_back(range);
+				}
 				auto& clone = clones[index];
 				clone.f = std::move(f);
 				clone.exitTargets = std::move(exitTargets);
@@ -1337,7 +1616,7 @@ namespace
 		key.size = static_cast<uint32_t>(roots);
 		key.hints = CACHE_VERSION | (g_programStickyDead << 8) | (g_programPromote << 9) | (g_programNoQuota << 10) | (g_promoteFields << 11) |
 		            (g_splitSticky << 12) | ((g_scheduleMaxLive & 0xF) << 13) | ((g_programPromoteI32 & 0xF) << 17) | ((g_programPromoteV128 & 0xF) << 21) |
-		            (g_macLiveness << 25) | (g_programKnownMasks << 26);
+		            (g_macLiveness << 25) | (g_programKnownMasks << 26) | (g_programMacSink << 27);
 		key.hash.nD0 = hash;
 		key.hash.nD1 = 0;
 		return key;
@@ -1865,6 +2144,56 @@ namespace
 		{
 			uint64_t dynamic = program.armInfo.prologue;
 			for(size_t n = 0; n < counts.size(); n++) dynamic += counts[n] * program.armInfo.blockInstructions[n];
+			//VUAOT_HOT=<entry>: the blocks that run the most ARM instructions (vuaot_hot.txt; block numbers as in VUAOT_PDUMP)
+			if(const char* hot = std::getenv("VUAOT_HOT"))
+				if(std::strtoul(hot, nullptr, 16) == program.entry)
+				{
+					static std::vector<uint64_t> total;
+					static size_t shape = 0;
+					static uint64_t runs = 0;
+					if(shape != program.irInstructions + counts.size())
+					{
+						shape = program.irInstructions + counts.size();
+						total.assign(counts.size(), 0);
+					}
+					for(size_t n = 0; n < counts.size(); n++) total[n] += counts[n] * program.armInfo.blockInstructions[n];
+					if((++runs % 2000) == 0)
+						if(FILE* file = std::fopen("vuaot_hot.txt", "w"))
+						{
+							std::vector<std::pair<uint64_t, size_t>> order;
+							uint64_t all = 0;
+							for(size_t n = 0; n < total.size(); n++) order.push_back({total[n], n}), all += total[n];
+							std::sort(order.rbegin(), order.rend());
+							for(size_t k = 0; (k < order.size()) && (k < 60) && order[k].first; k++)
+							{
+								size_t b = order[k].second;
+								std::fprintf(file, "block %u: %.2f%% (member %04X, %u ARM)", static_cast<unsigned int>(b),
+								             100.0 * order[k].first / all, program.blockMember[b], program.armInfo.blockInstructions[b]);
+								//(ARM instructions by op, refs and fields named)
+								std::map<std::string, uint32_t> ops;
+								for(ValueId id : program.ir.blocks[b].insts)
+								{
+									const auto& inst = program.ir.insts[id];
+									uint32_t arm = (id < program.armInfo.valueInstructions.size()) ? program.armInfo.valueInstructions[id] : 0;
+									if(!arm) continue;
+									std::string name = OpName(inst.op);
+									if((inst.op == Op::LoadRef) || (inst.op == Op::StoreRef) || (inst.op == Op::StoreRefMasked))
+									{
+										const auto& ref = program.ir.insts[inst.a];
+										name += (ref.op == Op::FieldRef) ? " " + FieldName(ref.offset) : " mem";
+									}
+									if((inst.op == Op::LoadField) || (inst.op == Op::StoreField)) name += " " + FieldName(inst.offset);
+									ops[name] += arm;
+								}
+								std::vector<std::pair<uint32_t, std::string>> sorted;
+								for(const auto& [name, arm] : ops) sorted.push_back({arm, name});
+								std::sort(sorted.rbegin(), sorted.rend());
+								for(size_t m = 0; (m < sorted.size()) && (m < 24); m++) std::fprintf(file, "; %s %u", sorted[m].second.c_str(), sorted[m].first);
+								std::fprintf(file, "\n");
+							}
+							std::fclose(file);
+						}
+				}
 			for(size_t n = 0; n < counts.size(); n++)
 			{
 				if(!counts[n]) continue;
@@ -2204,6 +2533,7 @@ std::string VuRec::ProgramSummary()
 	    << " refused; " << s.compiles << " programs compiled (" << s.recompiles << " again after code changes, " << s.relearns << " with learnt JR targets; members " << s.memberHits << " reused, " << s.memberMisses << " made), "
 	    << s.compileMs << " ms; " << s.pendingRuns << " starts while being made, " << s.discarded << " made for changed code\n";
 	if(g_programKnownMasks) out << "  known masks: " << g_knownBranchesFolded.load() << " branches made jumps, " << g_knownStoresRemoved.load() << " stores of what a field held removed\n";
+	if(g_programMacSink) out << "  MAC flag work moved to exits: " << g_macSinkStores.load() << " stores, " << g_macSinkDeadExits.load() << " exits without it, " << g_macSinkLiveExits.load() << " with it\n";
 	out << "  persistent cache: " << s.cacheHits << " programs loaded, " << s.cacheStale << " stale, " << s.cacheStored << " stored, " << s.cacheUncacheable
 	    << " not storable (a pointer it cannot relocate)\n";
 	out << "  compile ms: members " << s.phaseMs[0] << ", stitch " << s.phaseMs[1] << ", optimize " << s.phaseMs[2] << ", schedule " << s.phaseMs[3]

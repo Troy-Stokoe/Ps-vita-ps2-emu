@@ -390,6 +390,29 @@ namespace
 			return known.end();
 		}
 
+		//Every lane of a V128 value is a finite float or another pattern MdClampS keeps (a clamp of
+		//it is the value): clamps, int conversions, and sign/lane moves of such (depth: how far back)
+		bool Clamped(ValueId v, int depth) const
+		{
+			const auto& d = m_f.insts[v];
+			switch(d.op)
+			{
+			case Op::MdClampS:
+			case Op::MdToSingleI32:
+				return true;
+			case Op::MdAbsS:
+			case Op::MdNegS:
+			case Op::MdExpandLane:
+				return (depth > 0) && Clamped(d.a, depth - 1);
+			case Op::MdMovMasked:
+				return (depth > 0) && Clamped(d.a, depth - 1) && Clamped(d.b, depth - 1);
+			case Op::MdBitSelect:
+				return (depth > 0) && Clamped(d.a, depth - 1) && Clamped(d.b, depth - 1);
+			default:
+				return false;
+			}
+		}
+
 		std::vector<uint32_t> Successors(const CBlock& block) const
 		{
 			std::vector<uint32_t> result;
@@ -981,7 +1004,7 @@ namespace
 							return (u > 0xFF7FFFFFU) ? 0xFF7FFFFFU : u;
 						});
 					}
-					else if(m_f.insts[inst.a].op == Op::MdClampS) toValue(inst.a); //idempotent
+					else if(Clamped(inst.a, 4)) toValue(inst.a); //(every lane already finite)
 					break;
 				case Op::MdBitSelect:
 					if(qa && qb && qc) laneFold([](uint32_t a, uint32_t b, uint32_t c, int) { return (c & a) | (~c & b); });
