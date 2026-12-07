@@ -153,4 +153,23 @@ verify against the JIT, off by default).
   keep the full PC up to 0x10000, as the JR exits compare it. PC, 300 frames: 232,135 runs
   compared, 0 mismatches; 3008 stops 0 times (208 before).
 
-Next: A/B on a warm JIT and program cache.
+- **A/B on warm JIT and program caches** (Vita, RE4 gameplay, 120 s, `vuaot_rebuilds=0` so no
+  compiles; the cache filled by a run before):
+
+  | | game frames | VU1 worker, ms a game frame |
+  |---|---|---|
+  | `Re4Skin` on, vuaot (only 3008 is its) | 530 | |
+  | `Re4Skin` on, off | 537 | |
+  | `re4_skin=0`, vuaot (av28) | 479 | programs 75 (VU1native), kicks 12, VIF commands 8, idle 43 |
+  | `re4_skin=0`, VuRec blocks (av29) | 473 | programs and VIF commands 77 (about 69 + 8), kicks 9, idle 49 |
+
+  **Whole programs as made now are no faster than VuRec's blocks on the Vita** (75 against about
+  69 ms for the skinning programs; fps the same within noise). The PC count (24.2 ARM
+  instructions a VU cycle) was not a gain over the blocks either. What the plan's gain needs and
+  is not there yet: flag work dropped at program level where no instruction reads the flags
+  (`ARM per VU cycle by IR op`: stfield 4.2, ldfield 2.2, and 2.0, clamps 1.7, MAC/clip flags
+  2.3 of 24), the pipeline (`pipeFmacWrite`, `pipeTime`) simulated at translation time instead
+  of stored, and the kicks (12 against 9 ms: XGKICK as a port call).
+
+Next: measure per program on the Vita (ARM per VU cycle, kicks), then static timing and
+program-level flag liveness (stage 2's passes) before more A/B.
