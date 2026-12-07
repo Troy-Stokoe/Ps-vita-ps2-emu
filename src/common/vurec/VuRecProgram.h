@@ -3,6 +3,7 @@
 // entry up to its E bits, compiled as one function when it starts (MSCAL/MSCNT), cached by
 // entry address and checked against the micro code it was made from.
 #include <cstdint>
+#include <functional>
 #include <string>
 
 class CVpu;
@@ -27,6 +28,16 @@ namespace VuRec
 	extern uint32_t g_programPromoteV128;
 	//No "quota used up" exits inside a program (it runs to its end; the quota still counted)
 	extern bool g_programNoQuota;
+	//Programs made on a thread of their own (the JIT runs them until they are ready; a relearnt
+	//one runs as it was)
+	extern bool g_programBackground;
+	//Called first on that thread (the Vita: its core and priority)
+	extern std::function<void()> g_programWorkerStart;
+	extern std::function<std::string()> g_programProgressExtra; //appended to each progress line (Vita: allocator counters)
+	//The report written to this file every few seconds, by the VU thread (empty: not)
+	extern std::string g_programReport;
+	//Compile phases logged to this file as they end (empty: not)
+	extern std::string g_programProgress;
 
 	//CVpu::g_nativeProgram: runs the program starting at 'address' (true: it ended), or leaves it
 	//to the JIT (false: nothing done, or stopped at a block boundary with the JIT's state, nPC set)

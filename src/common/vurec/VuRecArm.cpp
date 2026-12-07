@@ -21,6 +21,7 @@
 // Floating point: each operation is the instruction Play's AArch32 JIT uses for it (NEON for
 // vectors: flush to zero, default NaN; VFP for scalars), so results are the same bit for bit.
 #include "VuRecArm.h"
+#include "VuRecOpt.h"
 #include <algorithm>
 #include <cstring>
 #include <functional>
@@ -137,14 +138,22 @@ namespace
 		bool Compile(std::vector<uint8_t>& code, std::string& error, ARM_INFO* info)
 		{
 			if(!Layout(error)) return false;
+			PassMark("layout");
 			if(!Check(error)) return false;
+			PassMark("check");
 			Classify();
 			FindFusedCompares();
+			PassMark("classify");
 			Intervals();
+			PassMark("intervals");
 			FindWrites();
+			PassMark("writes");
 			Allocate(false);
+			PassMark("allocate");
 			Allocate(true);
+			PassMark("allocate2");
 			ReuseSlots();
+			PassMark("slots");
 			if((((m_gSlots * 4 + 15) & ~15U) + m_qSlots * 16 > (m_chainTable ? CHAIN_FLAG : 60000)) || (m_gSlots * 4 > 4000))
 			{
 				error = "frame too large";
@@ -188,11 +197,15 @@ namespace
 				}
 			}
 			//Out of line code (guest memory page lookups and handler calls), after every block
+			PassMark("emit");
 			for(size_t n = 0; n < m_cold.size(); n++) m_cold[n]();
 			m_cold.clear();
+			PassMark("cold");
 			m_asm.ResolveLabelReferences();
+			PassMark("labels");
 			uint32_t instructions = static_cast<uint32_t>(m_stream.GetSize() / 4);
 			m_asm.ResolveLiteralReferences();
+			PassMark("literals");
 			code.assign(m_stream.GetBuffer(), m_stream.GetBuffer() + m_stream.GetSize());
 			if(info)
 			{
@@ -481,18 +494,41 @@ namespace
 		//block it is live in or out of
 		void Intervals()
 		{
+			//Liveness per value, walking back from its uses to its definition (the same sets as the
+			//dataflow over all blocks and values, without its blocks x values bit sets: those of a whole
+			//VU program were hundreds of MB and took minutes on the Vita)
 			size_t count = m_f.insts.size();
-			size_t words = (count + 63) / 64;
 			size_t nb = m_f.blocks.size();
-			std::vector<std::vector<uint64_t>> liveIn(nb, std::vector<uint64_t>(words, 0)), liveOut = liveIn, gen = liveIn, kill = liveIn, phiOut = liveIn;
-			auto set = [](std::vector<uint64_t>& s, ValueId v) { s[v / 64] |= 1ULL << (v % 64); };
-			auto has = [](const std::vector<uint64_t>& s, ValueId v) { return (s[v / 64] >> (v % 64)) & 1; };
 			auto tracked = [&](ValueId v) {
 				Place p = m_values[v].place;
 				return (p == Place::Gpr) || (p == Place::Q);
 			};
 			std::vector<int32_t> blockStart(nb, 0), blockEnd(nb, 0);
+			std::vector<int32_t> defBlock(count, -1), defPos(count, -1);
+			std::vector<uint8_t> inOrder(nb, 0);
 			int32_t pos = 0;
+			for(uint32_t b : m_order)
+			{
+				inOrder[b] = 1;
+				for(ValueId id : m_f.blocks[b].insts)
+				{
+					if(Defines(m_f.insts[id]))
+					{
+						defBlock[id] = static_cast<int32_t>(b);
+						defPos[id] = pos;
+					}
+					pos++;
+				}
+			}
+			//Uses: (value, block, phi) where the block is the predecessor a phi argument comes from
+			struct USE
+			{
+				ValueId value;
+				uint32_t block;
+				bool phi;
+			};
+			std::vector<USE> uses;
+			pos = 0;
 			for(uint32_t b : m_order)
 			{
 				blockStart[b] = pos;
@@ -501,14 +537,15 @@ namespace
 					const auto& i = m_f.insts[id];
 					if(i.op == Op::Phi)
 					{
-						//Arguments: used at the end of their predecessors (phiOut)
+						//Arguments: used at the end of their predecessors
 						for(size_t k = 0; k < i.args.size(); k++)
-							if(tracked(i.args[k])) set(phiOut[i.phiPreds[k]], i.args[k]);
+							if(tracked(i.args[k])) uses.push_back({i.args[k], i.phiPreds[k], true});
 					}
 					else
 					ForEachUse(i, [&](ValueId v) {
 						if(!tracked(v)) return;
-						if(!has(kill[b], v)) set(gen[b], v);
+						//(live into the block unless defined before here in it)
+						if((defBlock[v] != static_cast<int32_t>(b)) || (defPos[v] > pos)) uses.push_back({v, b, false});
 						auto& value = m_values[v];
 						if(pos > value.end) value.end = pos;
 					});
@@ -518,66 +555,52 @@ namespace
 					{
 						v.start = pos;
 						if(v.end < pos) v.end = pos;
-						if(tracked(id)) set(kill[b], id);
 					}
 					pos++;
 				}
 				blockEnd[b] = pos - 1;
 			}
-			bool changed = true;
-			while(changed)
+			std::vector<std::vector<uint32_t>> preds(nb);
+			for(uint32_t b : m_order)
+				for(uint32_t s : Successors(m_f.blocks[b])) preds[s].push_back(b);
+			std::stable_sort(uses.begin(), uses.end(), [](const USE& x, const USE& y) { return x.value < y.value; });
+			//Marks: the value whose live-in / live-out a block was last given (values from 1)
+			std::vector<ValueId> inMark(nb, 0), outMark(nb, 0);
+			std::vector<std::pair<uint32_t, bool>> work; //(block, live in: else live out)
+			for(size_t u = 0; u < uses.size(); u++)
 			{
-				changed = false;
-				for(size_t n = m_order.size(); n-- > 0;)
+				ValueId v = uses[u].value;
+				if((v < 1) || (v >= count)) continue;
+				auto& value = m_values[v];
+				work.push_back({uses[u].block, !uses[u].phi});
+				while(!work.empty())
 				{
-					uint32_t b = m_order[n];
-					std::vector<uint64_t> out(words, 0);
-					for(size_t w = 0; w < words; w++) out[w] = phiOut[b][w];
-					for(uint32_t s : Successors(m_f.blocks[b]))
-						for(size_t w = 0; w < words; w++) out[w] |= liveIn[s][w];
-					std::vector<uint64_t> in(words);
-					for(size_t w = 0; w < words; w++) in[w] = gen[b][w] | (out[w] & ~kill[b][w]);
-					if((in != liveIn[b]) || (out != liveOut[b]))
+					auto [b, in] = work.back();
+					work.pop_back();
+					if(in)
 					{
-						liveIn[b] = in;
-						liveOut[b] = out;
-						changed = true;
+						if(inMark[b] == v) continue;
+						inMark[b] = v;
+						if((value.start < 0) || (blockStart[b] < value.start)) value.start = blockStart[b];
+						if(blockStart[b] > value.end) value.end = blockStart[b];
+						for(uint32_t p : preds[b]) work.push_back({p, false});
+					}
+					else
+					{
+						if(!inOrder[b] || (outMark[b] == v)) continue;
+						outMark[b] = v;
+						if(blockEnd[b] > value.end) value.end = blockEnd[b];
+						if((value.start < 0) || (blockEnd[b] < value.start)) value.start = blockEnd[b];
+						if(defBlock[v] != static_cast<int32_t>(b)) work.push_back({b, true});
 					}
 				}
-			}
-			//(the set bits only: big functions have many blocks and values)
-			auto forEach = [&](const std::vector<uint64_t>& set, auto&& f) {
-				for(size_t w = 0; w < words; w++)
-					for(uint64_t bits = set[w]; bits; bits &= bits - 1)
-					{
-						ValueId v = static_cast<ValueId>(w * 64 + __builtin_ctzll(bits));
-						if((v >= 1) && (v < count)) f(v);
-					}
-			};
-			for(uint32_t b : m_order)
-			{
-				forEach(liveIn[b], [&](ValueId v) {
-					auto& value = m_values[v];
-					if((value.start < 0) || (blockStart[b] < value.start)) value.start = blockStart[b];
-					if(blockStart[b] > value.end) value.end = blockStart[b];
-				});
-				forEach(liveOut[b], [&](ValueId v) {
-					auto& value = m_values[v];
-					if(blockEnd[b] > value.end) value.end = blockEnd[b];
-					if((value.start < 0) || (blockEnd[b] < value.start)) value.start = blockEnd[b];
-				});
 			}
 			for(auto& v : m_values)
 			{
 				if((v.place != Place::Gpr) && (v.place != Place::Q)) continue;
-				for(int32_t call : m_calls)
-				{
-					if((v.start < call) && (call < v.end))
-					{
-						v.crossesCall = true;
-						break;
-					}
-				}
+				//(m_calls ascending: the first call after the start)
+				auto call = std::upper_bound(m_calls.begin(), m_calls.end(), v.start);
+				if((call != m_calls.end()) && (*call < v.end)) v.crossesCall = true;
 			}
 		}
 

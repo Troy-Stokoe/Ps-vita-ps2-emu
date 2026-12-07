@@ -16,8 +16,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <tuple>
+#include <cinttypes>
 #include <set>
 #include <memory>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <pthread.h>
 #include <sstream>
 #include <unordered_map>
 #include <vector>
@@ -50,6 +56,10 @@ bool VuRec::g_programPromote = false;
 uint32_t VuRec::g_programPromoteI32 = 6;
 uint32_t VuRec::g_programPromoteV128 = 6;
 bool VuRec::g_programNoQuota = true;
+bool VuRec::g_programBackground = false;
+std::function<void()> VuRec::g_programWorkerStart;
+std::function<std::string()> VuRec::g_programProgressExtra;
+std::string VuRec::g_programReport;
 
 namespace
 {
@@ -92,13 +102,19 @@ namespace
 		uint64_t pairsRun = 0, armDynamic = 0; //PC: VU pairs and ARM instructions the runs would have run
 		uint64_t mismatches = 0;
 		double compileMs = 0;
+		//Made by the worker (background): merged into g_state when installed
+		double phaseMs[5] = {};
+		OPT_STATS optStats;
+		SCHED_STATS schedStats;
+		bool finished = false; //stitched, optimized, ARM made (or failed there)
 	};
 
 	struct STATE
 	{
 		std::unordered_map<uint32_t, std::unique_ptr<PROGRAM>> programs;
 		std::map<std::string, uint64_t> refusedRuns; //by reason, runs of programs not made
-		uint64_t runs = 0, ended = 0, stopped = 0, bailed = 0, refused = 0, compiles = 0, recompiles = 0, relearns = 0;
+		uint64_t runs = 0, ended = 0, stopped = 0, bailed = 0, refused = 0, compiles = 0, recompiles = 0, relearns = 0, memberHits = 0, memberMisses = 0;
+		uint64_t pendingRuns = 0, discarded = 0; //background: starts while the program was being made; made for code since changed
 		uint64_t verified = 0, mismatches = 0, jitNotEnded = 0;
 		uint64_t pairsRun = 0, armDynamic = 0;
 		double compileMs = 0;
@@ -603,6 +619,18 @@ namespace
 	//registers of the calls before, the integer branch delay's register). The same code in two
 	//contexts is two members, so a subroutine's return (JR to its link register) has a known
 	//target in each copy and the program's flow is mostly static (no lookups of nPC)
+	//Members as optimized for a program, kept for the next build (a relearn makes the program again
+	//from the same blocks): by full nPC, context and sticky mode; checked against their code
+	struct MEMBER_CACHE
+	{
+		uint32_t begin = 0, end = 0;
+		std::vector<CODE_RANGE> ranges;
+		CFunction f;
+		std::map<uint32_t, KNOWN_SET> exits;
+	};
+	constexpr size_t MAX_CACHED_MEMBERS = 4096;
+	std::map<std::tuple<uint32_t, KNOWN_SET, bool>, MEMBER_CACHE> g_memberCache;
+
 	struct CLONE
 	{
 		uint32_t address = 0;
@@ -733,32 +761,136 @@ namespace
 	//Copies of one address (more: the copy knowing nothing); copies in all (more: new ones know nothing)
 	size_t g_maxContexts = 1, g_contextBudget = 0; //(measured: copies by context gave 0.1% fewer ARM instructions for 50% more code)
 
-	void Build(PROGRAM& program, CMIPS& context)
+	//A line per compile phase to g_programProgress (finds a phase that takes long on the Vita)
+	void Progress(uint32_t entry, int phase, double ms, size_t members)
 	{
-		if(const char* limits = std::getenv("VUAOT_CONTEXTS")) std::sscanf(limits, "%zu,%zu", &g_maxContexts, &g_contextBudget);
-		auto start = std::chrono::steady_clock::now();
-		const auto buildStart = start;
-		auto executor = context.m_executor.get();
-		program.generation = executor->m_codeGeneration;
-		program.members.clear();
-		program.ranges.clear();
-		program.dynamicExits = 0;
-		program.stickySkipped = g_programStickyDead && !StatusReaderPresent(context);
-		const auto contextFields = ContextFields(context);
-		std::vector<uint32_t> tracked = {offsetof(MIPSSTATE, nPC), offsetof(MIPSSTATE, nDelayedJumpAddr)};
-		for(uint32_t field : contextFields) tracked.push_back(field);
-		//Captured once per address
-		struct CAPTURED
+		if(g_programProgress.empty()) return;
+		static const char* names[] = {"members", "stitch", "optimize", "schedule", "arm"};
+		if(FILE* file = std::fopen(g_programProgress.c_str(), "a"))
 		{
-			uint32_t begin = 0, end = 0;
-			CFunction raw;
-		};
+			std::string extra = g_programProgressExtra ? g_programProgressExtra() : std::string();
+			std::fprintf(file, "%04X %s %.1f ms (%u members)%s\n", entry, names[phase], ms, static_cast<unsigned int>(members), extra.c_str());
+			std::fclose(file);
+		}
+	}
+
+	//A block captured once per address
+	struct CAPTURED
+	{
+		uint32_t begin = 0, end = 0;
+		CFunction raw;
+		std::vector<CODE_RANGE> ranges; //what it was made from (its own code, MAC flag readers)
+	};
+
+	//Members being made, kept between slices (background: the VU thread makes them a few ms at a time)
+	struct BUILD_STATE
+	{
+		std::chrono::steady_clock::time_point start;
+		double ms = 0; //time spent in slices before this one
+		std::vector<uint32_t> contextFields, tracked;
 		std::map<uint32_t, CAPTURED> captured;
+		std::vector<CLONE> clones;
+		std::map<std::pair<uint32_t, KNOWN_SET>, size_t> cloneOf;
+		std::map<uint32_t, size_t> copies;
+		std::vector<size_t> work;
+		std::vector<uint32_t> dynamicTargets; //where JR exits are looked up
+		std::vector<std::pair<uint32_t, size_t>> dynamic;
+		bool dynamicMade = false;
+	};
+
+	//A program's members, made on the VU thread, for Finish
+	struct BUILD_JOB
+	{
+		std::unique_ptr<PROGRAM> program;
+		std::vector<CLONE> clones;
+		std::vector<std::pair<uint32_t, size_t>> dynamic;
+		std::chrono::steady_clock::time_point buildStart;
+		bool ready = false; //members made (false: refused while making them, program.reason)
+		bool sliced = false; //stopped for time: Build goes on from 'state' at a later start
+		std::unique_ptr<BUILD_STATE> state;
+	};
+
+	//Background: the VU thread makes members at most this long per program start, and not again
+	//before this long after (the JIT runs the programs meanwhile)
+	double g_sliceMs = 2.0, g_sliceGapMs = 6.0;
+	std::chrono::steady_clock::time_point g_lastSlice;
+	std::unordered_map<uint32_t, std::unique_ptr<BUILD_JOB>> g_building; //by entry
+
+	uint32_t g_markEntry = 0;
+	std::chrono::steady_clock::time_point g_markLast;
+	void PassMarkLog(const char* name)
+	{
+		auto now = std::chrono::steady_clock::now();
+		if(FILE* file = std::fopen(g_programProgress.c_str(), "a"))
+		{
+			std::fprintf(file, "%04X   %s %.1f ms\n", g_markEntry, name, std::chrono::duration<double, std::milli>(now - g_markLast).count());
+			std::fclose(file);
+		}
+		g_markLast = std::chrono::steady_clock::now();
+	}
+
+	//Timed steps of the first members made (where a slow device spends a build)
+	uint32_t g_traceLeft = 64;
+	std::chrono::steady_clock::time_point g_traceLast;
+	void Trace(const char* what, uint32_t address)
+	{
+		if(!g_traceLeft || g_programProgress.empty()) return;
+		g_traceLeft--;
+		auto now = std::chrono::steady_clock::now();
+		if(FILE* file = std::fopen(g_programProgress.c_str(), "a"))
+		{
+			std::fprintf(file, "  trace %04X %s %.2f ms after the last\n", address, what, std::chrono::duration<double, std::milli>(now - g_traceLast).count());
+			std::fclose(file);
+		}
+		g_traceLast = std::chrono::steady_clock::now();
+	}
+
+	void Note(const char* what, uint32_t entry)
+	{
+		if(g_programProgress.empty()) return;
+		if(FILE* file = std::fopen(g_programProgress.c_str(), "a"))
+		{
+			std::fprintf(file, "%04X %s\n", entry, what);
+			std::fclose(file);
+		}
+	}
+
+	void Build(PROGRAM& program, CMIPS& context, BUILD_JOB& job, double budgetMs = 0)
+	{
+		auto start = std::chrono::steady_clock::now();
+		auto executor = context.m_executor.get();
+		job.sliced = false;
+		Trace("slice starts", program.entry);
+		bool first = !job.state;
+		if(first)
+		{
+			if(const char* limits = std::getenv("VUAOT_CONTEXTS")) std::sscanf(limits, "%" PRIuPTR ",%" PRIuPTR "", &g_maxContexts, &g_contextBudget);
+			job.state = std::make_unique<BUILD_STATE>();
+			auto& st = *job.state;
+			st.start = start;
+			program.generation = executor->m_codeGeneration;
+			program.members.clear();
+			program.ranges.clear();
+			program.dynamicExits = 0;
+			program.stickySkipped = g_programStickyDead && !StatusReaderPresent(context);
+			st.contextFields = ContextFields(context);
+			st.tracked = {offsetof(MIPSSTATE, nPC), offsetof(MIPSSTATE, nDelayedJumpAddr)};
+			for(uint32_t field : st.contextFields) st.tracked.push_back(field);
+			st.dynamicTargets = program.roots;
+		}
+		auto& st = *job.state;
+		const auto buildStart = st.start;
+		const auto& contextFields = st.contextFields;
+		const auto& tracked = st.tracked;
+		auto& captured = st.captured;
 		std::string failure;
 		auto capture = [&](uint32_t address) -> const CAPTURED* {
 			auto found = captured.find(address);
-			if(found != captured.end()) return &found->second;
+			//(an entry a member cache hit left has no IR: captured now)
+			if((found != captured.end()) && !found->second.raw.blocks.empty()) return &found->second;
+			Trace("prepare", address);
 			auto block = executor->PrepareBlockAt(address);
+			Trace("prepared", address);
 			if(!block)
 			{
 				failure = "no block";
@@ -781,6 +913,7 @@ namespace
 			CVuBasicBlock::g_stickySegments = g_stickySegments;
 			std::string error;
 			bool ok = CaptureBlock(*vuBlock, c.raw, error);
+			Trace("captured", address);
 			CVuBasicBlock::g_flagsDeadOutside = false;
 			CVuBasicBlock::g_skipSticky = false;
 			CVuBasicBlock::g_stickySegments = false;
@@ -790,18 +923,19 @@ namespace
 				return nullptr;
 			}
 			if(g_programNoQuota) NoQuotaExits(c.raw);
-			for(const auto& range : macRanges) program.ranges.push_back(range);
+			c.ranges = macRanges;
 			CODE_RANGE own;
 			own.begin = c.begin;
 			own.end = c.end + 4;
 			own.hash = HashRange(context, own.begin, own.end);
-			program.ranges.push_back(own);
+			c.ranges.push_back(own);
+			for(const auto& range : c.ranges) program.ranges.push_back(range);
 			return &(captured[address] = std::move(c));
 		};
-		std::vector<CLONE> clones;
-		std::map<std::pair<uint32_t, KNOWN_SET>, size_t> cloneOf;
-		std::map<uint32_t, size_t> copies;
-		std::vector<size_t> work;
+		auto& clones = st.clones;
+		auto& cloneOf = st.cloneOf;
+		auto& copies = st.copies;
+		auto& work = st.work;
 		auto cloneFor = [&](uint32_t address, KNOWN_SET known) -> size_t {
 			//(only the context fields: nPC is the address, the delayed jump none)
 			KNOWN_SET ctx;
@@ -827,24 +961,69 @@ namespace
 			return clones.size() - 1;
 		};
 		//The entry: no saved integer branch register (BeginProgramContext; RunProgram checks)
-		cloneFor(program.entry & 0x3FFF, {{offsetof(MIPSSTATE, savedNextBlockIntRegIdx), 0}});
-		std::vector<uint32_t> dynamicTargets = program.roots; //where JR exits are looked up
-		std::vector<std::pair<uint32_t, size_t>> dynamic;
-		bool dynamicMade = false;
+		if(first) cloneFor(program.entry & 0x3FFF, {{offsetof(MIPSSTATE, savedNextBlockIntRegIdx), 0}});
+		auto& dynamicTargets = st.dynamicTargets;
+		auto& dynamic = st.dynamic;
+		auto& dynamicMade = st.dynamicMade;
+		bool madeOne = false; //(a slice makes at least one member: the build always goes on)
 		for(;;)
 		{
 			while(!work.empty())
 			{
+				if((budgetMs > 0) && madeOne)
+				{
+					double spent = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+					if(spent > budgetMs)
+					{
+						st.ms += spent;
+						job.sliced = true;
+						Trace("slice ends", program.entry);
+						return;
+					}
+				}
+				madeOne = true;
 				size_t index = work.back();
 				work.pop_back();
 				if(clones.size() > MAX_MEMBERS) return Fail(program, "too many blocks");
+				if(!(index & 15))
+					Progress(program.entry, 0, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - buildStart).count(), index);
 				uint32_t address = clones[index].address;
 				KNOWN_SET ctx = clones[index].context;
 				//(the address as nPC holds it: the JIT's PC is not wrapped to micro memory's size, and
 				//link registers are made from it; the code is micro memory's, wrapped)
-				const CAPTURED* c = capture(address & 0x3FFF);
+				//Made before (relearns, code changes elsewhere): the optimized member and its exits again
+				auto cacheKey = std::make_tuple(address, ctx, program.stickySkipped);
+				auto cached = g_memberCache.find(cacheKey);
+				if((cached != g_memberCache.end()) && !RangesUnchanged(context, cached->second.ranges))
+				{
+					g_memberCache.erase(cached);
+					cached = g_memberCache.end();
+				}
+				const CAPTURED* c = nullptr;
+				CFunction f;
+				std::map<uint32_t, KNOWN_SET> exits;
+				if(cached != g_memberCache.end())
+				{
+					g_state.memberHits++;
+					auto slot = captured.find(address & 0x3FFF);
+					if(slot == captured.end())
+					{
+						CAPTURED entry;
+						entry.begin = cached->second.begin;
+						entry.end = cached->second.end;
+						entry.ranges = cached->second.ranges;
+						for(const auto& range : entry.ranges) program.ranges.push_back(range);
+						slot = captured.emplace(address & 0x3FFF, std::move(entry)).first;
+					}
+					c = &slot->second;
+					f = cached->second.f;
+					exits = cached->second.exits;
+				}
+				else
+				{
+				c = capture(address & 0x3FFF);
 				if(!c) return Fail(program, failure);
-				CFunction f = c->raw;
+				f = c->raw;
 				//nPC stored as the constant it is first (the blocks' nPC-relative branch targets fold)
 				{
 					CInst constant;
@@ -869,9 +1048,18 @@ namespace
 				OPT_STATS ignored;
 				g_contextFreeCall = ContextFreeCall;
 				Optimize(f, ignored);
+				Trace("optimized", address);
 				g_contextFreeCall = nullptr;
-				std::map<uint32_t, KNOWN_SET> exits;
 				PropagateKnownFields(f, entryKnown, tracked, false, &exits);
+				if(g_memberCache.size() >= MAX_CACHED_MEMBERS) g_memberCache.clear();
+				auto& entry = g_memberCache[cacheKey];
+				entry.begin = c->begin;
+				entry.end = c->end;
+				entry.ranges = c->ranges;
+				entry.f = f;
+				entry.exits = exits;
+				g_state.memberMisses++;
+				}
 				if(const char* dump = std::getenv("VUAOT_DUMP"))
 					if(!std::strcmp(dump, "all") || (std::strtoul(dump, nullptr, 16) == c->begin))
 						if(FILE* file = std::fopen("vuaot_dump.txt", "a"))
@@ -945,12 +1133,32 @@ namespace
 			member.pairs = (c.end - c.begin) / 8 + 1;
 			program.members.push_back(std::move(member));
 		}
+		{
+			double ms = st.ms + std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+			program.phaseMs[0] += ms;
+			Progress(program.entry, 0, ms, clones.size());
+		}
+		job.clones = std::move(clones);
+		job.dynamic = std::move(dynamic);
+		job.buildStart = buildStart;
+		job.ready = true;
+		job.state.reset();
+	}
+
+	//The rest of a build, the part that needs no VU state (the worker's, background): one function
+	//of the members, optimized, scheduled, as ARM code (bytes: made executable when installed)
+	void Finish(PROGRAM& program, BUILD_JOB& job)
+	{
+		auto& clones = job.clones;
+		auto& dynamic = job.dynamic;
+		auto start = std::chrono::steady_clock::now();
 		auto lap = [&](int phase) {
 			auto now = std::chrono::steady_clock::now();
-			g_state.phaseMs[phase] += std::chrono::duration<double, std::milli>(now - start).count();
+			double ms = std::chrono::duration<double, std::milli>(now - start).count();
+			program.phaseMs[phase] += ms;
 			start = now;
+			Progress(program.entry, phase, ms, clones.size());
 		};
-		lap(0);
 		program.ir = StitchProgram(clones, dynamic, &program.blockMember, &program.memberEntry);
 		KnownProgramFields(program.ir, program.entry & 0x3FFF);
 		lap(1);
@@ -960,66 +1168,263 @@ namespace
 		g_promoteMaxI32 = g_programPromoteI32;
 		g_promoteMaxV128 = g_programPromoteV128;
 		g_contextFreeCall = ContextFreeCall;
-		Optimize(program.ir, g_state.optStats);
+		if(!g_programProgress.empty())
+		{
+			g_markEntry = program.entry;
+			g_markLast = std::chrono::steady_clock::now();
+			g_passMark = PassMarkLog;
+		}
+		Optimize(program.ir, program.optStats);
 		g_contextFreeCall = nullptr;
 		g_promoteAcrossCalls = false;
 		g_promoteStraight = false;
 		g_promoteMaxI32 = 0;
 		g_promoteMaxV128 = 0;
 		lap(2);
-		if(g_scheduleMaxLive) Schedule(program.ir, g_state.schedStats, g_scheduleMaxLive);
+		if(g_scheduleMaxLive) Schedule(program.ir, program.schedStats, g_scheduleMaxLive);
 		lap(3);
 		program.irInstructions = CountInstructions(program.ir);
 		std::string error;
 		program.armOk = CompileArm(program.ir, program.arm, error, &program.armInfo, nullptr);
 		if(!program.armOk) program.armError = error;
+		g_passMark = nullptr;
 		lap(4);
+		program.finished = true;
 		if(!program.armOk && g_programArm) return Fail(program, "arm: " + error);
-		if(program.armOk && g_programArm) program.code = std::make_unique<CMemoryFunction>(program.arm.data(), program.arm.size());
 		program.ok = true;
 		program.reason.clear();
-		program.compileMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - buildStart).count();
-		g_state.compileMs += program.compileMs;
-		g_state.compiles++;
+		program.compileMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - job.buildStart).count();
 	}
 
+	//Counters (structs of uint64_t only)
+	template <typename T>
+	void AddStats(T& to, const T& from)
+	{
+		static_assert(sizeof(T) % sizeof(uint64_t) == 0, "uint64_t counters only");
+		auto* a = reinterpret_cast<uint64_t*>(&to);
+		auto* b = reinterpret_cast<const uint64_t*>(&from);
+		for(size_t n = 0; n < sizeof(T) / sizeof(uint64_t); n++) a[n] += b[n];
+	}
+
+	//Made programs given their code (VU thread: executable memory) and counted
+	void Install(PROGRAM& program)
+	{
+		if(program.ok && g_programArm) program.code = std::make_unique<CMemoryFunction>(program.arm.data(), program.arm.size());
+		for(int p = 0; p < 5; p++) g_state.phaseMs[p] += program.phaseMs[p];
+		AddStats(g_state.optStats, program.optStats);
+		AddStats(g_state.schedStats, program.schedStats);
+		if(program.finished)
+		{
+			g_state.compileMs += program.compileMs;
+			g_state.compiles++;
+		}
+	}
+
+	//The background compiler: one thread, jobs in order
+	struct WORKER
+	{
+		std::mutex mutex;
+		std::condition_variable wake;
+		std::deque<std::unique_ptr<BUILD_JOB>> queue, done;
+		std::set<uint32_t> pending; //entries with a job queued or being made (VU thread only)
+		//(pthread: the optimizer needs a bigger stack than std::thread's on the Vita)
+		pthread_t thread;
+		bool started = false;
+		bool stop = false;
+		~WORKER()
+		{
+			if(!started) return;
+			{
+				std::lock_guard<std::mutex> lock(mutex);
+				stop = true;
+			}
+			wake.notify_all();
+			pthread_join(thread, nullptr);
+		}
+		static void* Entry(void* self)
+		{
+			static_cast<WORKER*>(self)->Run();
+			return nullptr;
+		}
+		void Run()
+		{
+			Note("worker started", 0);
+			if(g_programWorkerStart) g_programWorkerStart();
+			Note("worker set up", 0);
+			for(;;)
+			{
+				std::unique_ptr<BUILD_JOB> job;
+				{
+					std::unique_lock<std::mutex> lock(mutex);
+					wake.wait(lock, [&] { return stop || !queue.empty(); });
+					if(stop) return;
+					job = std::move(queue.front());
+					queue.pop_front();
+				}
+				Note("worker job", job->program->entry);
+				Finish(*job->program, *job);
+				Note("worker done", job->program->entry);
+				job->clones.clear();
+				job->dynamic.clear();
+				std::lock_guard<std::mutex> lock(mutex);
+				done.push_back(std::move(job));
+			}
+		}
+		void Push(std::unique_ptr<BUILD_JOB> job)
+		{
+			pending.insert(job->program->entry);
+			if(!started)
+			{
+				pthread_attr_t attr;
+				pthread_attr_init(&attr);
+				pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
+				started = pthread_create(&thread, &attr, Entry, this) == 0;
+				pthread_attr_destroy(&attr);
+				if(!started)
+				{
+					//No thread: made here (installed at the next start), and from now on as they are needed
+					g_programBackground = false;
+					Finish(*job->program, *job);
+					std::lock_guard<std::mutex> lock(mutex);
+					done.push_back(std::move(job));
+					return;
+				}
+			}
+			{
+				std::lock_guard<std::mutex> lock(mutex);
+				queue.push_back(std::move(job));
+			}
+			wake.notify_one();
+		}
+		std::deque<std::unique_ptr<BUILD_JOB>> TakeDone()
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			std::deque<std::unique_ptr<BUILD_JOB>> out;
+			out.swap(done);
+			return out;
+		}
+	};
+	WORKER g_worker;
+
+	//A refused program: checked again only when the code changes
+	void Refused(PROGRAM& program, CMIPS& context)
+	{
+		program.generation = context.m_executor->m_codeGeneration;
+		if(program.ranges.empty())
+		{
+			CODE_RANGE all;
+			all.begin = 0;
+			all.end = 0x4000;
+			all.hash = HashRange(context, 0, 0x4000);
+			program.ranges.push_back(all);
+		}
+	}
+
+	//Programs the worker made: installed while the code they were made from is still there
+	void InstallDone(CMIPS& context)
+	{
+		if(g_worker.pending.empty()) return;
+		for(auto& job : g_worker.TakeDone())
+		{
+			auto& program = job->program;
+			g_worker.pending.erase(program->entry);
+			if(!RangesUnchanged(context, program->ranges) ||
+			   (program->stickySkipped != (g_programStickyDead && !StatusReaderPresent(context))))
+			{
+				Note("discarded", program->entry);
+				g_state.discarded++;
+				continue;
+			}
+			Install(*program);
+			Note(program->ok ? "installed" : "installed (refused)", program->entry);
+			if(!program->ok) Refused(*program, context);
+			program->generation = context.m_executor->m_codeGeneration;
+			auto& slot = g_state.programs[program->entry];
+			//(roots learnt while it was made: kept, made again later)
+			if(slot)
+				for(uint32_t root : slot->roots)
+					if(std::find(program->roots.begin(), program->roots.end(), root) == program->roots.end())
+					{
+						program->roots.push_back(root);
+						program->rebuild = true;
+					}
+			slot = std::move(program);
+		}
+	}
+
+	//The program at 'address' as made for the code there now; null: being made (background)
 	PROGRAM* Find(CMIPS& context, uint32_t address)
 	{
+		InstallDone(context);
 		uint32_t generation = context.m_executor->m_codeGeneration;
-		auto& slot = g_state.programs[address & 0x3FFF];
-		if(slot && slot->rebuild && (slot->runs >= 16)) //(JR targets learnt over a few runs: made again once for all)
+		uint32_t entry = address & 0x3FFF;
+		auto& slot = g_state.programs[entry];
+		bool valid = false;
+		if(slot)
 		{
-			g_state.relearns++;
-		}
-		else if(slot)
-		{
-			if(slot->generation == generation) return slot.get();
-			if(RangesUnchanged(context, slot->ranges) &&
-			   (slot->stickySkipped == (g_programStickyDead && !StatusReaderPresent(context))))
+			if(slot->generation == generation) valid = true;
+			else if(RangesUnchanged(context, slot->ranges) &&
+			        (slot->stickySkipped == (g_programStickyDead && !StatusReaderPresent(context))))
 			{
 				slot->generation = generation;
-				return slot.get();
+				valid = true;
 			}
-			g_state.recompiles++;
 		}
-		std::vector<uint32_t> roots = slot ? slot->roots : std::vector<uint32_t>();
-		slot = std::make_unique<PROGRAM>();
-		slot->entry = address & 0x3FFF;
-		slot->roots = std::move(roots);
-		Build(*slot, context);
-		if(!slot->ok)
+		//(JR targets learnt over a few runs: made again once for all)
+		bool relearn = valid && slot->rebuild && (slot->runs >= 16);
+		static bool sliceRead = false;
+		if(!sliceRead)
 		{
-			//Refused: checked again only when the code changes
-			slot->generation = generation;
-			if(slot->ranges.empty())
-			{
-				CODE_RANGE all;
-				all.begin = 0;
-				all.end = 0x4000;
-				all.hash = HashRange(context, 0, 0x4000);
-				slot->ranges.push_back(all);
-			}
+			sliceRead = true;
+			double sliceMs = 0, gapMs = 0;
+			if(const char* slice = std::getenv("VUAOT_SLICE"))
+				if((std::sscanf(slice, "%lf,%lf", &sliceMs, &gapMs) == 2) && (sliceMs >= 0) && (sliceMs < 1000) && (gapMs >= 0) && (gapMs < 1000))
+				{
+					g_sliceMs = sliceMs;
+					g_sliceGapMs = gapMs;
+				}
+			if(!g_programProgress.empty())
+				if(FILE* file = std::fopen(g_programProgress.c_str(), "a"))
+				{
+					std::fprintf(file, "slices of %d us, %d us apart\n", static_cast<int>(g_sliceMs * 1000), static_cast<int>(g_sliceGapMs * 1000));
+					std::fclose(file);
+				}
 		}
+		auto building = g_building.find(entry);
+		if(building == g_building.end())
+		{
+			if((valid && !relearn) || g_worker.pending.count(entry)) return valid ? slot.get() : nullptr;
+		}
+		//(background: members made a slice at a time, a gap between slices)
+		if(g_programBackground && (std::chrono::steady_clock::now() - g_lastSlice < std::chrono::duration<double, std::milli>(g_sliceGapMs)))
+			return valid ? slot.get() : nullptr;
+		if(building == g_building.end())
+		{
+			if(relearn) g_state.relearns++;
+			else if(slot) g_state.recompiles++;
+			auto job = std::make_unique<BUILD_JOB>();
+			job->program = std::make_unique<PROGRAM>();
+			job->program->entry = entry;
+			if(slot) job->program->roots = slot->roots;
+			if(relearn) slot->rebuild = false;
+			building = g_building.emplace(entry, std::move(job)).first;
+		}
+		Build(*building->second->program, context, *building->second, g_programBackground ? g_sliceMs : 0);
+		if(g_programBackground) g_lastSlice = std::chrono::steady_clock::now();
+		if(building->second->sliced) return valid ? slot.get() : nullptr;
+		std::unique_ptr<BUILD_JOB> owned = std::move(building->second);
+		g_building.erase(building);
+		auto& job = *owned;
+		if(job.ready && g_programBackground)
+		{
+			g_worker.Push(std::move(owned));
+			return valid ? slot.get() : nullptr;
+		}
+		auto program = std::move(job.program);
+		if(job.ready) Finish(*program, job);
+		Install(*program);
+		if(!program->ok) Refused(*program, context);
+		slot = std::move(program);
 		return slot.get();
 	}
 
@@ -1285,12 +1690,12 @@ namespace
 				first = n;
 				break;
 			}
-		Log("  trace: program %zu members, JIT %zu blocks; first difference at %zu\n", other.size(), jit.size(), first);
+		Log("  trace: program %" PRIuPTR " members, JIT %" PRIuPTR " blocks; first difference at %" PRIuPTR "\n", other.size(), jit.size(), first);
 		size_t from = (first > 4) ? first - 4 : 0;
 		for(size_t n = from; (n < first + 3) && (n < std::max(other.size(), jit.size())); n++)
 		{
 			char line[512];
-			int len = std::snprintf(line, sizeof(line), "  %c%zu: program %04X jit %04X", (n == first) ? '>' : ' ', n,
+			int len = std::snprintf(line, sizeof(line), "  %c%" PRIuPTR ": program %04X jit %04X", (n == first) ? '>' : ' ', n,
 			                        (n < other.size()) ? other[n].address : 0xFFFF, (n < jit.size()) ? jit[n].address : 0xFFFF);
 			for(int r = 1; (r < 16) && (len > 0) && (static_cast<size_t>(len) < sizeof(line)); r++)
 			{
@@ -1383,7 +1788,7 @@ namespace
 			g_state.mismatches++;
 			if(g_state.logged++ < 40)
 			{
-				Log("MISMATCH program %04X (run %llu): ended %d/%d, kicks %zu/%zu, %zu state words, %zu memory words\n", program.entry,
+				Log("MISMATCH program %04X (run %llu): ended %d/%d, kicks %" PRIuPTR "/%" PRIuPTR ", %" PRIuPTR " state words, %" PRIuPTR " memory words\n", program.entry,
 				    static_cast<unsigned long long>(program.runs), otherEnded ? 1 : 0, 1, kicksOther.size(), kicksJit.size(), stateDiffs.size(), memoryDiffs);
 				for(size_t n = 0; n < stateDiffs.size() && n < 12; n++)
 				{
@@ -1391,7 +1796,7 @@ namespace
 					std::memcpy(&x, a + stateDiffs[n], 4);
 					std::memcpy(&y, b + stateDiffs[n], 4);
 					std::memcpy(&z, reinterpret_cast<const uint8_t*>(&before) + stateDiffs[n], 4);
-					Log("  state+%zu program %08X jit %08X (before %08X)\n", stateDiffs[n], x, y, z);
+					Log("  state+%" PRIuPTR " program %08X jit %08X (before %08X)\n", stateDiffs[n], x, y, z);
 				}
 				if(g_state.logged == 1) TraceMismatch(program, context, before, memoryBefore, memory, memorySize);
 				if(memoryDiffs)
@@ -1407,15 +1812,33 @@ namespace
 	}
 }
 
+std::string VuRec::g_programProgress;
+
 bool VuRec::RunProgram(CVpu& vpu, uint32_t address)
 {
 	if(g_programMode == PROGRAM_MODE::OFF) return false;
+	if(!g_programReport.empty())
+	{
+		//(here: the VU thread changes the state the report reads)
+		static auto lastReport = std::chrono::steady_clock::now();
+		auto now = std::chrono::steady_clock::now();
+		if(now - lastReport > std::chrono::seconds(5))
+		{
+			lastReport = now;
+			WriteProgramReport(g_programReport);
+		}
+	}
 	auto& context = vpu.GetContext();
 	g_state.runs++;
 	if(context.m_State.nPC != (address & 0x3FFF)) return false; //(KnownEntryPc)
 	if(context.m_State.nDelayedJumpAddr != MIPS_INVALID_PC) return false;
 	if(context.m_State.savedNextBlockIntRegIdx != 0) return false; //(KnownProgramFields)
 	PROGRAM* program = Find(context, address);
+	if(!program)
+	{
+		g_state.pendingRuns++;
+		return false;
+	}
 	if(!program->ok || (g_programArm && !program->code))
 	{
 		g_state.refused++;
@@ -1451,8 +1874,8 @@ std::string VuRec::ProgramSummary()
 	auto& s = g_state;
 	out << "vuaot (" << (g_programArm ? "arm" : "interpreter") << (g_programMode == PROGRAM_MODE::VERIFY ? ", verify" : "") << "): " << s.runs
 	    << " program starts, " << s.ended << " ended in program code, " << s.stopped << " stopped early, " << s.bailed << " bailed, " << s.refused
-	    << " refused; " << s.compiles << " programs compiled (" << s.recompiles << " again after code changes, " << s.relearns << " with learnt JR targets), "
-	    << s.compileMs << " ms\n";
+	    << " refused; " << s.compiles << " programs compiled (" << s.recompiles << " again after code changes, " << s.relearns << " with learnt JR targets; members " << s.memberHits << " reused, " << s.memberMisses << " made), "
+	    << s.compileMs << " ms; " << s.pendingRuns << " starts while being made, " << s.discarded << " made for changed code\n";
 	out << "  compile ms: members " << s.phaseMs[0] << ", stitch " << s.phaseMs[1] << ", optimize " << s.phaseMs[2] << ", schedule " << s.phaseMs[3]
 	    << ", arm " << s.phaseMs[4] << "\n";
 	if(g_programMode == PROGRAM_MODE::VERIFY)
@@ -1491,14 +1914,16 @@ std::string VuRec::ProgramSummary()
 		out << "\n";
 	}
 	std::vector<const PROGRAM*> sorted;
-	for(const auto& [entry, program] : s.programs) sorted.push_back(program.get());
+	//(a null slot: Find looked the entry up while its program is being made)
+	for(const auto& [entry, program] : s.programs)
+		if(program) sorted.push_back(program.get());
 	std::sort(sorted.begin(), sorted.end(), [](const PROGRAM* x, const PROGRAM* y) { return x->runs > y->runs; });
 	for(size_t n = 0; n < sorted.size() && n < 24; n++)
 	{
 		const auto& p = *sorted[n];
 		char line[512];
 		std::string status = p.ok ? (p.armError.empty() ? std::string("ok") : "ok (no ARM: " + p.armError + ")") : p.reason;
-		std::snprintf(line, sizeof(line), "  %04X: %s, %llu runs (%llu ended, %llu stopped), %zu blocks (%u JR), %zu IR, %zu ARM bytes, %.1f ms; %.1f ARM per pair, %llu mismatches\n", p.entry,
+		std::snprintf(line, sizeof(line), "  %04X: %s, %llu runs (%llu ended, %llu stopped), %" PRIuPTR " blocks (%u JR), %" PRIuPTR " IR, %" PRIuPTR " ARM bytes, %.1f ms; %.1f ARM per pair, %llu mismatches\n", p.entry,
 		              status.c_str(), static_cast<unsigned long long>(p.runs), static_cast<unsigned long long>(p.ended), static_cast<unsigned long long>(p.stopped), p.members.size(), p.dynamicExits, p.irInstructions, p.arm.size(), p.compileMs,
 		              p.pairsRun ? static_cast<double>(p.armDynamic) / static_cast<double>(p.pairsRun) : 0.0, static_cast<unsigned long long>(p.mismatches));
 		out << line;

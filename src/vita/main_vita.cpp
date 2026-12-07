@@ -99,6 +99,7 @@
 #include "vurec/VuRecVerify.h"
 #include "eerec/EeRecRun.h"
 #include "vurec/VuRecOpt.h"
+#include "vurec/VuRecProgram.h"
 #include "ee/Vpu.h"
 
 // Memory layout: the newlib heap holds the emulated PS2 (EE/IOP RAM, VU, GS
@@ -207,6 +208,7 @@ static void RunMemBench()
 	std::fclose(out);
 }
 
+void FastNewStats(uint32_t& smallFallbacks, uint32_t& largeAllocations, uint32_t& lockSleeps, uint32_t& fullestClass, uint32_t& fullestUsed); //FastNew.cpp
 extern "C" void* vitaps2_jit_alloc(size_t size);
 extern "C" void vitaps2_jit_free(void* ptr);
 extern "C" void vitaps2_jit_begin_write();
@@ -372,6 +374,9 @@ namespace
 	// vurec=1: VU1 blocks run as VuRec code (docs/VU_RECOMPILER.md); 2: VuRec code and the JIT both
 	// run each block and are compared (vurec_verify.txt, vurec_summary.txt); 0: the JIT alone
 	int g_eerecMode = 0; //EeRec (docs/EE_RECOMPILER.md): 1 run, 2 verify against the IR interpreter (off)
+	bool g_vuaotBackground = true; //vuaot: programs made on a thread of their own (core g_vuaotCore, low priority)
+	uint32_t g_vuaotCore = 3; //(the mixer's core: it sleeps between buffers; 2 when core 3 is not available)
+	int g_vuaotMode = 0; //VU1 programs compiled whole (docs/VU_AOT_PLAN.md): 1 run as ARM, 2 verify against the JIT (vuaot.txt; off)
 	int g_vurecMode = 1; //on since 29 Nov: SH2 1.83 to 2.05 fps (VU1 programs 353 to 301 ms a game frame), RE4 unchanged
 	SceUID g_gsThreadId = -1;
 	uint64_t g_gsStateCounts[8] = {}; //samples by the lowest set bit of the raw status (check of the mapping)
@@ -659,6 +664,9 @@ namespace
 		else if(key == "eerec_dispatch") EeRec::g_inlineDispatch = value != 0; //EeRec traces: exits look the next block up inline (on)
 		else if(key == "eerec_quota_r9") EeRec::g_quotaR9 = value != 0; //EeRec traces: the cycle quota in r9 (on)
 		else if(key == "eerec_regions") EeRec::g_regions = value != 0;   //EeRec: the JIT's multi-block regions (on); off: single blocks
+		else if(key == "vuaot_background") g_vuaotBackground = value != 0; //vuaot: programs made on their own thread (on)
+		else if(key == "vuaot_core") g_vuaotCore = static_cast<uint32_t>(value); //vuaot: that thread's core (3)
+		else if(key == "vuaot") g_vuaotMode = static_cast<int>(value); //VU1 programs compiled whole: 1 run, 2 verify against the JIT (off; after re4_skin, which keeps its programs)
 		else if(key == "vurec") g_vurecMode = static_cast<int>(value); //VU1 recompiler: 1 run, 2 verify against the JIT (off)
 		else if(key == "vu_short_minmax") VUShared::g_shortComparable = value != 0; //MINI/MAX compare keys with one constant (same results; on since 28 Nov: SH2 VU1 366 to 351 ms)
 		else if(key == "vu1_async_while_running") CVpu::g_asyncWhileRunning = value != 0; //the worker takes queued VIF1 data between a long program's slices (on)
@@ -1382,6 +1390,31 @@ namespace
 			if(g_vurecMode)
 				VuRec::StartVerify(session->GetVm()->m_ee->m_vpu1->GetContext(), PS2::VUMEM1SIZE, VITAPS2_DATA_DIR "/vurec_verify.txt", true,
 				                   (g_vurecMode == 2) ? VuRec::MODE::VERIFY_ARM : (g_vurecMode == 3) ? VuRec::MODE::BENCH_ARM : VuRec::MODE::RUN_ARM);
+			if(g_vuaotMode)
+			{
+				VuRec::g_programMode = (g_vuaotMode == 2) ? VuRec::PROGRAM_MODE::VERIFY : VuRec::PROGRAM_MODE::RUN;
+				VuRec::g_programProgress = VITAPS2_DATA_DIR "/vuaot_progress.txt";
+				VuRec::g_programReport = VITAPS2_DATA_DIR "/vuaot.txt";
+				VuRec::g_programBackground = g_vuaotBackground;
+				uint32_t vuaotMask = VitaCores::Mask(g_vuaotCore);
+				VuRec::g_programWorkerStart = [vuaotMask]() {
+					sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), vuaotMask);
+					//(not the lowest: on a busy core a starved compiler holding the JIT's write lock or
+					//the allocator's stops the emulation)
+					sceKernelChangeThreadPriority(sceKernelGetThreadId(), 180);
+				};
+				VuRec::g_programProgressExtra = []() {
+					uint32_t small = 0, large = 0, sleeps = 0, fullestClass = 0, fullestUsed = 0;
+					FastNewStats(small, large, sleeps, fullestClass, fullestUsed);
+					char text[128];
+					std::snprintf(text, sizeof(text), " [alloc: %u small from malloc, %u large, %u lock sleeps, class %u at %u KB]", small, large, sleeps,
+					              (fullestClass + 1) * 8, fullestUsed / 1024);
+					return std::string(text);
+				};
+				std::remove(VuRec::g_programProgress.c_str());
+				auto previous = CVpu::g_nativeProgram;
+				CVpu::g_nativeProgram = [previous](CVpu& vpu, uint32 address) { return (previous && previous(vpu, address)) || VuRec::RunProgram(vpu, address); };
+			}
 			session->Boot(path);
 			if(settings.eeSlice != 0) session->GetVm()->SetEeTickStep(static_cast<int>(settings.eeSlice));
 			if(settings.iopRate != 100) session->GetVm()->SetIopRatePercent(static_cast<int>(settings.iopRate));

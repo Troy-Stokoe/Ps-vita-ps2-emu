@@ -26,6 +26,12 @@ namespace VuRec
 	//Field forwarding, folding (constants, x + c chains, compares of the same base + offsets),
 	//dead stores, dead code. Results are unchanged (checked by the verification harness).
 	void Optimize(CFunction&, OPT_STATS&);
+	//Called after each pass of Optimize and CompileArm with its name (timing; null: not)
+	extern thread_local void (*g_passMark)(const char*);
+	inline void PassMark(const char* name)
+	{
+		if(g_passMark) g_passMark(name);
+	}
 	extern bool g_promoteFields; //fields as SSA values in functions with a loop (on)
 	//EeRec traces: fields promoted in functions without a loop too (stores sunk to the exits)
 	extern thread_local bool g_promoteStraight;

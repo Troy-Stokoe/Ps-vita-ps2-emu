@@ -92,3 +92,51 @@ A program known whole (all code reachable from its entries, up to the E bit) all
   unproven falls back, so a wrong assumption costs speed, not correctness.
 - The Vita's 512 KB L2: whole-program code for many programs at once; measure the footprint.
 - For RE4 itself the gain is mostly in generality until the emulation thread gets faster.
+
+## Progress (7 Dec 2026)
+
+Program mode is `VuRecProgram.cpp` (host `--vuaot`, `--vuaot-verify`; Vita `vuaot=1` run, `vuaot=2`
+verify against the JIT, off by default).
+
+- PC, RE4 gameplay, 150 frames, `--vuaot-verify --vu-no-loop-variant`: 0 mismatches in 38,897
+  program runs, 24.21 ARM instructions per VU cycle (the loop variant is not exact against the
+  plain JIT, so it is left out when verifying).
+- Vita, ARM code, `vuaot=2`: 0 mismatches (first 276 runs compared, synchronous compile).
+- Exits are resolved statically with a value-set lattice (up to 4 constants per field, EQ/NE edges
+  narrow). Play's VU JIT keeps nPC unwrapped (above 0x3FFF after JR): members are captured at
+  `address & 0x3FFF` but keep the full PC as their constant; that fixed the last mismatches.
+- XGKICK and XTOP/XITOP calls are context free: fields stay known across them.
+- Context clones (members copied per known VI context) measured: 0.1% fewer instructions for 50%
+  more code. Off. Whole-program field promotion (4/4): 24.54, worse. Off.
+- Compile time. The Vita ran 3008's first compile more than 750 times slower than the PC (the ARM
+  back end never ended in 60 s). Causes: dense blocks x values liveness bit sets (hundreds of MB)
+  and `std::set` word sets in dead store analysis. Now per-value liveness and bit sets: PC compile
+  15.8 s to 6.3 s for 56 programs, ARM back end 7.0 s to 0.5 s, same code to the byte. Vita: a
+  ~180-member program about 2.5-3 s (optimize ~1.9 s, mostly field forwarding and CSE).
+- Members are cached across builds (48 of 56 builds are relearns of the same blocks): members
+  phase 5.7 s to 0.4 s on the PC.
+- Background compile (`vuaot_background`, on for the Vita; host `--vuaot-background`): the VU
+  thread captures members, a worker thread stitches, optimizes and makes ARM code; the JIT (or the
+  program as it was, for a relearn) runs meanwhile. PC: 0 mismatches.
+
+- Members are made a slice at a time in background mode (2 ms per program start, then 6 ms
+  without; `VUAOT_SLICE=ms,gap` on the PC): the VU thread spent 4.5 s on 3008's 181 members in
+  one go on the Vita (35 ms on the PC). Slicing showed a bug of the member cache: a hit left a
+  capture entry without IR, and a later miss at the same address (another context) used it.
+  Fixed. PC, background: 0 mismatches.
+- Field forwarding finds overlapping fields by lookup instead of a scan of all known fields
+  (same code to the byte; PC optimize 3.4 s to 3.05 s).
+- **What the first Vita tries really showed** (av7, av8): the emulation stopped for 35 s to over
+  120 s with the EE thread in the JIT (`ps2_JIT` 0.9-1.0). That was the cold EE JIT cache every
+  newly pushed eboot starts with, not vuaot: compare runs only on a warm cache (a run without a
+  push after the push). On the way the allocator (`FastNew.cpp`) was found full: its fixed 512 KB
+  region for 56-byte blocks filled during the boot, and 285,000 small blocks went to newlib's
+  malloc (a kernel lock each). FastNew now grows: 256 KB chunks per size class from 4 MB slabs, a
+  table of chunks for delete (warm baseline with it: 340 game frames in 90 s, against 346).
+- **The crash at about 16-20 s on the Vita** (av13-av15, run and verify alike): the 5-second
+  report on the VU thread sorted the program map, which holds a null slot for each entry
+  `Find` looked up while its program is still being made. Slicing keeps those slots null for
+  seconds. The report skips them.
+
+Next: A/B `vuaot=1` against VuRec blocks on a warm JIT cache; a disk cache of the programs so
+compiles are paid once per game.

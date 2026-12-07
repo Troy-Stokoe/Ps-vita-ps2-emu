@@ -17,6 +17,77 @@ using namespace VuRec;
 
 namespace
 {
+	//4-byte context words as bits (dead store analysis: a set per block, copied and compared often;
+	//std::set's nodes made it slow on the Vita)
+	class WORD_SET
+	{
+	public:
+		void insert(uint32_t w)
+		{
+			size_t i = w / 4;
+			if(i / 64 >= m_bits.size()) m_bits.resize(i / 64 + 1, 0);
+			m_bits[i / 64] |= 1ULL << (i % 64);
+		}
+		void erase(uint32_t w)
+		{
+			size_t i = w / 4;
+			if(i / 64 < m_bits.size()) m_bits[i / 64] &= ~(1ULL << (i % 64));
+		}
+		size_t count(uint32_t w) const
+		{
+			size_t i = w / 4;
+			return (i / 64 < m_bits.size()) ? ((m_bits[i / 64] >> (i % 64)) & 1) : 0;
+		}
+		void clear()
+		{
+			std::fill(m_bits.begin(), m_bits.end(), 0);
+		}
+		bool empty() const
+		{
+			for(uint64_t b : m_bits)
+				if(b) return false;
+			return true;
+		}
+		bool operator==(const WORD_SET& other) const
+		{
+			size_t n = std::max(m_bits.size(), other.m_bits.size());
+			for(size_t i = 0; i < n; i++)
+				if(Word(i) != other.Word(i)) return false;
+			return true;
+		}
+		bool operator!=(const WORD_SET& other) const
+		{
+			return !(*this == other);
+		}
+		WORD_SET& operator&=(const WORD_SET& other)
+		{
+			for(size_t i = 0; i < m_bits.size(); i++) m_bits[i] &= other.Word(i);
+			return *this;
+		}
+		//this \ other
+		void Subtract(const WORD_SET& other)
+		{
+			for(size_t i = 0; i < m_bits.size(); i++) m_bits[i] &= ~other.Word(i);
+		}
+		template <typename F>
+		void RemoveIf(F&& remove)
+		{
+			for(size_t i = 0; i < m_bits.size(); i++)
+				for(uint64_t bits = m_bits[i]; bits; bits &= bits - 1)
+				{
+					uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bits));
+					if(remove(static_cast<uint32_t>((i * 64 + bit) * 4))) m_bits[i] &= ~(1ULL << bit);
+				}
+		}
+
+	private:
+		uint64_t Word(size_t i) const
+		{
+			return (i < m_bits.size()) ? m_bits[i] : 0;
+		}
+		std::vector<uint64_t> m_bits;
+	};
+
 	bool IsPure(Op op)
 	{
 		switch(op)
@@ -67,14 +138,18 @@ namespace
 		{
 			if(g_promoteFields && !std::getenv("VUREC_NOPROMOTE")) PromoteFields(stats);
 			Rewrite();
+			PassMark("promote");
 			for(int pass = 0; pass < 3; pass++)
 			{
 				ForwardFieldsGlobal(stats);
 				Rewrite();
+				PassMark("forward");
 				for(auto& block : m_f.blocks) Fold(block, stats);
 				Rewrite();
+				PassMark("fold");
 				Cse(stats);
 				Rewrite();
+				PassMark("cse");
 				if(pass == 0)
 				{
 					if(g_splitSticky) SplitSticky(stats);
@@ -82,8 +157,11 @@ namespace
 				}
 			}
 			DeadStoresGlobal(stats);
+			PassMark("deadstores");
 			if(SinkStores(stats)) DeadStoresGlobal(stats);
+			PassMark("sink");
 			DeadCode(stats);
+			PassMark("deadcode");
 			if(m_guardOffset) stats.guards++;
 			InsertGuard();
 		}
@@ -293,6 +371,25 @@ namespace
 
 		typedef std::map<uint32_t, KNOWN> KNOWN_MAP;
 
+		//(the fields known never overlap, and are at most 16 bytes: only those starting less than 16
+		//bytes before 'offset' can overlap it)
+		static void EraseOverlapping(KNOWN_MAP& known, uint32_t offset, uint32_t size)
+		{
+			auto it = known.lower_bound((offset >= 15) ? (offset - 15) : 0);
+			while((it != known.end()) && (it->first < offset + size))
+				it = (offset < it->first + it->second.size) ? known.erase(it) : std::next(it);
+		}
+
+		//The known vector holding the word at 'offset' (a lane), or end
+		static KNOWN_MAP::const_iterator VectorHolding(const KNOWN_MAP& known, uint32_t offset)
+		{
+			auto it = known.upper_bound(offset);
+			if(it == known.begin()) return known.end();
+			--it;
+			if((it->second.size == 16) && (offset < it->first + 16) && (((offset - it->first) & 3) == 0)) return it;
+			return known.end();
+		}
+
 		std::vector<uint32_t> Successors(const CBlock& block) const
 		{
 			std::vector<uint32_t> result;
@@ -392,11 +489,7 @@ namespace
 				}
 			};
 			auto forgetOverlapping = [&](uint32_t offset, uint32_t size) {
-				for(auto it = known.begin(); it != known.end();)
-				{
-					bool overlaps = (it->first < offset + size) && (offset < it->first + it->second.size);
-					it = overlaps ? known.erase(it) : std::next(it);
-				}
+				EraseOverlapping(known, offset, size);
 				forgetRings(offset, size);
 			};
 			for(size_t n = 0; n < block.insts.size(); n++)
@@ -422,11 +515,7 @@ namespace
 					}
 					//A slot written: the fields of the ring forgotten, its other slots kept only
 					//when they are the same x with another c (never the same slot)
-					for(auto it = known.begin(); it != known.end();)
-					{
-						bool overlaps = (it->first < base + RING_BYTES) && (base < it->first + it->second.size);
-						it = overlaps ? known.erase(it) : std::next(it);
-					}
+					EraseOverlapping(known, base, RING_BYTES);
 					for(auto it = ring.begin(); it != ring.end();)
 					{
 						bool sameRing = std::get<0>(it->first) == base;
@@ -452,20 +541,15 @@ namespace
 					if(size == 4)
 					{
 						//A lane of a known vector
-						bool done = false;
-						for(const auto& [offset, k] : known)
+						auto holding = VectorHolding(known, inst.offset);
+						if(holding != known.end())
 						{
-							if((k.size == 16) && (inst.offset >= offset) && (inst.offset < offset + 16) && (((inst.offset - offset) & 3) == 0))
-							{
-								inst.op = Op::MdExtract;
-								inst.a = k.value;
-								inst.imm = static_cast<uint8_t>((inst.offset - offset) / 4);
-								stats.lanesExtracted++;
-								done = true;
-								break;
-							}
+							inst.op = Op::MdExtract;
+							inst.a = holding->second.value;
+							inst.imm = static_cast<uint8_t>((inst.offset - holding->first) / 4);
+							stats.lanesExtracted++;
+							break;
 						}
-						if(done) break;
 					}
 					forgetOverlapping(inst.offset, size);
 					known[inst.offset] = {id, size};
@@ -480,14 +564,11 @@ namespace
 						//replaced is known instead
 						ValueId vector = 0;
 						uint32_t base = 0;
-						for(const auto& [offset, k] : known)
+						auto holding = VectorHolding(known, inst.offset);
+						if(holding != known.end())
 						{
-							if((k.size == 16) && (inst.offset >= offset) && (inst.offset < offset + 16) && (((inst.offset - offset) & 3) == 0))
-							{
-								vector = k.value;
-								base = offset;
-								break;
-							}
+							vector = holding->second.value;
+							base = holding->first;
 						}
 						if(vector)
 						{
@@ -1656,7 +1737,7 @@ namespace
 		void DeadStoresGlobal(OPT_STATS& stats)
 		{
 			auto order = ReversePostOrder();
-			std::set<uint32_t> all;
+			WORD_SET all;
 			for(const auto& block : m_f.blocks)
 				for(ValueId id : block.insts)
 				{
@@ -1665,10 +1746,10 @@ namespace
 					uint32_t size = (inst.type == Type::V128) ? 16 : 4;
 					for(uint32_t w = inst.offset; w < inst.offset + size; w += 4) all.insert(w);
 				}
-			std::vector<std::set<uint32_t>> entries(m_f.blocks.size(), all);
+			std::vector<WORD_SET> entries(m_f.blocks.size(), all);
 			std::vector<uint8_t> done(m_f.blocks.size(), 0);
 			auto exitOf = [&](uint32_t b) {
-				std::set<uint32_t> exit;
+				WORD_SET exit;
 				bool first = true;
 				for(uint32_t s : Successors(m_f.blocks[b]))
 				{
@@ -1678,10 +1759,7 @@ namespace
 						first = false;
 						continue;
 					}
-					std::set<uint32_t> both;
-					for(uint32_t w : exit)
-						if(entries[s].count(w)) both.insert(w);
-					exit.swap(both);
+					exit &= entries[s];
 				}
 				return exit;
 			};
@@ -1707,7 +1785,7 @@ namespace
 				for(size_t n = order.size(); n-- > 0;)
 				{
 					uint32_t b = order[n];
-					std::set<uint32_t> exit;
+					WORD_SET exit;
 					bool first = true, back = false;
 					for(uint32_t s : Successors(m_f.blocks[b]))
 					{
@@ -1718,10 +1796,7 @@ namespace
 							first = false;
 							continue;
 						}
-						std::set<uint32_t> both;
-						for(uint32_t w : exit)
-							if(entries[s].count(w)) both.insert(w);
-						exit.swap(both);
+						exit &= entries[s];
 					}
 					if(back) exit.clear();
 					entries[b] = DeadStores(m_f.blocks[b], stats, std::move(exit), false);
@@ -1780,9 +1855,8 @@ namespace
 				{
 					uint32_t cold = ways[side], hot = ways[side ^ 1];
 					if(!exitOnly[cold] || (preds[cold] != 1) || exitOnly[hot] || !m_deadAtEntryDone[hot]) continue;
-					std::set<uint32_t> sinkable;
-					for(uint32_t w : m_deadAtEntry[hot])
-						if(!m_deadAtEntry[cold].count(w)) sinkable.insert(w);
+					WORD_SET sinkable = m_deadAtEntry[hot];
+					sinkable.Subtract(m_deadAtEntry[cold]);
 					if(sinkable.empty()) continue;
 					std::vector<ValueId> sunk;
 					auto read = [&](uint32_t offset, uint32_t size) {
@@ -1836,8 +1910,7 @@ namespace
 							break;
 						case Op::GuestLoad:
 						case Op::GuestStore:
-							for(auto it = sinkable.begin(); it != sinkable.end();)
-								it = IsGuestDataField(*it, 4) ? std::next(it) : sinkable.erase(it);
+							sinkable.RemoveIf([](uint32_t w) { return !IsGuestDataField(w, 4); });
 							break;
 						default:
 							break;
@@ -1856,7 +1929,7 @@ namespace
 		}
 
 		//Walking backwards: 4-byte words of the context overwritten later (and not read in between)
-		std::set<uint32_t> DeadStores(CBlock& block, OPT_STATS& stats, std::set<uint32_t> covered, bool apply = true)
+		WORD_SET DeadStores(CBlock& block, OPT_STATS& stats, WORD_SET covered, bool apply = true)
 		{
 			//Flag ring slots written later in this block, not read in between
 			std::set<RING_KEY> ringCovered;
@@ -1958,8 +2031,7 @@ namespace
 				case Op::GuestLoad:
 				case Op::GuestStore:
 					//A memory handler may read system fields: stores to them before it are kept
-					for(auto it = covered.begin(); it != covered.end();)
-						it = IsGuestDataField(*it, 4) ? std::next(it) : covered.erase(it);
+					covered.RemoveIf([](uint32_t w) { return !IsGuestDataField(w, 4); });
 					ringCovered.clear();
 					break;
 				default:
@@ -2014,7 +2086,7 @@ namespace
 
 		CFunction& m_f;
 		std::vector<ValueId> m_replace;
-		std::vector<std::set<uint32_t>> m_deadAtEntry; //DeadStoresGlobal: context words dead at each block's start
+		std::vector<WORD_SET> m_deadAtEntry; //DeadStoresGlobal: context words dead at each block's start
 		std::vector<uint8_t> m_deadAtEntryDone;
 		uint32_t m_guardOffset = 0; //ordered pipeTime compares folded: the entry guard's K
 		bool m_driftKnown = false, m_driftOk = false;
@@ -2023,6 +2095,7 @@ namespace
 }
 
 bool VuRec::g_promoteFields = true;
+thread_local void (*VuRec::g_passMark)(const char*) = nullptr;
 thread_local bool VuRec::g_promoteStraight = false;
 thread_local bool VuRec::g_noPromote = false;
 thread_local bool VuRec::g_promoteAcrossCalls = false;
