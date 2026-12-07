@@ -1,0 +1,122 @@
+diff --git a/Source/iop/IopBios.h b/Source/iop/IopBios.h
+--- a/Source/iop/IopBios.h
++++ b/Source/iop/IopBios.h
+@@ -4,6 +4,7 @@
+ #include <list>
+ #include <map>
+ #include <set>
++#include <unordered_map>
+ #include "../MIPSAssembler.h"
+ #include "../MIPS.h"
+ #include "../ELF.h"
+@@ -37,6 +38,7 @@
+ 	//("syscall:N") and interrupts ("interrupt") since counting started.
+ 	static inline bool g_callCounting = false;
+ 	static inline std::map<std::string, uint32> g_callCounts;
++	static inline bool g_importCallCache = false; //import_call_cache (see m_importCalls)
+ 
+ 	enum KERNEL_RESULT_CODES
+ 	{
+@@ -688,6 +690,17 @@
+ 	MODULESTARTREQUEST m_moduleStartRequests[MAX_MODULESTARTREQUEST] = {};
+ 
+ 	IopModuleMapType m_modules;
++	//import_call_cache: module calls (ADDIU R0, R0, id in an import stub) by stub address. The stub,
++	//its record and the module name are compared on every hit, and the cache is emptied when
++	//m_modules changes, so a hit gives the same module as the backward scan and map lookup
++	struct IMPORT_CALL
++	{
++		uint32 callInstruction = 0;
++		uint32 recordWords = 0;
++		uint32 name[2] = {};
++		Iop::CModule* module = nullptr;
++	};
++	std::unordered_map<uint32, IMPORT_CALL> m_importCalls;
+ 
+ 	OsVariableWrapper<uint32> m_currentThreadId;
+ 
+diff --git a/Source/iop/IopBios.cpp b/Source/iop/IopBios.cpp
+--- a/Source/iop/IopBios.cpp
++++ b/Source/iop/IopBios.cpp
+@@ -339,6 +339,7 @@
+ 		if(dynamic_cast<Iop::CDynamic*>(modulePairIterator->second.get()) != nullptr)
+ 		{
+ 			modulePairIterator = m_modules.erase(modulePairIterator);
++			m_importCalls.clear();
+ 		}
+ 		else
+ 		{
+@@ -3302,6 +3303,24 @@
+ 	}
+ 	else
+ 	{
++		if(g_importCallCache)
++		{
++			auto cached = m_importCalls.find(searchAddress);
++			if(cached != m_importCalls.end())
++			{
++				const auto& call = cached->second;
++				const uint32* record = memory - call.recordWords;
++				if((call.callInstruction == callInstruction) && (record[0] == 0x41E00000) && (record[3] == call.name[0]) && (record[4] == call.name[1]))
++				{
++					if(g_callCounting) g_callCounts[std::string(ReadModuleName(reinterpret_cast<const uint8*>(record + 3))) + ":" + std::to_string(callInstruction & 0xFFFF)]++;
++					call.module->Invoke(m_cpu, callInstruction & 0xFFFF);
++					CheckReschedule();
++					m_cpu.m_State.nHasException = 0;
++					return;
++				}
++			}
++		}
++		const uint32* stub = memory;
+ 		//Search for the import record
+ 		uint32 instruction = callInstruction;
+ 		while(instruction != 0x41E00000)
+@@ -3324,6 +3343,16 @@
+ 		auto module(m_modules.find(moduleName));
+ 		if(module != m_modules.end())
+ 		{
++			if(g_importCallCache)
++			{
++				IMPORT_CALL call;
++				call.callInstruction = callInstruction;
++				call.recordWords = static_cast<uint32>(stub - memory);
++				call.name[0] = memory[3];
++				call.name[1] = memory[4];
++				call.module = module->second.get();
++				m_importCalls[searchAddress] = call;
++			}
+ 			module->second->Invoke(m_cpu, functionId);
+ 		}
+ 		else
+@@ -3408,6 +3437,7 @@
+ void CIopBios::DeleteModules()
+ {
+ 	m_modules.clear();
++	m_importCalls.clear();
+ 
+ #ifdef _IOP_EMULATE_MODULES
+ 	m_padman.reset();
+@@ -3451,6 +3481,7 @@
+ 		UnloadModule(loadedModuleIterator);
+ 	}
+ 	std::experimental::erase_if(m_modules, [](const auto& modulePair) { return std::dynamic_pointer_cast<Iop::CDynamic>(modulePair.second); });
++	m_importCalls.clear();
+ 	m_intrHandlers.FreeAll();
+ 	m_semaphores.FreeAll();
+ 	m_sifCmd->ClearServers();
+@@ -3536,6 +3567,7 @@
+ 	bool registered = (m_modules.find(module->GetId()) != std::end(m_modules));
+ 	if(registered) return false;
+ 	m_modules[module->GetId()] = module;
++	m_importCalls.clear();
+ 	return true;
+ }
+ 
+@@ -3544,6 +3576,7 @@
+ 	auto moduleIterator = m_modules.find(moduleName);
+ 	if(moduleIterator == std::end(m_modules)) return false;
+ 	m_modules.erase(moduleIterator);
++	m_importCalls.clear();
+ 	return true;
+ }
+ 

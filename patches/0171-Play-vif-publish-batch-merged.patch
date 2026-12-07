@@ -1,0 +1,18 @@
+diff --git a/Source/ee/Vpu.cpp b/Source/ee/Vpu.cpp
+--- a/Source/ee/Vpu.cpp
++++ b/Source/ee/Vpu.cpp
+@@ -770,6 +770,14 @@
+ 	//The held record comes after any not yet published: they go with it
+ 	m_asyncHeld = false;
+ 	g_asyncStats.packets.store(g_asyncStats.packets.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); //EE thread only: no read-modify-write
++	if(g_publishBatch > 1)
++	{
++		//vif_publish_batch applies to merged records too (most records: a tag and its data)
++		m_asyncUnpublished++;
++		m_asyncUnpublishedWrite = m_asyncHeldEnd;
++		if(m_asyncUnpublished >= g_publishBatch) PublishPending();
++		return;
++	}
+ 	m_asyncQueued.fetch_add(1 + m_asyncUnpublished, std::memory_order_acq_rel);
+ 	m_asyncUnpublished = 0;
+ 	m_asyncWrite.store(m_asyncHeldEnd, std::memory_order_release);

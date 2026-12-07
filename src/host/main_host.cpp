@@ -377,6 +377,7 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--eerec-opt")) g_eerecOpt = true;       //with --eerec-verify: the optimized IR is checked
 		else if(!std::strcmp(argv[i], "--vurec-verify")) g_vurecVerify = true; //VuRec's IR interpreter against the VU JIT, block by block (vurec_verify.txt; run without --mtvu)
 		else if(!std::strcmp(argv[i], "--iop-calls")) CIopBios::g_callCounting = true; //IOP HLE calls and syscalls counted, listed at the end
+		else if(!std::strcmp(argv[i], "--import-call-cache")) CIopBios::g_importCallCache = true; //IOP module calls found by stub address
 		else if(!std::strcmp(argv[i], "--spu-irq-adaptive")) Iop::CSubSystem::g_spuIrqAdaptive = true;
 		else if(!std::strcmp(argv[i], "--no-spu-irq-adaptive")) Iop::CSubSystem::g_spuIrqAdaptive = false;
 		else if(!std::strcmp(argv[i], "--spu-irq-adaptive-max") && i + 1 < argc) Iop::CSubSystem::g_spuIrqAdaptiveMax = std::atoi(argv[++i]);

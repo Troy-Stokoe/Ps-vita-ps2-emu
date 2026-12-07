@@ -111,7 +111,9 @@ bool JitCacheSetup::Open(const std::string& cachePath, const std::string& execut
 	//vu0_macro_flags changes the code: its own cache file, so switching it does not wipe the other
 	std::string path = CCOP_VU::g_macroFlagRuns ? (cachePath + ".vu0f") : cachePath;
 	if(VUShared::g_shortComparable) path += ".vsc"; //vu_short_minmax: its own file too
+#if defined(__arm__) && !defined(__aarch64__)
 	if(Jitter::CCodeGen_AArch32::GetSplitCold()) path += ".split"; //split_cold: and this
+#endif
 	return CJitCache::GetInstance().Open(path, Fingerprint(executablePath), ranges);
 }
 

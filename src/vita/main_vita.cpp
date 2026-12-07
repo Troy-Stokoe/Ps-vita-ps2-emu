@@ -215,7 +215,8 @@ size_t VitaJit_GetCapacity();
 
 // Autostart `icache_bench=1`: instruction fetch cost against code footprint (JIT code's case). Code
 // chunks of 32 or 64 bytes (adds, then a branch to the next chunk) fill 4 KB to 1 MB of the JIT pool,
-// chained in address order or in random order; ns per chunk. Writes ux0:data/VitaPS2/icachebench.txt.
+// chained in address order or in random order; ns per chunk. The branch is a direct b, or (ldr) the
+// linked block exit's ldr pc, [pc, #-4] and a literal. Writes ux0:data/VitaPS2/icachebench.txt.
 static void RunICacheBench()
 {
 	FILE* out = std::fopen(VITAPS2_DATA_DIR "/icachebench.txt", "w");
@@ -231,6 +232,7 @@ static void RunICacheBench()
 	uint32_t* code = reinterpret_cast<uint32_t*>((reinterpret_cast<uintptr_t>(raw) + 63) & ~uintptr_t(63));
 	const size_t sizes[] = {4, 8, 16, 24, 32, 48, 64, 128, 256, 512, 1024};
 	for(size_t chunkBytes : {32u, 64u})
+	for(bool literalExit : {false, true})
 	{
 		for(bool randomOrder : {false, true})
 		{
@@ -254,7 +256,20 @@ static void RunICacheBench()
 					uint32_t* chunk = code + order[i] * words;
 					for(size_t w = 0; w + 1 < words; w++) chunk[w] = 0xE2800001; //add r0, r0, #1
 					uint32_t* branch = chunk + words - 1;
-					if(i + 1 < chunks)
+					if(literalExit)
+					{
+						branch = chunk + words - 2;
+						if(i + 1 < chunks)
+						{
+							branch[0] = 0xE51FF004; //ldr pc, [pc, #-4]
+							branch[1] = reinterpret_cast<uint32_t>(code + order[i + 1] * words);
+						}
+						else
+						{
+							branch[0] = 0xE12FFF1E; //bx lr
+						}
+					}
+					else if(i + 1 < chunks)
 					{
 						uint32_t* target = code + order[i + 1] * words;
 						int32_t offset = static_cast<int32_t>(target - (branch + 2));
@@ -272,8 +287,8 @@ static void RunICacheBench()
 				SceUInt64 start = sceKernelGetProcessTimeWide();
 				for(uint32_t r = 0; r < runs; r++) sum += fn(r);
 				SceUInt64 end = sceKernelGetProcessTimeWide();
-				std::fprintf(out, "%2u-byte chunks, %-10s %5u KB: %6.2f ns per chunk (%u)\n", static_cast<unsigned>(chunkBytes),
-				             randomOrder ? "random" : "sequential", static_cast<unsigned>(kb),
+				std::fprintf(out, "%2u-byte chunks, %-3s %-10s %5u KB: %6.2f ns per chunk (%u)\n", static_cast<unsigned>(chunkBytes),
+				             literalExit ? "ldr" : "b", randomOrder ? "random" : "sequential", static_cast<unsigned>(kb),
 				             (end - start) * 1000.0 / (static_cast<double>(runs) * chunks), static_cast<unsigned>(sum & 1));
 				std::fflush(out);
 			}
@@ -488,7 +503,7 @@ namespace
 		uint32_t iopCore = 1;   //its core
 		uint32_t splitCore = 3; //vu_split: the VU1 program thread's core (3: core 3 when available, Cores.h)
 		uint32_t iopPriority = 100; //above the UI/GPU thread (default priority) on its core
-		uint32_t spuCore = 2;       //core of the SPU2 mixer (core 3 measured slower: 143 game frames against 152, 16 Nov)
+		uint32_t spuCore = 3;       //core of the SPU2 mixer: core 3 when available, else 2 (6 Dec, RE4: 5.17/5.22 game fps against 4.95/4.98 on core 2; core 1 3.7)
 		uint32_t spuPriority = 160; //its priority (above the decoder)
 		uint32_t mpegCopyCore = 2;  //core of the movie copy thread (movie_async_copy; 3: core 3 when available, Cores.h)
 		uint32_t mpegCopyPriority = 191; //its priority (the lowest)
@@ -609,6 +624,8 @@ namespace
 		else if(key == "gpu_world_merge") CGSH_Hardware::g_retainedMerge = value != 0; //consecutive retained batches with the same uniforms as one draw (on)
 		else if(key == "direct_ring_ref") CVpu::g_directRingRef = value != 0; //threaded VU1: DIRECT packets stay in the VIF1 ring, the GS keeps its image data there (on)
 		else if(key == "vu1_idle_wait") Ee::CSubSystem::g_idleVu1Wait = value != 0; //threaded VU1: the EE idle waits for the worker instead of running emulated time on (off)
+		else if(key == "import_call_cache") CIopBios::g_importCallCache = value != 0; //IOP module calls found by stub address, not by scan and name lookup (exact)
+		else if(key == "direct_exits") CBasicBlock::g_directExits = value != 0; //linked JIT block exits as a direct b instead of ldr pc and a literal (exact; on)
 		else if(key == "vu1_vblank_sync") Ee::CSubSystem::g_vblankVu1Sync = value != 0; //threaded VU1: wait for the worker at each vblank (off since 28 Nov: +9% RE4)
 		else if(key == "gif_fast_packed") CGIF::g_fastPacked = value != 0; //GIF PACKED data by the loop with its state in registers (on)
 		else if(key == "bulk_unpack") CVif::g_bulkUnpack = value != 0; //V4-32/V4-16 unpacks in runs from the source (on)

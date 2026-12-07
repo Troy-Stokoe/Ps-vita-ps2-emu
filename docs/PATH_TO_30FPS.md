@@ -779,3 +779,32 @@ and `split_cold` has its own cache file (`.split`).
   41.5/41.0. Game fps off 5.00/4.95, on 4.85/4.93: no change. The EE thread is idle about 46% of
   the time, waiting on the others, so a faster EE doesn't raise the frame rate here. Left off. It
   is worth turning on once the EE is what limits the frame rate.
+
+## 6 Dec 2026: idea sweep measured (docs/IDEA_SWEEP_2026-12.md)
+
+RE4 gameplay on the Vita, `gp.sh` 100 s runs, two rounds each, game fps:
+
+- **SPU2 mixer on core 3 (`spu_core=3`, now the default; core 2 when core 3 is not available):**
+  5.17/5.22 against 4.95/4.98 on core 2 (+4.6%). The mixer (priority above the VU1 worker) took
+  the worker's core for 27-30 ms a game frame. Core 1 (the GS core) is much worse: 3.68/3.73.
+- **Direct block exits (patch 0172, `direct_exits`, now on):** a linked exit's
+  `ldr pc, [pc, #-4]` and literal becomes a direct `b` to the linked block; unlinking restores
+  the `ldr` (the literal always holds the target, so moved or copied code re-encodes its
+  branches). `icache_bench` with literal exits: 15 ns a chunk within L1, but 71-106 ns against
+  33-52 for `b` at 48-64 KB of code (the literal load pulls code lines into the data cache).
+  RE4: EE 40.4/40.2 ns per guest cycle against 41.8/42.0; game fps 5.28/5.38 against 5.20/5.12.
+- **IOP module calls by stub address (patch 0170, `import_call_cache`, off):** exact (PC frames
+  and IOP call counts identical), 5.10/5.25 against 5.20/5.20: no gain. The IOP's volume is
+  interrupts (about 2,400 a vblank) and RETURNFROMEXCEPTION, not module calls (about 330).
+- **`vif_publish_batch` for merged records (patch 0171, off):** VIFqueue 56-58 to 43-44 ms a
+  second, PC frames identical, fps 5.20/5.20 unchanged. Left off.
+- **GS mailbox calls kept inline (no `std::function` heap allocation):** PC frames identical,
+  Vita fps unchanged and gs send time not lower. Not kept.
+- **`iop_thread=1 iop_core=3` with the mixer on core 3:** 4.83/4.67, worse (they share core 3).
+- **T1_COUNT idles (not kept):** the reads that trigger them are timestamp reads in a timer
+  interrupt handler, not poll loops. Counting only one block's repeated reads as waiting: PC
+  frames identical, 393 game frames in 900 vblanks either way. They do not throttle the game.
+- **Per-slice housekeeping:** EEticks is about 4 ms a game frame; not attempted.
+
+The emulation thread is not what limits RE4 now: the VU1 worker is (its RE4 paths `Re4Skin`
+and `Re4Vu1Hle`). Next: VU1 programs translated ahead of time for any game (plan to come).
