@@ -10,6 +10,7 @@
 // program that stops early (cycle quota) leaves the JIT's state and the JIT goes on from nPC.
 #include "VuRecProgram.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
@@ -57,6 +58,7 @@ bool VuRec::g_programPromote = false;
 uint32_t VuRec::g_programPromoteI32 = 6;
 uint32_t VuRec::g_programPromoteV128 = 6;
 bool VuRec::g_programNoQuota = true;
+bool VuRec::g_programKnownMasks = true;
 bool VuRec::g_programBackground = false;
 uint32_t VuRec::g_programRebuilds = ~0U;
 std::function<void()> VuRec::g_programWorkerStart;
@@ -194,6 +196,9 @@ namespace
 	};
 	using KNOWN_SET = std::vector<KNOWN_FIELD>; //sorted by offset
 
+	std::atomic<uint64_t> g_knownBranchesFolded{0}; //(branches PropagateKnownFields made jumps, in all)
+	std::atomic<uint64_t> g_knownStoresRemoved{0}; //(stores of what a field held, removed)
+
 	bool CompareConst(Cond cond, uint32_t a, uint32_t b)
 	{
 		switch(cond)
@@ -213,11 +218,14 @@ namespace
 	}
 
 	void PropagateKnownFields(CFunction& f, const KNOWN_SET& entryFields, const std::vector<uint32_t>& tracked, bool rewrite = true,
-	                          std::map<uint32_t, KNOWN_SET>* exits = nullptr)
+	                          std::map<uint32_t, KNOWN_SET>* exits = nullptr, bool useSets = false)
 	{
 		//Each tracked field: a set of at most MAX_VALUES constants it can be (one: known), or anything.
 		//A load of a field compared (==, !=) with a constant narrows the field on each way of the branch
 		constexpr size_t MAX_VALUES = 4;
+		//useSets: values (not only fields) as sets of constants, of at most MAX_SET; a branch whose
+		//answer is the same for all of them becomes a jump
+		constexpr size_t MAX_SET = 8;
 		size_t n = tracked.size();
 		struct KNOWN
 		{
@@ -285,6 +293,8 @@ namespace
 			int slot = -1;
 			uint32_t constant = 0;
 			bool equalTaken = false; //the taken way is "equal"
+			//the branch's answer, the same for every value its operands can be (-1: either way)
+			int decided = -1;
 		};
 		auto walk = [&](uint32_t b, bool doRewrite) {
 			WALK w;
@@ -292,6 +302,7 @@ namespace
 			state = in[b];
 			std::vector<uint32_t> stamp(n, 0); //changes of each field in this block
 			std::unordered_map<ValueId, uint32_t> values; //I32 values known in this block, so far
+			std::unordered_map<ValueId, std::vector<uint32_t>> multi; //I32 values that are one of a few constants
 			std::unordered_map<ValueId, std::pair<int, uint32_t>> loaded; //value: (field, its stamp then)
 			auto setUnknown = [&](size_t s) {
 				state.known[s] = 0;
@@ -314,6 +325,75 @@ namespace
 				if(found == values.end()) return false;
 				out = found->second;
 				return true;
+			};
+			//the constants a value can be (one: known)
+			auto evalSet = [&](ValueId v, std::vector<uint32_t>& out) {
+				uint32_t one = 0;
+				if(eval(v, one))
+				{
+					out = {one};
+					return true;
+				}
+				auto found = multi.find(v);
+				if(found == multi.end()) return false;
+				out = found->second;
+				return true;
+			};
+			auto calc = [](const CInst& i, uint32_t a, uint32_t c) -> uint32_t {
+				switch(i.op)
+				{
+				case Op::Add: return a + c;
+				case Op::Sub: return a - c;
+				case Op::And: return a & c;
+				case Op::Or: return a | c;
+				case Op::Xor: return a ^ c;
+				case Op::Shl: return a << (c & 31);
+				case Op::Srl: return a >> (c & 31);
+				case Op::Sra: return static_cast<uint32_t>(static_cast<int32_t>(a) >> (c & 31));
+				default: return CompareConst(i.cond, a, c) ? 1 : 0;
+				}
+			};
+			//A value known from the sets of its operands: a constant (it can no longer be folded otherwise)
+			auto known = [&](ValueId id, std::vector<uint32_t>& set) {
+				std::sort(set.begin(), set.end());
+				set.erase(std::unique(set.begin(), set.end()), set.end());
+				if(set.size() > MAX_SET) return;
+				if(set.size() > 1)
+				{
+					multi[id] = set;
+					return;
+				}
+				values[id] = set[0];
+				if(!doRewrite) return;
+				CInst constant;
+				constant.op = Op::Const;
+				constant.type = Type::I32;
+				constant.cst[0] = set[0];
+				f.insts[id] = constant;
+			};
+			//An upper bound of an index (a constant or a few, an 'and' with a constant, a flag ring's index)
+			auto maxOf = [&](ValueId v, uint32_t& max) {
+				std::vector<uint32_t> set;
+				if(evalSet(v, set))
+				{
+					max = *std::max_element(set.begin(), set.end());
+					return true;
+				}
+				const auto& d = f.insts[v];
+				uint32_t c = 0;
+				if((d.op == Op::And) && (d.type == Type::I32) && (eval(d.a, c) || eval(d.b, c)))
+				{
+					max = c;
+					return true;
+				}
+				if((d.op == Op::LoadField) && (d.type == Type::I32) &&
+				   ((d.offset == offsetof(MIPSSTATE, pipeMac.index)) || (d.offset == offsetof(MIPSSTATE, pipeSticky.index)) ||
+				    (d.offset == offsetof(MIPSSTATE, pipeClip.index))))
+				{
+					max = FLAG_PIPELINE_SLOTS - 1; //(every writer stores (index + 1) & 7)
+					return true;
+				}
+				return false;
 			};
 			//the field a value is a fresh load of (-1: none)
 			auto fieldOf = [&](ValueId v) {
@@ -345,6 +425,8 @@ namespace
 								i.cst[0] = v;
 							}
 						}
+						else if(useSets && state.known[s])
+							multi[id] = state.sets[s];
 					}
 					break;
 				case Op::Add: case Op::Sub: case Op::And: case Op::Or: case Op::Xor: case Op::Shl: case Op::Srl: case Op::Sra: case Op::Cmp:
@@ -365,6 +447,14 @@ namespace
 						}
 						values[id] = r;
 					}
+					else if((i.type == Type::I32) && useSets)
+					{
+						std::vector<uint32_t> sa, sc, r;
+						if(!evalSet(i.a, sa) || !evalSet(i.b, sc) || (sa.size() * sc.size() > 16)) break;
+						for(uint32_t x : sa)
+							for(uint32_t y : sc) r.push_back(calc(i, x, y));
+						known(id, r);
+					}
 					break;
 				case Op::Select:
 					if((i.type == Type::I32) && eval(i.a, a))
@@ -373,18 +463,56 @@ namespace
 					}
 					else if((i.type == Type::I32) && eval(i.b, c) && eval(i.c, d) && (c == d))
 						values[id] = c;
+					else if((i.type == Type::I32) && useSets)
+					{
+						//(a condition that is one of a few values: the ways it can take)
+						std::vector<uint32_t> sa, sb, sc, r;
+						if(!evalSet(i.a, sa)) break;
+						bool any = false, none = false;
+						for(uint32_t x : sa) (x ? any : none) = true;
+						if((any && !evalSet(i.b, sb)) || (none && !evalSet(i.c, sc))) break;
+						r = sb;
+						r.insert(r.end(), sc.begin(), sc.end());
+						known(id, r);
+					}
 					break;
 				case Op::StoreField:
 				{
+					//A store of what the field already holds (every lane it covers tracked, known, equal): none
+					bool redundant = false;
+					if(useSets && doRewrite)
+					{
+						const auto& value = f.insts[i.a];
+						uint32_t lanes = (i.type == Type::V128) ? 4 : 1, v = 0;
+						redundant = (i.type == Type::V128) ? ((value.op == Op::Const) && (value.type == Type::V128)) : eval(i.a, v);
+						for(uint32_t l = 0; redundant && (l < lanes); l++)
+						{
+							int t = slotOf(i.offset + l * 4);
+							uint32_t want = (i.type == Type::V128) ? value.cst[l] : v;
+							redundant = (t >= 0) && state.known[t] && (state.sets[t].size() == 1) && (state.sets[t][0] == want);
+						}
+					}
+					if(redundant)
+					{
+						f.insts[id].op = Op::Nop;
+						g_knownStoresRemoved++;
+						break;
+					}
 					int s = (i.type == Type::I32) ? slotOf(i.offset) : -1;
 					if(s >= 0)
 					{
 						uint32_t v = 0;
 						int from = fieldOf(i.a);
+						std::vector<uint32_t> set;
 						if(eval(i.a, v))
 						{
 							state.known[s] = 1;
 							state.sets[s] = {v};
+						}
+						else if(useSets && evalSet(i.a, set))
+						{
+							state.known[s] = 1;
+							state.sets[s] = set;
 						}
 						else if((from >= 0) && state.known[from])
 						{
@@ -400,7 +528,18 @@ namespace
 						stamp[s]++;
 					}
 					else
+					{
 						forget(i.offset, static_cast<uint64_t>(i.offset) + ((i.type == Type::V128) ? 16 : 4));
+						//A constant vector: each tracked lane it covers
+						const auto& value = f.insts[i.a];
+						if(useSets && (i.type == Type::V128) && (value.op == Op::Const) && (value.type == Type::V128))
+							for(size_t t = 0; t < n; t++)
+								if((tracked[t] >= i.offset) && (tracked[t] < i.offset + 16) && !((tracked[t] - i.offset) & 3))
+								{
+									state.known[t] = 1;
+									state.sets[t] = {value.cst[(tracked[t] - i.offset) / 4]};
+								}
+					}
 					break;
 				}
 				case Op::StoreRef:
@@ -414,8 +553,11 @@ namespace
 					uint32_t index = 0;
 					uint32_t size = (i.type == Type::V128) ? 16 : 4;
 					uint32_t scale = (i.op == Op::StoreRef) ? i.scale : 1;
+					uint32_t maxIndex = 0;
 					if((base.op == Op::FieldRef) && (!i.b || eval(i.b, index)))
 						forget(base.offset + index * scale, static_cast<uint64_t>(base.offset) + index * scale + size);
+					else if(useSets && (base.op == Op::FieldRef) && maxOf(i.b, maxIndex))
+						forget(base.offset, static_cast<uint64_t>(base.offset) + static_cast<uint64_t>(maxIndex) * scale + size); //(a flag ring: index & 7)
 					else if((base.op == Op::FieldRef) && (base.offset == offsetof(MIPSSTATE, nCOP2VI)))
 						forget(base.offset, base.offset + sizeof(MIPSSTATE::nCOP2VI)); //(a VI register number)
 					else if(base.op == Op::FieldRef)
@@ -429,6 +571,17 @@ namespace
 					forget(0, 0x100000000ULL);
 					break;
 				case Op::CondJmp:
+					if(useSets)
+					{
+						std::vector<uint32_t> sa, sb;
+						if(evalSet(i.a, sa) && evalSet(i.b, sb))
+						{
+							bool any = false, none = false;
+							for(uint32_t x : sa)
+								for(uint32_t y : sb) (CompareConst(i.cond, x, y) ? any : none) = true;
+							if(any != none) w.decided = any ? 1 : 0;
+						}
+					}
 					if((i.cond == Cond::EQ) || (i.cond == Cond::NE))
 					{
 						int s = fieldOf(i.a);
@@ -455,6 +608,7 @@ namespace
 		//The state on each way of a block's end (false: the way cannot be taken)
 		auto edge = [&](const WALK& w, bool taken, KNOWN& state) {
 			state = w.out;
+			if((w.decided >= 0) && (taken != (w.decided == 1))) return false;
 			if(w.slot < 0) return true;
 			auto& set = state.sets[w.slot];
 			if(taken == w.equalTaken)
@@ -492,6 +646,15 @@ namespace
 			if(!in[b].reached || f.blocks[b].insts.empty()) continue;
 			Op lastOp = f.insts[f.blocks[b].insts.back()].op;
 			WALK w = walk(b, rewrite);
+			auto& last = f.insts[f.blocks[b].insts.back()];
+			if(rewrite && (w.decided >= 0) && (last.op == Op::CondJmp))
+			{
+				uint32_t to = (w.decided == 1) ? last.target : last.next;
+				last = CInst();
+				last.op = Op::Jmp;
+				last.target = to;
+				g_knownBranchesFolded++;
+			}
 			if(exits && ((lastOp == Op::ExitDyn) || (lastOp == Op::Return)))
 			{
 				//(the known fields; nPC: each value it can be)
@@ -567,10 +730,15 @@ namespace
 	//members before store constants
 	void KnownProgramFields(CFunction& f, uint32_t entry)
 	{
+		std::vector<uint32_t> tracked = {offsetof(MIPSSTATE, nPC), offsetof(MIPSSTATE, nDelayedJumpAddr), offsetof(MIPSSTATE, savedNextBlockIntRegIdx)};
+		//(the pending FMAC write masks: stored as constant vectors, read a lane at a time by the stall checks)
+		if(g_programKnownMasks)
+			for(uint32_t lane = 0; lane < sizeof(MIPSSTATE::pipeFmacWrite) / 4; lane++)
+				tracked.push_back(offsetof(MIPSSTATE, pipeFmacWrite) + lane * 4);
 		PropagateKnownFields(f,
 		                     {{offsetof(MIPSSTATE, nPC), entry}, {offsetof(MIPSSTATE, nDelayedJumpAddr), MIPS_INVALID_PC},
 		                      {offsetof(MIPSSTATE, savedNextBlockIntRegIdx), 0}},
-		                     {offsetof(MIPSSTATE, nPC), offsetof(MIPSSTATE, nDelayedJumpAddr), offsetof(MIPSSTATE, savedNextBlockIntRegIdx)});
+		                     tracked, true, nullptr, g_programKnownMasks);
 	}
 	//A MIPSSTATE offset as the field's name (+ offset inside it)
 	std::string FieldName(uint32_t offset)
@@ -1169,7 +1337,7 @@ namespace
 		key.size = static_cast<uint32_t>(roots);
 		key.hints = CACHE_VERSION | (g_programStickyDead << 8) | (g_programPromote << 9) | (g_programNoQuota << 10) | (g_promoteFields << 11) |
 		            (g_splitSticky << 12) | ((g_scheduleMaxLive & 0xF) << 13) | ((g_programPromoteI32 & 0xF) << 17) | ((g_programPromoteV128 & 0xF) << 21) |
-		            (g_macLiveness << 25);
+		            (g_macLiveness << 25) | (g_programKnownMasks << 26);
 		key.hash.nD0 = hash;
 		key.hash.nD1 = 0;
 		return key;
@@ -1311,6 +1479,13 @@ namespace
 			g_passMark = PassMarkLog;
 		}
 		Optimize(program.ir, program.optStats);
+		if(const char* dump = std::getenv("VUAOT_PDUMP"))
+			if(std::strtoul(dump, nullptr, 16) == program.entry)
+				if(FILE* file = std::fopen("vuaot_pdump.txt", "w"))
+				{
+					std::fprintf(file, "%s", Dump(program.ir).c_str());
+					std::fclose(file);
+				}
 		g_contextFreeCall = nullptr;
 		g_promoteAcrossCalls = false;
 		g_promoteStraight = false;
@@ -2028,6 +2203,7 @@ std::string VuRec::ProgramSummary()
 	    << " program starts, " << s.ended << " ended in program code, " << s.stopped << " stopped early, " << s.bailed << " bailed, " << s.refused
 	    << " refused; " << s.compiles << " programs compiled (" << s.recompiles << " again after code changes, " << s.relearns << " with learnt JR targets; members " << s.memberHits << " reused, " << s.memberMisses << " made), "
 	    << s.compileMs << " ms; " << s.pendingRuns << " starts while being made, " << s.discarded << " made for changed code\n";
+	if(g_programKnownMasks) out << "  known masks: " << g_knownBranchesFolded.load() << " branches made jumps, " << g_knownStoresRemoved.load() << " stores of what a field held removed\n";
 	out << "  persistent cache: " << s.cacheHits << " programs loaded, " << s.cacheStale << " stale, " << s.cacheStored << " stored, " << s.cacheUncacheable
 	    << " not storable (a pointer it cannot relocate)\n";
 	out << "  compile ms: members " << s.phaseMs[0] << ", stitch " << s.phaseMs[1] << ", optimize " << s.phaseMs[2] << ", schedule " << s.phaseMs[3]

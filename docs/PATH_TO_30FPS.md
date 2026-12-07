@@ -833,3 +833,9 @@ the general path) the XGKICK relay is large: VU1relay 82-87, VIFlock 52-56.
 - VU1 programs (`docs/VU_AOT_PLAN.md`): only the pipeline timing fields promoted across the
   program: 24.23 ARM instructions per VU cycle against 24.21 (0 mismatches). The stores it saves
   come back as phi moves.
+- VU1 programs, known pending write masks (`vuaot_known_masks`, on; `docs/VU_AOT_PLAN.md`): the
+  program-level known-field pass follows the `pipeFmacWrite` lanes as sets of constants, so stall
+  checks with the same answer on every way fold, their branches become jumps and stores of what
+  a slot already holds go. PC 24.21 -> 22.94 ARM instructions per VU cycle, 0 mismatches (PC and
+  Vita). Vita `re4_skin=0`, vuaot on: +2-3 game frames in 120 s and the VU1 thread 2-3 points
+  less busy, in three pairs.

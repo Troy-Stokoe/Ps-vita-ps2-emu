@@ -652,6 +652,7 @@ namespace
 		else if(key == "vurec_chain") VuRec::g_chaining = value != 0; //VuRec run mode: blocks chained (on)
 		else if(key == "vurec_regions") VuRec::g_regions = value != 0; //VuRec: loops of blocks as one function (on)
 		else if(key == "vurec_mac_liveness") VuRec::g_macLiveness = value != 0; //VuRec: MAC flag updates nothing reads skipped (on)
+		else if(key == "vuaot_known_masks") VuRec::g_programKnownMasks = value != 0; //vuaot: stall checks folded where the pending write masks are known (on)
 		else if(key == "vurec_sticky_segments") VuRec::g_stickySegments = value != 0; //VuRec: sticky flags in groups ending at status readers (on)
 		else if(key == "vurec_sticky_dead") VuRec::g_stickyDead = value != 0; //VuRec: no sticky flags while no status reader is loaded (off)
 		else if(key == "vurec_lockstep") VuRec::g_lockstep = value != 0; //VuRec verify (vurec=2): its own flag state carried, observables compared

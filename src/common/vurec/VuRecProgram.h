@@ -28,6 +28,9 @@ namespace VuRec
 	extern uint32_t g_programPromoteV128;
 	//No "quota used up" exits inside a program (it runs to its end; the quota still counted)
 	extern bool g_programNoQuota;
+	//The pending FMAC write masks (pipeFmacWrite lanes) followed through the program as sets of
+	//constants: stall checks whose answer is the same on every way in fold, with the branch
+	extern bool g_programKnownMasks;
 	//Programs made on a thread of their own (the JIT runs them until they are ready; a relearnt
 	//one runs as it was)
 	extern bool g_programBackground;

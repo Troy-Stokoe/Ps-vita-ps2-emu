@@ -417,6 +417,7 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--vuaot-background")) VuRec::g_programBackground = true; //vuaot: programs made on a thread of their own (the JIT meanwhile)
 		else if(!std::strcmp(argv[i], "--vuaot-progress") && (i + 1 < argc)) VuRec::g_programProgress = argv[++i]; //vuaot: a line per compile phase to this file
 		else if(!std::strcmp(argv[i], "--vuaot-quota")) VuRec::g_programNoQuota = false; //vuaot: members keep their quota exits
+		else if(!std::strcmp(argv[i], "--vuaot-no-known-masks")) VuRec::g_programKnownMasks = false; //vuaot: stall checks kept where the pending write masks are known
 		else if(!std::strcmp(argv[i], "--vuaot-no-sticky-dead")) VuRec::g_programStickyDead = false; //vuaot: sticky flag work kept even with no status reader in micro memory
 		else if(!std::strcmp(argv[i], "--vuaot-no-promote")) VuRec::g_programPromote = false; //vuaot: fields not promoted across calls / in programs without loops
 		else if(!std::strcmp(argv[i], "--vuaot-promote") && (i + 2 < argc)) { VuRec::g_programPromote = true; VuRec::g_programPromoteI32 = std::atoi(argv[++i]); VuRec::g_programPromoteV128 = std::atoi(argv[++i]); } //vuaot: at most I32 / V128 fields promoted (0 0: all)

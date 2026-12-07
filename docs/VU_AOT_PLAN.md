@@ -177,5 +177,29 @@ verify against the JIT, off by default).
   needs more than promotion: a pass that proves two values at a join differ by a constant on every
   incoming edge (pipeline write time minus pipeTime), so the stall compares and selects fold.
 
-Next: measure per program on the Vita (ARM per VU cycle, kicks), then static timing and
-program-level flag liveness (stage 2's passes) before more A/B.
+- **Known pending write masks (`vuaot_known_masks`, host `--vuaot-no-known-masks` to turn off;
+  on):** the stall checks read `pipeFmacWrite` a 32-bit lane at a time, while the blocks store it
+  as 128-bit constants, so promotion skipped it and forwarding missed it (program 1408: 290 lane
+  loads, 855 vector stores left). The stitched program's known-field pass
+  (`PropagateKnownFields`, in `KnownProgramFields`) now also follows the 12 lanes, and with
+  `useSets`:
+  - values as sets of up to 8 constants (a load of a field that is one of a few, and arithmetic
+    and selects of them);
+  - a branch whose answer is the same for every value its operands can be becomes a jump, and the
+    other way is not followed (an optimistic fixed point, so loops keep what they can);
+  - a store of what the field is known to hold already is removed;
+  - a flag-ring write (`pipeMac`/`pipeSticky`/`pipeClip`, index & 7) forgets only the ring's
+    bytes, not every field above it (that was what left most lanes unknown).
+
+  The proof the earlier note asked for (pipeline write time minus pipeTime constant on every
+  incoming edge) turned out to be this: the slots hold masks by relative time, so equal constants
+  on every edge are enough. PC, RE4 gameplay, 150 frames, default program setup: **24.21 -> 22.94
+  ARM instructions per VU cycle** (-5.3%), 0 mismatches in 38,897 runs; program 1408 123,904 ->
+  114,144 ARM bytes. With the timing fields also promoted: 22.82. Vita, `re4_skin=0`, `vuaot=2`
+  on warm caches: 146,188 runs compared, 0 mismatches. Vita A/B (`vuaot=1`, 120 s, three clean
+  pairs): game frames 466/472/468 against 463/470/465, VU1 thread busy 80.8/78.5/75.9% against
+  82.7/81.2/78.9%. Small but the same way each time; the field stores (stfield 3.5 of 22.8) and
+  flag work are still the biggest costs.
+
+Next: program-level flag liveness (MAC/clip flag work nothing reads; stage 2), the remaining
+field stores (stfield), and the kicks.
