@@ -666,6 +666,7 @@ namespace
 		else if(key == "eerec_regions") EeRec::g_regions = value != 0;   //EeRec: the JIT's multi-block regions (on); off: single blocks
 		else if(key == "vuaot_background") g_vuaotBackground = value != 0; //vuaot: programs made on their own thread (on)
 		else if(key == "vuaot_core") g_vuaotCore = static_cast<uint32_t>(value); //vuaot: that thread's core (3)
+		else if(key == "vuaot_rebuilds") VuRec::g_programRebuilds = static_cast<uint32_t>(value); //vuaot: a program made again for learnt JR targets at most this often per boot (unlimited)
 		else if(key == "vuaot") g_vuaotMode = static_cast<int>(value); //VU1 programs compiled whole: 1 run, 2 verify against the JIT (off; after re4_skin, which keeps its programs)
 		else if(key == "vurec") g_vurecMode = static_cast<int>(value); //VU1 recompiler: 1 run, 2 verify against the JIT (off)
 		else if(key == "vu_short_minmax") VUShared::g_shortComparable = value != 0; //MINI/MAX compare keys with one constant (same results; on since 28 Nov: SH2 VU1 366 to 351 ms)

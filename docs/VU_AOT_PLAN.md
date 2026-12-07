@@ -138,5 +138,19 @@ verify against the JIT, off by default).
   `Find` looked up while its program is still being made. Slicing keeps those slots null for
   seconds. The report skips them.
 
-Next: A/B `vuaot=1` against VuRec blocks on a warm JIT cache; a disk cache of the programs so
-compiles are paid once per game.
+- **Warm A/B before the disk cache** (av17/av18, 120 s): `vuaot=1` 504 game frames, off 533. The
+  worker compiled 3008 ten times (92 s of work on core 3, the SPU2 mixer's core) as it learnt JR
+  targets.
+- **Disk cache** (in the JIT cache file, category `VAOT`): a program is stored when made and loaded
+  at its first start on later boots. Key: the entry, a hash of the 256 bytes there, the options that
+  shape the code, and the number of learnt roots (the file keeps a key's first record, so a program
+  made again with more roots goes under a new key; loading takes the most roots). The record holds
+  the ranges it was made from (checked against VU memory), the roots, then the ARM code; its
+  pointers are relocated as the EE recompiler's are. Vita, `vuaot=2`, second boot: 3008 loaded,
+  6,113 runs compared, 0 mismatches.
+- **JR targets above 0x3FFF are learnt now**: 3008 stopped 208 times at 0x55C0 (Play's VU JIT
+  leaves a JR's target unwrapped) and the root was refused, so it was made again and again. Roots
+  keep the full PC up to 0x10000, as the JR exits compare it. PC, 300 frames: 232,135 runs
+  compared, 0 mismatches; 3008 stops 0 times (208 before).
+
+Next: A/B on a warm JIT and program cache.

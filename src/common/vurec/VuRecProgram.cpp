@@ -42,6 +42,7 @@
 #include "VuRecRegion.h"
 #include "VuRecFlags.h"
 #include "VuRecVerify.h"
+#include "JitCache.h"
 
 using namespace VuRec;
 
@@ -57,6 +58,7 @@ uint32_t VuRec::g_programPromoteI32 = 6;
 uint32_t VuRec::g_programPromoteV128 = 6;
 bool VuRec::g_programNoQuota = true;
 bool VuRec::g_programBackground = false;
+uint32_t VuRec::g_programRebuilds = ~0U;
 std::function<void()> VuRec::g_programWorkerStart;
 std::function<std::string()> VuRec::g_programProgressExtra;
 std::string VuRec::g_programReport;
@@ -87,6 +89,7 @@ namespace
 		std::map<uint64_t, uint64_t> stopPcs; //(nPC << 8 | exception) where runs stopped early
 		std::vector<uint32_t> roots; //members' starts besides the entry: JR targets runs stopped at
 		bool rebuild = false;        //a root learnt: made again at the next start
+		uint32_t rebuilds = 0;       //made again for learnt roots this boot (g_programRebuilds)
 		std::unordered_map<ValueId, std::string> storeReasons; //PC: why each field store is kept (StoreReasons)
 		bool storeReasonsDone = false;
 		std::vector<uint32_t> blockMember; //debugging: the member (its address) of each stitched block, ~0: dispatch
@@ -107,6 +110,8 @@ namespace
 		OPT_STATS optStats;
 		SCHED_STATS schedStats;
 		bool finished = false; //stitched, optimized, ARM made (or failed there)
+		uint64_t cacheHash = 0; //persistent cache: the code at the entry when the build began (VU thread)
+		int cacheResult = 0;    //what the worker did with it: 1 stored, 2 a pointer it cannot relocate
 	};
 
 	struct STATE
@@ -116,6 +121,7 @@ namespace
 		uint64_t runs = 0, ended = 0, stopped = 0, bailed = 0, refused = 0, compiles = 0, recompiles = 0, relearns = 0, memberHits = 0, memberMisses = 0;
 		uint64_t pendingRuns = 0, discarded = 0; //background: starts while the program was being made; made for code since changed
 		uint64_t verified = 0, mismatches = 0, jitNotEnded = 0;
+		uint64_t cacheHits = 0, cacheStored = 0, cacheUncacheable = 0, cacheStale = 0; //persistent cache
 		uint64_t pairsRun = 0, armDynamic = 0;
 		double compileMs = 0;
 		std::map<std::string, uint64_t> storeWhy; //PC: ARM instructions of field stores, by what keeps them (and by field)
@@ -1145,6 +1151,136 @@ namespace
 		job.state.reset();
 	}
 
+	//Persistent cache (the JIT cache file, its own category): ARM programs kept across boots, so a
+	//game pays each compile once. Found by the entry, the code there and the options that shape
+	//the code; the record holds the ranges the program was made from (checked against VU memory
+	//before use), its learnt roots, then the ARM code with its pointers relocated. key.size is
+	//the number of learnt roots: the cache keeps a key's first record, so a program made again
+	//with more roots goes under a new key, and loading takes the most roots.
+	constexpr size_t MAX_ROOTS = 32; //learnt roots a program takes at most (NoteStop)
+	constexpr uint32_t CACHE_CATEGORY = 0x56414F54; //VAOT
+	constexpr uint32_t CACHE_VERSION = 1;
+
+	CJitCache::KEY CacheKey(uint32_t entry, uint64_t hash, size_t roots)
+	{
+		CJitCache::KEY key;
+		key.category = CACHE_CATEGORY;
+		key.begin = entry;
+		key.size = static_cast<uint32_t>(roots);
+		key.hints = CACHE_VERSION | (g_programStickyDead << 8) | (g_programPromote << 9) | (g_programNoQuota << 10) | (g_promoteFields << 11) |
+		            (g_splitSticky << 12) | ((g_scheduleMaxLive & 0xF) << 13) | ((g_programPromoteI32 & 0xF) << 17) | ((g_programPromoteV128 & 0xF) << 21) |
+		            (g_macLiveness << 25);
+		key.hash.nD0 = hash;
+		key.hash.nD1 = 0;
+		return key;
+	}
+
+	//(worker or VU thread) A made program into the cache
+	void CacheStore(PROGRAM& program)
+	{
+		auto& cache = CJitCache::GetInstance();
+		if(!g_programArm || !program.ok || !cache.IsOpen()) return;
+		std::vector<uint32_t> meta;
+		meta.push_back(program.stickySkipped);
+		meta.push_back(program.dynamicExits);
+		meta.push_back(static_cast<uint32_t>(program.ranges.size()));
+		for(const auto& r : program.ranges)
+		{
+			meta.push_back(r.begin);
+			meta.push_back(r.end);
+			meta.push_back(static_cast<uint32_t>(r.hash));
+			meta.push_back(static_cast<uint32_t>(r.hash >> 32));
+		}
+		meta.push_back(static_cast<uint32_t>(program.roots.size()));
+		meta.insert(meta.end(), program.roots.begin(), program.roots.end());
+		uint32_t metaBytes = static_cast<uint32_t>((meta.size() + 1) * 4);
+		CJitCache::ENTRY entry;
+		entry.code.resize(metaBytes);
+		uint32_t words = static_cast<uint32_t>(meta.size());
+		std::memcpy(entry.code.data(), &words, 4);
+		std::memcpy(entry.code.data() + 4, meta.data(), meta.size() * 4);
+		entry.code.insert(entry.code.end(), program.arm.begin(), program.arm.end());
+		for(const auto& r : program.armInfo.relocs)
+		{
+			CJitCache::RELOC reloc;
+			reloc.offset = metaBytes + r.offset;
+			reloc.type = CJitCache::RELOC_MOVW_MOVT;
+			if((r.kind != ARM_RELOC::MOVW_MOVT) || !cache.Classify(r.target, reloc.range, reloc.rangeOffset))
+			{
+				program.cacheResult = 2;
+				return;
+			}
+			entry.relocs.push_back(reloc);
+		}
+		cache.Store(CacheKey(program.entry, program.cacheHash, program.roots.size()), std::move(entry));
+		program.cacheResult = 1;
+	}
+
+	//(VU thread) The program for 'entry' from the cache, if one was made from the code there now
+	std::unique_ptr<PROGRAM> CacheLoad(CMIPS& context, uint32_t entry, uint64_t hash)
+	{
+		auto& cache = CJitCache::GetInstance();
+		if(!g_programArm || !cache.IsOpen()) return nullptr;
+		CJitCache::ENTRY entry_;
+		bool found = false;
+		for(size_t roots = MAX_ROOTS + 1; roots-- > 0;)
+			if(cache.Find(CacheKey(entry, hash, roots), entry_))
+			{
+				found = true;
+				break;
+			}
+		if(!found) return nullptr;
+		auto stale = [&]() -> std::unique_ptr<PROGRAM> {
+			g_state.cacheStale++;
+			return nullptr;
+		};
+		const uint8_t* data = entry_.code.data();
+		size_t size = entry_.code.size();
+		auto word = [&](size_t n) {
+			uint32_t w = 0;
+			std::memcpy(&w, data + n * 4, 4);
+			return w;
+		};
+		if(size < 16) return stale();
+		uint32_t words = word(0);
+		size_t metaBytes = (static_cast<size_t>(words) + 1) * 4;
+		if((words < 4) || (metaBytes > size)) return stale();
+		auto program = std::make_unique<PROGRAM>();
+		program->entry = entry;
+		program->stickySkipped = word(1) != 0;
+		program->dynamicExits = word(2);
+		uint32_t count = word(3);
+		size_t n = 4;
+		if(n + static_cast<size_t>(count) * 4 + 1 > static_cast<size_t>(words) + 1) return stale();
+		for(uint32_t r = 0; r < count; r++, n += 4)
+		{
+			CODE_RANGE range;
+			range.begin = word(n);
+			range.end = word(n + 1);
+			range.hash = word(n + 2) | (static_cast<uint64_t>(word(n + 3)) << 32);
+			program->ranges.push_back(range);
+		}
+		uint32_t roots = word(n++);
+		if(n + roots != static_cast<size_t>(words) + 1) return stale();
+		for(uint32_t r = 0; r < roots; r++) program->roots.push_back(word(n++));
+		//Made from the code there now, with the same sticky flag choice (else: made again)
+		if(!RangesUnchanged(context, program->ranges) || (program->stickySkipped != (g_programStickyDead && !StatusReaderPresent(context))))
+			return stale();
+		program->arm.assign(entry_.code.begin() + metaBytes, entry_.code.end());
+		for(const auto& reloc : entry_.relocs)
+		{
+			if((reloc.offset < metaBytes) || (reloc.offset + 8 > size) || (reloc.type != CJitCache::RELOC_MOVW_MOVT)) return stale();
+			uintptr_t value = cache.Resolve(reloc.range, reloc.rangeOffset);
+			if(!value) return stale();
+			CJitCache::ApplyReloc(program->arm.data(), reloc.type, reloc.offset - static_cast<uint32_t>(metaBytes), value);
+		}
+		program->ok = true;
+		program->armOk = true;
+		program->cacheHash = hash;
+		g_state.cacheHits++;
+		return program;
+	}
+
 	//The rest of a build, the part that needs no VU state (the worker's, background): one function
 	//of the members, optimized, scheduled, as ARM code (bytes: made executable when installed)
 	void Finish(PROGRAM& program, BUILD_JOB& job)
@@ -1194,6 +1330,7 @@ namespace
 		program.ok = true;
 		program.reason.clear();
 		program.compileMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - job.buildStart).count();
+		CacheStore(program);
 	}
 
 	//Counters (structs of uint64_t only)
@@ -1211,6 +1348,9 @@ namespace
 	{
 		if(program.ok && g_programArm) program.code = std::make_unique<CMemoryFunction>(program.arm.data(), program.arm.size());
 		for(int p = 0; p < 5; p++) g_state.phaseMs[p] += program.phaseMs[p];
+		if(program.cacheResult == 1) g_state.cacheStored++;
+		if(program.cacheResult == 2) g_state.cacheUncacheable++;
+		program.cacheResult = 0;
 		AddStats(g_state.optStats, program.optStats);
 		AddStats(g_state.schedStats, program.schedStats);
 		if(program.finished)
@@ -1371,7 +1511,7 @@ namespace
 			}
 		}
 		//(JR targets learnt over a few runs: made again once for all)
-		bool relearn = valid && slot->rebuild && (slot->runs >= 16);
+		bool relearn = valid && slot->rebuild && (slot->runs >= 16) && (slot->rebuilds < g_programRebuilds);
 		static bool sliceRead = false;
 		if(!sliceRead)
 		{
@@ -1394,6 +1534,15 @@ namespace
 		if(building == g_building.end())
 		{
 			if((valid && !relearn) || g_worker.pending.count(entry)) return valid ? slot.get() : nullptr;
+			//(made on an earlier boot)
+			if(!valid)
+				if(auto cached = CacheLoad(context, entry, HashRange(context, entry, entry + 256)))
+				{
+					Install(*cached);
+					cached->generation = generation;
+					slot = std::move(cached);
+					return slot.get();
+				}
 		}
 		//(background: members made a slice at a time, a gap between slices)
 		if(g_programBackground && (std::chrono::steady_clock::now() - g_lastSlice < std::chrono::duration<double, std::milli>(g_sliceGapMs)))
@@ -1405,7 +1554,9 @@ namespace
 			auto job = std::make_unique<BUILD_JOB>();
 			job->program = std::make_unique<PROGRAM>();
 			job->program->entry = entry;
+			job->program->cacheHash = HashRange(context, entry, entry + 256);
 			if(slot) job->program->roots = slot->roots;
+			if(slot && relearn) job->program->rebuilds = slot->rebuilds + 1;
 			if(relearn) slot->rebuild = false;
 			building = g_building.emplace(entry, std::move(job)).first;
 		}
@@ -1603,13 +1754,14 @@ namespace
 	//member (a root) after a few runs stopped there, so jump tables and returns the static walk could
 	//not see are learnt; the program is made again at its next start
 	constexpr uint64_t LEARN_STOPS = 4;
-	constexpr size_t MAX_ROOTS = 32;
 	void NoteStop(PROGRAM& program, CMIPS& context)
 	{
 		uint32_t pc = context.m_State.nPC;
 		uint32_t exception = context.m_State.nHasException & 0xFF;
 		uint64_t count = ++program.stopPcs[(static_cast<uint64_t>(pc) << 8) | exception];
-		if(exception || (count != LEARN_STOPS) || (program.roots.size() >= MAX_ROOTS) || (pc & 7) || (pc >= 0x4000)) return;
+		if(exception || (count != LEARN_STOPS) || (program.roots.size() >= MAX_ROOTS) || (pc & 7) || (pc >= 0x10000)) return;
+		//(nPC above 0x3FFF: Play's VU JIT leaves a JR's target unwrapped; the root keeps the full
+		//value the JR exits compare, its member is made at pc & 0x3FFF with the full PC as constant)
 		//(a member already, but not among the JR exits' targets: one now)
 		if(std::find(program.roots.begin(), program.roots.end(), pc) != program.roots.end()) return;
 		program.roots.push_back(pc);
@@ -1876,6 +2028,8 @@ std::string VuRec::ProgramSummary()
 	    << " program starts, " << s.ended << " ended in program code, " << s.stopped << " stopped early, " << s.bailed << " bailed, " << s.refused
 	    << " refused; " << s.compiles << " programs compiled (" << s.recompiles << " again after code changes, " << s.relearns << " with learnt JR targets; members " << s.memberHits << " reused, " << s.memberMisses << " made), "
 	    << s.compileMs << " ms; " << s.pendingRuns << " starts while being made, " << s.discarded << " made for changed code\n";
+	out << "  persistent cache: " << s.cacheHits << " programs loaded, " << s.cacheStale << " stale, " << s.cacheStored << " stored, " << s.cacheUncacheable
+	    << " not storable (a pointer it cannot relocate)\n";
 	out << "  compile ms: members " << s.phaseMs[0] << ", stitch " << s.phaseMs[1] << ", optimize " << s.phaseMs[2] << ", schedule " << s.phaseMs[3]
 	    << ", arm " << s.phaseMs[4] << "\n";
 	if(g_programMode == PROGRAM_MODE::VERIFY)

@@ -413,6 +413,7 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--re4-skin")) CVpu::g_nativeProgram = Re4Skin::Run; //RE4 skinning programs natively (re4_skin)
 		else if(!std::strcmp(argv[i], "--skin-verify")) CVpu::g_programHook = Re4Skin::VerifyHook; //skinverify.txt (inline VU1)
 		else if(!std::strcmp(argv[i], "--vuaot-verify")) { VuRec::g_programMode = VuRec::PROGRAM_MODE::VERIFY; CVpu::g_nativeProgram = VuRec::RunProgram; } //VU1 programs compiled whole (VuRecProgram), each run against the JIT (vuaot_verify.txt)
+		else if(!std::strcmp(argv[i], "--vuaot-rebuilds") && (i + 1 < argc)) VuRec::g_programRebuilds = static_cast<uint32_t>(std::atoi(argv[++i])); //vuaot: made again for learnt JR targets at most N times per program
 		else if(!std::strcmp(argv[i], "--vuaot-background")) VuRec::g_programBackground = true; //vuaot: programs made on a thread of their own (the JIT meanwhile)
 		else if(!std::strcmp(argv[i], "--vuaot-progress") && (i + 1 < argc)) VuRec::g_programProgress = argv[++i]; //vuaot: a line per compile phase to this file
 		else if(!std::strcmp(argv[i], "--vuaot-quota")) VuRec::g_programNoQuota = false; //vuaot: members keep their quota exits

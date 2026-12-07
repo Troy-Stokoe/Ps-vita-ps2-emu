@@ -31,6 +31,8 @@ namespace VuRec
 	//Programs made on a thread of their own (the JIT runs them until they are ready; a relearnt
 	//one runs as it was)
 	extern bool g_programBackground;
+	//Programs made again for learnt JR targets at most this many times each per boot (the cache keeps the latest)
+	extern uint32_t g_programRebuilds;
 	//Called first on that thread (the Vita: its core and priority)
 	extern std::function<void()> g_programWorkerStart;
 	extern std::function<std::string()> g_programProgressExtra; //appended to each progress line (Vita: allocator counters)
