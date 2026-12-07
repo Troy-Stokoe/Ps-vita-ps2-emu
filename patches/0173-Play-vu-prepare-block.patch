@@ -1,0 +1,52 @@
+diff --git a/Source/MipsExecutor.h b/Source/MipsExecutor.h
+--- a/Source/MipsExecutor.h
++++ b/Source/MipsExecutor.h
+@@ -15,6 +15,15 @@
+ 	virtual void Reset() = 0;
+ 	virtual int Execute(int) = 0;
+ 	virtual void ClearActiveBlocksInRange(uint32 start, uint32 end, bool executing) = 0;
++	//VuRec program mode (vuaot): the block starting at 'address', made now if there is none yet
++	//(nullptr: none can be made there)
++	virtual CBasicBlock* PrepareBlockAt(uint32 address)
++	{
++		return nullptr;
++	}
++	//Counts block clears and resets (code changed): users of the code compare it with the value
++	//they saw last instead of hashing the code again
++	uint32 m_codeGeneration = 0;
+ 
+ 	//Diagnostics (PC runner --vu-block-counts): VU blocks are not linked and each execution is
+ 	//counted, by block (VU blocks are cached for good: a block object stands for fixed code), with
+diff --git a/Source/GenericMipsExecutor.h b/Source/GenericMipsExecutor.h
+--- a/Source/GenericMipsExecutor.h
++++ b/Source/GenericMipsExecutor.h
+@@ -127,8 +127,21 @@
+ 		return m_blockLookup.FindBlockAt(address);
+ 	}
+ 
++	CBasicBlock* PrepareBlockAt(uint32 address) override
++	{
++		address &= m_addressMask;
++		auto block = m_blockLookup.FindBlockAt(address);
++		if(block->IsEmpty())
++		{
++			PartitionFunction(address);
++			block = m_blockLookup.FindBlockAt(address);
++		}
++		return block->IsEmpty() ? nullptr : block;
++	}
++
+ 	void Reset() override
+ 	{
++		m_codeGeneration++;
+ 		ClearIndirectTable();
+ 		m_blockLookup.Clear();
+ 		m_blocks.clear();
+@@ -364,6 +377,7 @@
+ 
+ 	void ClearActiveBlocksInRangeInternal(uint32 start, uint32 end, CBasicBlock* protectedBlock)
+ 	{
++		m_codeGeneration++;
+ 		if(g_vuBlocksCleared && (m_blockCategory == BLOCK_CATEGORY_PS2_VU)) g_vuBlocksCleared(m_context, start, end, false);
+ 		//Widen scan range since blocks starting before the range can end in the range
+ 		uint32 scanStart = static_cast<uint32>(std::max<int64>(0, static_cast<uint64>(start) - MAX_BLOCK_SIZE));

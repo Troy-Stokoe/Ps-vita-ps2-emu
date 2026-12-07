@@ -284,14 +284,24 @@ namespace
 		return static_cast<uint64_t>(end);
 	}
 
-	void ScheduleBlock(CFunction& f, CBlock& block, SCHED_STATS& stats, uint32_t maxLive)
+	//usedOutside: values used in another block than theirs (or by a phi); nodeOf: all -1, given back so
+	void ScheduleBlock(CFunction& f, CBlock& block, SCHED_STATS& stats, uint32_t maxLive, const std::vector<uint8_t>& usedOutside,
+	                   std::vector<int32_t>& nodeOf)
 	{
 		if(block.insts.size() < 3) return;
 		//The terminator stays last
 		ValueId terminator = block.insts.back();
 		size_t count = block.insts.size() - 1;
 		std::vector<NODE> nodes(count);
-		std::vector<int32_t> nodeOf(f.insts.size(), -1);
+		struct RESET
+		{
+			std::vector<int32_t>& nodeOf;
+			const CBlock& block;
+			~RESET()
+			{
+				for(ValueId id : block.insts) nodeOf[id] = -1;
+			}
+		} reset{nodeOf, block};
 		for(size_t n = 0; n < count; n++)
 		{
 			auto& node = nodes[n];
@@ -366,18 +376,8 @@ namespace
 			const auto& t = f.insts[terminator];
 			for(ValueId v : {t.a, t.b, t.c})
 				if(v && (nodeOf[v] >= 0)) usedLater[nodeOf[v]] = 1;
-			for(const auto& other : f.blocks)
-			{
-				if(&other == &block) continue;
-				for(ValueId id : other.insts)
-				{
-					const auto& i = f.insts[id];
-					for(ValueId v : {i.a, i.b, i.c})
-						if(v && (nodeOf[v] >= 0)) usedLater[nodeOf[v]] = 1;
-					for(ValueId v : i.args)
-						if(nodeOf[v] >= 0) usedLater[nodeOf[v]] = 1;
-				}
-			}
+			for(size_t n = 0; n < count; n++)
+				if(usedOutside[nodes[n].id]) usedLater[n] = 1;
 		}
 
 		std::vector<uint32_t> original(count);
@@ -461,6 +461,24 @@ namespace
 
 void VuRec::Schedule(CFunction& f, SCHED_STATS& stats, uint32_t maxLiveVectors)
 {
+	//Values used outside their block (once for the function: per block it was quadratic in big ones)
+	std::vector<uint32_t> defBlock(f.insts.size(), ~0U);
+	for(uint32_t b = 0; b < f.blocks.size(); b++)
+		for(ValueId id : f.blocks[b].insts) defBlock[id] = b;
+	std::vector<uint8_t> usedOutside(f.insts.size(), 0);
+	for(uint32_t b = 0; b < f.blocks.size(); b++)
+		for(ValueId id : f.blocks[b].insts)
+		{
+			const auto& i = f.insts[id];
+			auto use = [&](ValueId v) {
+				if(v && ((i.op == Op::Phi) || (defBlock[v] != b))) usedOutside[v] = 1;
+			};
+			use(i.a);
+			use(i.b);
+			use(i.c);
+			for(ValueId v : i.args) use(v);
+		}
+	std::vector<int32_t> nodeOf(f.insts.size(), -1);
 	for(auto& block : f.blocks)
 	{
 		//Phis stay first: the rest is scheduled
@@ -468,12 +486,12 @@ void VuRec::Schedule(CFunction& f, SCHED_STATS& stats, uint32_t maxLiveVectors)
 		while((phis < block.insts.size()) && (f.insts[block.insts[phis]].op == Op::Phi)) phis++;
 		if(!phis)
 		{
-			ScheduleBlock(f, block, stats, maxLiveVectors);
+			ScheduleBlock(f, block, stats, maxLiveVectors, usedOutside, nodeOf);
 			continue;
 		}
 		CBlock rest;
 		rest.insts.assign(block.insts.begin() + phis, block.insts.end());
-		ScheduleBlock(f, rest, stats, maxLiveVectors);
+		ScheduleBlock(f, rest, stats, maxLiveVectors, usedOutside, nodeOf);
 		block.insts.resize(phis);
 		block.insts.insert(block.insts.end(), rest.insts.begin(), rest.insts.end());
 	}

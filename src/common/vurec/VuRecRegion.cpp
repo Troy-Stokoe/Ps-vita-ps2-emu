@@ -55,7 +55,7 @@ std::vector<uint32_t> VuRec::StaticSuccessors(const CFunction& f, bool& complete
 	return result;
 }
 
-CFunction VuRec::StitchRegion(const std::vector<const CFunction*>& members, uint32_t pcMask)
+CFunction VuRec::StitchRegion(const std::vector<const CFunction*>& members, uint32_t pcMask, const std::vector<uint32_t>* dynamicTargets)
 {
 	CFunction r;
 	std::vector<ValueId> valueBase;
@@ -99,6 +99,33 @@ CFunction VuRec::StitchRegion(const std::vector<const CFunction*>& members, uint
 		if(r.blocks[b].insts.empty()) continue;
 		ValueId exitId = r.blocks[b].insts.back();
 		if(r.insts[exitId].op != Op::ExitDyn) continue;
+		//The members it can go on to
+		ValueId stored = 0;
+		for(ValueId id : r.blocks[b].insts)
+		{
+			const auto& i = r.insts[id];
+			if((i.op == Op::StoreField) && (i.offset == nPC) && (i.type == Type::I32)) stored = i.a;
+		}
+		std::vector<uint32_t> known;
+		bool isKnown = stored && Constants(r, stored, known);
+		std::vector<size_t> candidates;
+		for(size_t t = 0; t < members.size(); t++)
+		{
+			uint32_t start = members[t]->begin & pcMask;
+			auto has = [&](const std::vector<uint32_t>& list) {
+				for(uint32_t v : list)
+					if((v & pcMask) == start) return true;
+				return false;
+			};
+			if(isKnown ? has(known) : (!dynamicTargets || has(*dynamicTargets))) candidates.push_back(t);
+		}
+		//(the first member of a start only: later ones cannot be reached)
+		for(size_t n = 0; n < candidates.size(); n++)
+			for(size_t m = n + 1; m < candidates.size();)
+				if((members[candidates[m]]->begin & pcMask) == (members[candidates[n]]->begin & pcMask))
+					candidates.erase(candidates.begin() + m);
+				else
+					m++;
 		CInst load;
 		load.op = Op::LoadField;
 		load.type = Type::I32;
@@ -120,7 +147,7 @@ CFunction VuRec::StitchRegion(const std::vector<const CFunction*>& members, uint
 		r.blocks[b].insts.push_back(maskId);
 		r.blocks[b].insts.push_back(address);
 		uint32_t current = static_cast<uint32_t>(b);
-		for(size_t t = 0; t < members.size(); t++)
+		for(size_t t : candidates)
 		{
 			CInst start;
 			start.op = Op::Const;

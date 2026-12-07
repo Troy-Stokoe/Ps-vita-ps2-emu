@@ -183,6 +183,12 @@ namespace
 				max = RING_MASK;
 				return true;
 			}
+			//The integer branch delay's register (CVuBasicBlock): a VI register number, 0 to 15
+			if((inst.op == Op::LoadField) && (inst.type == Type::I32) && (inst.offset == offsetof(MIPSSTATE, savedNextBlockIntRegIdx)))
+			{
+				max = 15;
+				return true;
+			}
 			if(inst.op == Op::Phi)
 			{
 				max = 0;
@@ -533,6 +539,7 @@ namespace
 					break;
 				}
 				case Op::Call:
+					if(g_contextFreeCall && g_contextFreeCall(m_f, inst)) break;
 					known.clear();
 					ring.clear();
 					break;
@@ -1058,7 +1065,9 @@ namespace
 
 		void PromoteFields(OPT_STATS& stats)
 		{
+			if(std::getenv("VUREC_PROMOTE_WHY")) std::fprintf(stderr, "promote %04X: start noPromote %d back %d straight %d\n", m_f.begin, g_noPromote ? 1 : 0, HasBackEdge() ? 1 : 0, g_promoteStraight ? 1 : 0);
 			if(g_noPromote) return;
+			const bool why = std::getenv("VUREC_PROMOTE_WHY") != nullptr;
 			if(!HasBackEdge() && !g_promoteStraight) return;
 			//The entry block must have no predecessor: a fresh one before it if needed
 			{
@@ -1099,7 +1108,8 @@ namespace
 					switch(i.op)
 					{
 					case Op::Call:
-						return;
+						if(!g_promoteAcrossCalls) return;
+						break;
 					case Op::GuestLoad:
 					case Op::GuestStore:
 						guestMemory = true;
@@ -1123,7 +1133,11 @@ namespace
 					{
 						if(RefOf(i.a).kind == RefKind::Other) break;
 						uint32_t lo = 0, hi = 0;
-						if(!ContextRange(i, lo, hi)) return; //anywhere in the context
+						if(!ContextRange(i, lo, hi))
+						{
+							if(why) std::fprintf(stderr, "promote %04X: no: %s anywhere in the context\n", m_f.begin, OpName(i.op));
+							return; //anywhere in the context
+						}
 						indirect.push_back({lo, hi});
 						break;
 					}
@@ -1149,6 +1163,32 @@ namespace
 				for(const auto& [offset, size] : fields)
 					if(!IsGuestDataField(offset, size)) excluded.insert(offset);
 			for(uint32_t offset : excluded) fields.erase(offset);
+			//Large functions (VU programs): only the most used fields, as many as registers can
+			//hold (more become phi moves through the stack at every join)
+			if(g_promoteMaxI32 || g_promoteMaxV128)
+			{
+				std::map<uint32_t, uint32_t> uses;
+				for(uint32_t b : order)
+					for(ValueId id : m_f.blocks[b].insts)
+					{
+						const auto& i = m_f.insts[id];
+						if(((i.op == Op::LoadField) || (i.op == Op::StoreField)) && fields.count(i.offset)) uses[i.offset]++;
+					}
+				std::vector<std::pair<uint32_t, uint32_t>> ranked; //(uses, offset)
+				for(const auto& [offset, count] : uses) ranked.push_back({count, offset});
+				std::sort(ranked.rbegin(), ranked.rend());
+				uint32_t keptI32 = 0, keptV128 = 0;
+				std::map<uint32_t, uint32_t> kept;
+				for(const auto& [count, offset] : ranked)
+				{
+					bool vector = fields[offset] == 16;
+					uint32_t& n = vector ? keptV128 : keptI32;
+					if(n >= (vector ? g_promoteMaxV128 : g_promoteMaxI32)) continue;
+					n++;
+					kept[offset] = fields[offset];
+				}
+				fields = kept;
+			}
 			if(std::getenv("VUREC_PROMOTE_NOSTOREONLY"))
 			{
 				std::set<uint32_t> loaded;
@@ -1161,6 +1201,7 @@ namespace
 				for(auto it = fields.begin(); it != fields.end();) it = (it->first < static_cast<uint32_t>(std::atoi(lo))) ? fields.erase(it) : std::next(it);
 			if(const char* hi = std::getenv("VUREC_PROMOTE_HI"))
 				for(auto it = fields.begin(); it != fields.end();) it = (it->first >= static_cast<uint32_t>(std::atoi(hi))) ? fields.erase(it) : std::next(it);
+			if(why) std::fprintf(stderr, "promote %04X: %zu fields, %zu excluded\n", m_f.begin, fields.size(), excluded.size());
 			if(fields.empty()) return;
 			if(std::getenv("VUREC_PRINT_PROMOTED"))
 			{
@@ -1273,6 +1314,34 @@ namespace
 						current[b][i.offset] = Resolve(i.a);
 						m_f.insts[id].op = Op::Nop;
 						stats.promoted++;
+						continue;
+					}
+					if(i.op == Op::Call)
+					{
+						//A barrier: the fields written stored, all of them loaded again after
+						for(uint32_t offset : dirty)
+						{
+							CInst store;
+							store.op = Op::StoreField;
+							store.type = typeOf(offset);
+							store.offset = offset;
+							store.a = read(offset, b);
+							ValueId sid = m_f.Add(store);
+							m_replace.push_back(sid);
+							rebuilt.push_back(sid);
+						}
+						rebuilt.push_back(id);
+						for(const auto& [offset, size] : fields)
+						{
+							CInst load;
+							load.op = Op::LoadField;
+							load.type = typeOf(offset);
+							load.offset = offset;
+							ValueId lid = m_f.Add(load);
+							m_replace.push_back(lid);
+							rebuilt.push_back(lid);
+							current[b][offset] = lid;
+						}
 						continue;
 					}
 					if((i.op == Op::ExitDyn) || (i.op == Op::Return))
@@ -1757,6 +1826,9 @@ namespace
 							break;
 						}
 						case Op::Call:
+							if(g_contextFreeCall && g_contextFreeCall(m_f, inst)) break;
+							sinkable.clear();
+							break;
 						case Op::ExitDyn:
 						case Op::Return:
 						case Op::Bail:
@@ -1873,6 +1945,10 @@ namespace
 					break;
 				}
 				case Op::Call:
+					if(g_contextFreeCall && g_contextFreeCall(m_f, inst)) break;
+					covered.clear();
+					ringCovered.clear();
+					break;
 				case Op::ExitDyn:
 				case Op::Return:
 				case Op::Bail:
@@ -1949,6 +2025,10 @@ namespace
 bool VuRec::g_promoteFields = true;
 thread_local bool VuRec::g_promoteStraight = false;
 thread_local bool VuRec::g_noPromote = false;
+thread_local bool VuRec::g_promoteAcrossCalls = false;
+thread_local bool (*VuRec::g_contextFreeCall)(const CFunction&, const CInst&) = nullptr;
+thread_local uint32_t VuRec::g_promoteMaxI32 = 0;
+thread_local uint32_t VuRec::g_promoteMaxV128 = 0;
 bool VuRec::g_splitSticky = false;
 
 std::string VuRec::CheckSsa(const CFunction& f)

@@ -1,0 +1,1522 @@
+// VuRec program mode (docs/VU_AOT_PLAN.md).
+//
+// When a VU1 program starts, every block reachable from its entry (Play's partition: to a branch
+// and its delay slot, or an E bit and the pair after it) is captured and the blocks are stitched
+// into one function (VuRecRegion): continuing exits go straight on to the next member, fields
+// are SSA values across the whole program and stored at its end. Programs whose successors are
+// not all known (JR/JALR), or that have D/T bits, stay with the JIT.
+//
+// Each block keeps VuRec's block contract (the JIT's state at every block boundary), so a
+// program that stops early (cycle quota) leaves the JIT's state and the JIT goes on from nPC.
+#include "VuRecProgram.h"
+#include <algorithm>
+#include <chrono>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <set>
+#include <memory>
+#include <sstream>
+#include <unordered_map>
+#include <vector>
+#include "MIPS.h"
+#include "MipsExecutor.h"
+#include "MemoryFunction.h"
+#include "MemoryUtils.h"
+#include "ee/Vpu.h"
+#include "ee/VUShared.h"
+#include "ee/VuBasicBlock.h"
+#include "VuRecCapture.h"
+#include "VuRecInterp.h"
+#include "VuRecOpt.h"
+#include "VuRecArm.h"
+#include "VuRecSched.h"
+#include "VuRecRegion.h"
+#include "VuRecFlags.h"
+#include "VuRecVerify.h"
+
+using namespace VuRec;
+
+VuRec::PROGRAM_MODE VuRec::g_programMode = VuRec::PROGRAM_MODE::OFF;
+#if defined(__arm__) && !defined(__aarch64__)
+bool VuRec::g_programArm = true;
+#else
+bool VuRec::g_programArm = false;
+#endif
+bool VuRec::g_programStickyDead = true;
+bool VuRec::g_programPromote = false;
+uint32_t VuRec::g_programPromoteI32 = 6;
+uint32_t VuRec::g_programPromoteV128 = 6;
+bool VuRec::g_programNoQuota = true;
+
+namespace
+{
+	constexpr size_t MAX_MEMBERS = 512;
+	constexpr int32_t PROGRAM_QUOTA = 0x40000000;
+
+	struct MEMBER
+	{
+		uint32_t begin = 0, end = 0; //VU addresses (end: the last pair's upper word)
+		uint32_t pairs = 0;
+		uint32_t firstBlock = 0; //its entry block in the stitched function
+		CFunction raw;
+	};
+
+	struct PROGRAM
+	{
+		uint32_t entry = 0;
+		bool ok = false;
+		std::string reason; //why not (ok false)
+		uint32_t generation = 0;
+		std::vector<CODE_RANGE> ranges; //the micro code it was made from
+		std::vector<MEMBER> members;
+		bool stickySkipped = false;
+		uint32_t dynamicExits = 0; //members leaving through JR/JALR
+		std::map<uint64_t, uint64_t> stopPcs; //(nPC << 8 | exception) where runs stopped early
+		std::vector<uint32_t> roots; //members' starts besides the entry: JR targets runs stopped at
+		bool rebuild = false;        //a root learnt: made again at the next start
+		std::unordered_map<ValueId, std::string> storeReasons; //PC: why each field store is kept (StoreReasons)
+		bool storeReasonsDone = false;
+		std::vector<uint32_t> blockMember; //debugging: the member (its address) of each stitched block, ~0: dispatch
+		std::vector<uint32_t> memberEntry;  //debugging: each block that is a member's first
+		CFunction ir;
+		size_t irInstructions = 0;
+		std::vector<uint8_t> arm;
+		ARM_INFO armInfo;
+		bool armOk = false;
+		std::string armError;
+		std::unique_ptr<CMemoryFunction> code;
+		uint64_t runs = 0, ended = 0, stopped = 0, bailed = 0;
+		uint64_t pairsRun = 0, armDynamic = 0; //PC: VU pairs and ARM instructions the runs would have run
+		uint64_t mismatches = 0;
+		double compileMs = 0;
+	};
+
+	struct STATE
+	{
+		std::unordered_map<uint32_t, std::unique_ptr<PROGRAM>> programs;
+		std::map<std::string, uint64_t> refusedRuns; //by reason, runs of programs not made
+		uint64_t runs = 0, ended = 0, stopped = 0, bailed = 0, refused = 0, compiles = 0, recompiles = 0, relearns = 0;
+		uint64_t verified = 0, mismatches = 0, jitNotEnded = 0;
+		uint64_t pairsRun = 0, armDynamic = 0;
+		double compileMs = 0;
+		std::map<std::string, uint64_t> storeWhy; //PC: ARM instructions of field stores, by what keeps them (and by field)
+		std::map<std::string, uint64_t> fieldDynamic; //PC: ARM instructions of field loads and stores, by field
+		std::map<std::string, uint64_t> opDynamic; //PC: ARM instructions run, by IR op (block exits: "exit+dispatch")
+		uint64_t spills = 0;
+		double phaseMs[5] = {}; //members (capture, successors), stitch, optimize, schedule, ARM
+		bool statusReaderUnknown = true;
+		uint32_t statusGeneration = ~0U;
+		bool statusReaderPresent = true;
+		std::string log; //first mismatches (verify)
+		int logged = 0;
+		OPT_STATS optStats;
+		SCHED_STATS schedStats;
+	};
+	STATE g_state;
+
+	bool HasDtBits(CMIPS& context, uint32_t begin, uint32_t end)
+	{
+		for(uint32_t address = begin; address <= end; address += 8)
+		{
+			uint32_t upper = context.m_pMemoryMap->GetInstruction(address + 4);
+			if(upper & (VUShared::VU_UPPEROP_BIT_D | VUShared::VU_UPPEROP_BIT_T)) return true;
+		}
+		return false;
+	}
+
+	bool StatusReaderPresent(CMIPS& context)
+	{
+		uint32_t generation = context.m_executor->m_codeGeneration;
+		if(g_state.statusGeneration != generation)
+		{
+			g_state.statusReaderPresent = AnyStatusReader(context, 0x4000);
+			g_state.statusGeneration = generation;
+		}
+		return g_state.statusReaderPresent;
+	}
+
+	//VU1's port calls (XGKICK: MemoryUtils_SetWordProxy to VU_ADDR_XGKICK; XTOP/XITOP: reads of
+	//VU_ADDR_TOP/ITOP) reach the VPU and VIF only: they neither read nor write the VU's state fields
+	bool ContextFreeCall(const CFunction& f, const CInst& call)
+	{
+		uint64_t target = static_cast<uint64_t>(call.cst[0]) | (static_cast<uint64_t>(call.cst[1]) << 32);
+		auto constantArg = [&](size_t n, uint32_t& value) {
+			if(n >= call.args.size()) return false;
+			const auto& a = f.insts[call.args[n]];
+			if((a.op != Op::Const) || (a.type != Type::I32)) return false;
+			value = a.cst[0];
+			return true;
+		};
+		uint32_t port = 0;
+		if(target == reinterpret_cast<uintptr_t>(&MemoryUtils_SetWordProxy))
+			return (call.args.size() == 3) && constantArg(2, port) && (port == CVpu::VU_ADDR_XGKICK);
+		if(target == reinterpret_cast<uintptr_t>(&MemoryUtils_GetWordProxy))
+			return (call.args.size() == 2) && constantArg(1, port) && ((port == CVpu::VU_ADDR_TOP) || (port == CVpu::VU_ADDR_ITOP));
+		return false;
+	}
+
+	//Fields whose value is known at the function's entry (KNOWN_FIELD: offset, value): a forward
+	//data flow over the blocks, evaluating I32 values in order (constants, known loads and simple
+	//arithmetic of them) so a store of a computed value (a return address: VI << 3) is known too.
+	//rewrite: known I32 loads become constants. exits: the known fields at the end of each block
+	//leaving through an exit (EXITDYN, RETURN), by block
+	struct KNOWN_FIELD
+	{
+		uint32_t offset;
+		uint32_t value;
+		bool operator==(const KNOWN_FIELD& o) const { return (offset == o.offset) && (value == o.value); }
+		bool operator<(const KNOWN_FIELD& o) const { return (offset != o.offset) ? (offset < o.offset) : (value < o.value); }
+	};
+	using KNOWN_SET = std::vector<KNOWN_FIELD>; //sorted by offset
+
+	bool CompareConst(Cond cond, uint32_t a, uint32_t b)
+	{
+		switch(cond)
+		{
+		case Cond::EQ: return a == b;
+		case Cond::NE: return a != b;
+		case Cond::BL: return a < b;
+		case Cond::BE: return a <= b;
+		case Cond::AB: return a > b;
+		case Cond::AE: return a >= b;
+		case Cond::LT: return static_cast<int32_t>(a) < static_cast<int32_t>(b);
+		case Cond::LE: return static_cast<int32_t>(a) <= static_cast<int32_t>(b);
+		case Cond::GT: return static_cast<int32_t>(a) > static_cast<int32_t>(b);
+		case Cond::GE: return static_cast<int32_t>(a) >= static_cast<int32_t>(b);
+		default: return false;
+		}
+	}
+
+	void PropagateKnownFields(CFunction& f, const KNOWN_SET& entryFields, const std::vector<uint32_t>& tracked, bool rewrite = true,
+	                          std::map<uint32_t, KNOWN_SET>* exits = nullptr)
+	{
+		//Each tracked field: a set of at most MAX_VALUES constants it can be (one: known), or anything.
+		//A load of a field compared (==, !=) with a constant narrows the field on each way of the branch
+		constexpr size_t MAX_VALUES = 4;
+		size_t n = tracked.size();
+		struct KNOWN
+		{
+			bool reached = false;
+			std::vector<uint8_t> known;
+			std::vector<std::vector<uint32_t>> sets;
+		};
+		auto slotOf = [&](uint32_t offset) -> int {
+			for(size_t s = 0; s < n; s++)
+				if(tracked[s] == offset) return static_cast<int>(s);
+			return -1;
+		};
+		std::vector<KNOWN> in(f.blocks.size());
+		for(auto& k : in)
+		{
+			k.known.assign(n, 0);
+			k.sets.assign(n, {});
+		}
+		in[0].reached = true;
+		for(const auto& field : entryFields)
+		{
+			int s = slotOf(field.offset);
+			if(s < 0) continue;
+			in[0].known[s] = 1;
+			in[0].sets[s] = {field.value};
+		}
+		auto merge = [&](uint32_t target, const KNOWN& state) {
+			auto& t = in[target];
+			if(!t.reached)
+			{
+				t = state;
+				t.reached = true;
+				return true;
+			}
+			bool changed = false;
+			for(size_t s = 0; s < n; s++)
+			{
+				if(!t.known[s]) continue;
+				if(!state.known[s])
+				{
+					t.known[s] = 0;
+					t.sets[s].clear();
+					changed = true;
+					continue;
+				}
+				for(uint32_t v : state.sets[s])
+					if(std::find(t.sets[s].begin(), t.sets[s].end(), v) == t.sets[s].end())
+					{
+						t.sets[s].push_back(v);
+						changed = true;
+					}
+				std::sort(t.sets[s].begin(), t.sets[s].end());
+				if(t.sets[s].size() > MAX_VALUES)
+				{
+					t.known[s] = 0;
+					t.sets[s].clear();
+				}
+			}
+			return changed;
+		};
+		struct WALK
+		{
+			KNOWN out;
+			//the branch at the end: a field's load compared with a constant
+			int slot = -1;
+			uint32_t constant = 0;
+			bool equalTaken = false; //the taken way is "equal"
+		};
+		auto walk = [&](uint32_t b, bool doRewrite) {
+			WALK w;
+			KNOWN& state = w.out;
+			state = in[b];
+			std::vector<uint32_t> stamp(n, 0); //changes of each field in this block
+			std::unordered_map<ValueId, uint32_t> values; //I32 values known in this block, so far
+			std::unordered_map<ValueId, std::pair<int, uint32_t>> loaded; //value: (field, its stamp then)
+			auto setUnknown = [&](size_t s) {
+				state.known[s] = 0;
+				state.sets[s].clear();
+				stamp[s]++;
+			};
+			auto forget = [&](uint32_t lo, uint64_t hi) {
+				for(size_t s = 0; s < n; s++)
+					if((tracked[s] < hi) && (lo < tracked[s] + 4)) setUnknown(s);
+			};
+			auto eval = [&](ValueId v, uint32_t& out) {
+				if(!v) return false;
+				const auto& d = f.insts[v];
+				if((d.op == Op::Const) && (d.type == Type::I32))
+				{
+					out = d.cst[0];
+					return true;
+				}
+				auto found = values.find(v);
+				if(found == values.end()) return false;
+				out = found->second;
+				return true;
+			};
+			//the field a value is a fresh load of (-1: none)
+			auto fieldOf = [&](ValueId v) {
+				auto found = loaded.find(v);
+				if((found == loaded.end()) || (stamp[found->second.first] != found->second.second)) return -1;
+				return found->second.first;
+			};
+			for(ValueId id : f.blocks[b].insts)
+			{
+				auto& i = f.insts[id];
+				uint32_t a = 0, c = 0, d = 0;
+				switch(i.op)
+				{
+				case Op::LoadField:
+					if(i.type == Type::I32)
+					{
+						int s = slotOf(i.offset);
+						if(s < 0) break;
+						loaded[id] = {s, stamp[s]};
+						if(state.known[s] && (state.sets[s].size() == 1))
+						{
+							uint32_t v = state.sets[s][0];
+							values[id] = v;
+							if(doRewrite)
+							{
+								i = CInst();
+								i.op = Op::Const;
+								i.type = Type::I32;
+								i.cst[0] = v;
+							}
+						}
+					}
+					break;
+				case Op::Add: case Op::Sub: case Op::And: case Op::Or: case Op::Xor: case Op::Shl: case Op::Srl: case Op::Sra: case Op::Cmp:
+					if((i.type == Type::I32) && eval(i.a, a) && eval(i.b, c))
+					{
+						uint32_t r = 0;
+						switch(i.op)
+						{
+						case Op::Add: r = a + c; break;
+						case Op::Sub: r = a - c; break;
+						case Op::And: r = a & c; break;
+						case Op::Or: r = a | c; break;
+						case Op::Xor: r = a ^ c; break;
+						case Op::Shl: r = a << (c & 31); break;
+						case Op::Srl: r = a >> (c & 31); break;
+						case Op::Sra: r = static_cast<uint32_t>(static_cast<int32_t>(a) >> (c & 31)); break;
+						default: r = CompareConst(i.cond, a, c) ? 1 : 0; break;
+						}
+						values[id] = r;
+					}
+					break;
+				case Op::Select:
+					if((i.type == Type::I32) && eval(i.a, a))
+					{
+						if(eval(a ? i.b : i.c, d)) values[id] = d;
+					}
+					else if((i.type == Type::I32) && eval(i.b, c) && eval(i.c, d) && (c == d))
+						values[id] = c;
+					break;
+				case Op::StoreField:
+				{
+					int s = (i.type == Type::I32) ? slotOf(i.offset) : -1;
+					if(s >= 0)
+					{
+						uint32_t v = 0;
+						int from = fieldOf(i.a);
+						if(eval(i.a, v))
+						{
+							state.known[s] = 1;
+							state.sets[s] = {v};
+						}
+						else if((from >= 0) && state.known[from])
+						{
+							//(a copy of another field: its set; nPC = the delayed jump)
+							state.known[s] = 1;
+							state.sets[s] = state.sets[from];
+						}
+						else
+						{
+							state.known[s] = 0;
+							state.sets[s].clear();
+						}
+						stamp[s]++;
+					}
+					else
+						forget(i.offset, static_cast<uint64_t>(i.offset) + ((i.type == Type::V128) ? 16 : 4));
+					break;
+				}
+				case Op::StoreRef:
+				case Op::StoreRefMasked:
+				{
+					//(through a pointer field: VU memory, not the context)
+					const CInst* root = &f.insts[i.a];
+					while((root->op == Op::AddRef) && root->a) root = &f.insts[root->a];
+					if(root->op == Op::LoadPtrField) break;
+					const auto& base = f.insts[i.a];
+					uint32_t index = 0;
+					uint32_t size = (i.type == Type::V128) ? 16 : 4;
+					uint32_t scale = (i.op == Op::StoreRef) ? i.scale : 1;
+					if((base.op == Op::FieldRef) && (!i.b || eval(i.b, index)))
+						forget(base.offset + index * scale, static_cast<uint64_t>(base.offset) + index * scale + size);
+					else if((base.op == Op::FieldRef) && (base.offset == offsetof(MIPSSTATE, nCOP2VI)))
+						forget(base.offset, base.offset + sizeof(MIPSSTATE::nCOP2VI)); //(a VI register number)
+					else if(base.op == Op::FieldRef)
+						forget(base.offset, 0x100000000ULL);
+					else
+						forget(0, 0x100000000ULL);
+					break;
+				}
+				case Op::Call:
+					if(ContextFreeCall(f, i)) break;
+					forget(0, 0x100000000ULL);
+					break;
+				case Op::CondJmp:
+					if((i.cond == Cond::EQ) || (i.cond == Cond::NE))
+					{
+						int s = fieldOf(i.a);
+						bool constant = eval(i.b, c);
+						if((s < 0) || !constant)
+						{
+							s = fieldOf(i.b);
+							constant = eval(i.a, c);
+						}
+						if((s >= 0) && constant)
+						{
+							w.slot = s;
+							w.constant = c;
+							w.equalTaken = (i.cond == Cond::EQ);
+						}
+					}
+					break;
+				default:
+					break;
+				}
+			}
+			return w;
+		};
+		//The state on each way of a block's end (false: the way cannot be taken)
+		auto edge = [&](const WALK& w, bool taken, KNOWN& state) {
+			state = w.out;
+			if(w.slot < 0) return true;
+			auto& set = state.sets[w.slot];
+			if(taken == w.equalTaken)
+			{
+				if(state.known[w.slot] && (std::find(set.begin(), set.end(), w.constant) == set.end())) return false;
+				state.known[w.slot] = 1;
+				set = {w.constant};
+			}
+			else if(state.known[w.slot])
+			{
+				set.erase(std::remove(set.begin(), set.end(), w.constant), set.end());
+				if(set.empty()) return false;
+			}
+			return true;
+		};
+		for(bool changed = true; changed;)
+		{
+			changed = false;
+			for(uint32_t b = 0; b < f.blocks.size(); b++)
+			{
+				if(!in[b].reached || f.blocks[b].insts.empty()) continue;
+				WALK w = walk(b, false);
+				const auto& last = f.insts[f.blocks[b].insts.back()];
+				if(last.op == Op::Jmp) changed |= merge(last.target, w.out);
+				if(last.op == Op::CondJmp)
+				{
+					KNOWN state;
+					if(edge(w, true, state)) changed |= merge(last.target, state);
+					if(edge(w, false, state)) changed |= merge(last.next, state);
+				}
+			}
+		}
+		for(uint32_t b = 0; b < f.blocks.size(); b++)
+		{
+			if(!in[b].reached || f.blocks[b].insts.empty()) continue;
+			Op lastOp = f.insts[f.blocks[b].insts.back()].op;
+			WALK w = walk(b, rewrite);
+			if(exits && ((lastOp == Op::ExitDyn) || (lastOp == Op::Return)))
+			{
+				//(the known fields; nPC: each value it can be)
+				KNOWN_SET set;
+				for(size_t s = 0; s < n; s++)
+				{
+					if(!w.out.known[s]) continue;
+					if(w.out.sets[s].size() == 1)
+						set.push_back({tracked[s], w.out.sets[s][0]});
+					else if(tracked[s] == offsetof(MIPSSTATE, nPC))
+						for(uint32_t v : w.out.sets[s])
+							if(v != MIPS_INVALID_PC) set.push_back({tracked[s], v});
+				}
+				std::sort(set.begin(), set.end());
+				(*exits)[b] = std::move(set);
+			}
+		}
+	}
+	//A member is entered with nPC equal to its start (the program's entry: RunProgram checks; the
+	//others: the stitched dispatch compares nPC with it): nPC stored as that constant first, so the
+	//blocks' nPC-relative branch targets fold. The delayed jump is none at a member's entry (every
+	//continuing exit leaves it so, RunProgram checks it at the program's entry)
+	void KnownEntryPc(CFunction& f, uint32_t begin)
+	{
+		CInst constant;
+		constant.op = Op::Const;
+		constant.type = Type::I32;
+		constant.cst[0] = begin;
+		ValueId value = f.Add(constant);
+		CInst store;
+		store.op = Op::StoreField;
+		store.type = Type::I32;
+		store.offset = offsetof(MIPSSTATE, nPC);
+		store.a = value;
+		ValueId stored = f.Add(store);
+		auto& entry = f.blocks[0].insts;
+		entry.insert(entry.begin(), {value, stored});
+		PropagateKnownFields(f, {{offsetof(MIPSSTATE, nDelayedJumpAddr), MIPS_INVALID_PC}},
+		                     {offsetof(MIPSSTATE, nPC), offsetof(MIPSSTATE, nDelayedJumpAddr)});
+	}
+
+	//A program runs to its end: RunProgram gives it a quota (PROGRAM_QUOTA) it cannot use up, so a
+	//member's "quota used up" branch (the decremented cycleQuota compared with 0) never goes: it
+	//becomes a jump to the way on (the quota is still counted). Fewer exits: fewer stores at
+	//exits, fewer compares
+	uint32_t NoQuotaExits(CFunction& f)
+	{
+		constexpr uint32_t QUOTA = offsetof(MIPSSTATE, cycleQuota);
+		uint32_t removed = 0;
+		for(auto& block : f.blocks)
+		{
+			if(block.insts.empty()) continue;
+			auto& last = f.insts[block.insts.back()];
+			if((last.op != Op::CondJmp) || (last.cond != Cond::LE)) continue;
+			const auto& zero = f.insts[last.b];
+			if((zero.op != Op::Const) || (zero.cst[0] != 0)) continue;
+			//(the quota loaded again after the decrement's store, or the decrement itself)
+			const auto* quota = &f.insts[last.a];
+			if((quota->op == Op::Sub) && quota->a) quota = &f.insts[quota->a];
+			if((quota->op != Op::LoadField) || (quota->offset != QUOTA) || (quota->type != Type::I32)) continue;
+			uint32_t next = last.next;
+			last = CInst();
+			last.op = Op::Jmp;
+			last.target = next;
+			removed++;
+		}
+		return removed;
+	}
+
+	//The stitched program: at its entry (RunProgram checks) no delayed jump and no saved integer
+	//branch register (BeginProgramContext), so the index of the integer branch delay's register
+	//(a context reference with a loaded index: no field promotion) is a constant wherever the
+	//members before store constants
+	void KnownProgramFields(CFunction& f, uint32_t entry)
+	{
+		PropagateKnownFields(f,
+		                     {{offsetof(MIPSSTATE, nPC), entry}, {offsetof(MIPSSTATE, nDelayedJumpAddr), MIPS_INVALID_PC},
+		                      {offsetof(MIPSSTATE, savedNextBlockIntRegIdx), 0}},
+		                     {offsetof(MIPSSTATE, nPC), offsetof(MIPSSTATE, nDelayedJumpAddr), offsetof(MIPSSTATE, savedNextBlockIntRegIdx)});
+	}
+	//A MIPSSTATE offset as the field's name (+ offset inside it)
+	std::string FieldName(uint32_t offset)
+	{
+		struct NAMED
+		{
+			const char* name;
+			uint32_t begin, size;
+		};
+#define VUREC_FIELD(f) {#f, static_cast<uint32_t>(offsetof(MIPSSTATE, f)), static_cast<uint32_t>(sizeof(MIPSSTATE::f))}
+		static const NAMED names[] = {
+		    VUREC_FIELD(nPC), VUREC_FIELD(nDelayedJumpAddr), VUREC_FIELD(nHasException), VUREC_FIELD(cycleQuota),
+		    VUREC_FIELD(nCOP2), VUREC_FIELD(nCOP2A), VUREC_FIELD(nCOP2VF_PreUp), VUREC_FIELD(nCOP2VF_UpRes), VUREC_FIELD(nCOP2Q),
+		    VUREC_FIELD(nCOP2I), VUREC_FIELD(nCOP2P), VUREC_FIELD(nCOP2R), VUREC_FIELD(nCOP2CF), VUREC_FIELD(nCOP2MF),
+		    VUREC_FIELD(nCOP2SF), VUREC_FIELD(nCOP2DF), VUREC_FIELD(nCOP2T), VUREC_FIELD(nCOP2VI), VUREC_FIELD(pipeQ),
+		    VUREC_FIELD(pipeP), VUREC_FIELD(pipeMac), VUREC_FIELD(pipeSticky), VUREC_FIELD(pipeClip), VUREC_FIELD(pipeFmacWrite),
+		    VUREC_FIELD(pipeTime), VUREC_FIELD(savedIntReg), VUREC_FIELD(savedIntRegTemp), VUREC_FIELD(savedNextBlockIntRegIdx),
+		    VUREC_FIELD(savedNextBlockIntRegVal), VUREC_FIELD(savedNextBlockIntRegValTemp), VUREC_FIELD(xgkickAddress)};
+#undef VUREC_FIELD
+		for(const auto& n : names)
+			if((offset >= n.begin) && (offset < n.begin + n.size))
+			{
+				char text[64];
+				if(offset == n.begin) return n.name;
+				std::snprintf(text, sizeof(text), "%s+%X", n.name, offset - n.begin);
+				return text;
+			}
+		char text[16];
+		std::snprintf(text, sizeof(text), "%X", offset);
+		return text;
+	}
+	void Fail(PROGRAM& program, const std::string& reason)
+	{
+		program.ok = false;
+		program.reason = reason;
+	}
+
+	//The constants an I32 value can be: a constant, a select of them
+	bool ConstantsOf(const CFunction& f, ValueId v, std::vector<uint32_t>& out, int depth = 0)
+	{
+		const auto& i = f.insts[v];
+		if((i.op == Op::Const) && (i.type == Type::I32))
+		{
+			out.push_back(i.cst[0]);
+			return true;
+		}
+		if((i.op == Op::Select) && (depth < 4)) return ConstantsOf(f, i.b, out, depth + 1) && ConstantsOf(f, i.c, out, depth + 1);
+		return false;
+	}
+
+	//A member: the code at an address entered with some fields known (its context: the link
+	//registers of the calls before, the integer branch delay's register). The same code in two
+	//contexts is two members, so a subroutine's return (JR to its link register) has a known
+	//target in each copy and the program's flow is mostly static (no lookups of nPC)
+	struct CLONE
+	{
+		uint32_t address = 0;
+		KNOWN_SET context;
+		CFunction f;
+		std::map<uint32_t, std::vector<std::pair<uint32_t, size_t>>> exitTargets; //exit block -> (nPC, member)
+		std::vector<uint32_t> unknownExits; //exit blocks whose nPC is not known (JR through data)
+	};
+
+	//One function running the members (members[0] first, the program's entry): an exit going on
+	//goes to the member its nPC selects among its targets (exitTargets; unknown: 'dynamic'), else
+	//leaves as before
+	CFunction StitchProgram(const std::vector<CLONE>& clones, const std::vector<std::pair<uint32_t, size_t>>& dynamic,
+	                        std::vector<uint32_t>* blockMember = nullptr, std::vector<uint32_t>* memberEntry = nullptr)
+	{
+		CFunction r;
+		std::vector<uint32_t> blockBase;
+		for(const auto& clone : clones)
+		{
+			const auto& m = clone.f;
+			ValueId vb = static_cast<ValueId>(r.insts.size() - 1);
+			uint32_t bb = static_cast<uint32_t>(r.blocks.size());
+			blockBase.push_back(bb);
+			auto map = [&](ValueId v) { return v ? v + vb : 0; };
+			for(size_t n = 1; n < m.insts.size(); n++)
+			{
+				CInst i = m.insts[n];
+				i.a = map(i.a);
+				i.b = map(i.b);
+				i.c = map(i.c);
+				for(auto& arg : i.args) arg = map(arg);
+				for(auto& p : i.phiPreds) p += bb;
+				if((i.op == Op::Jmp) || (i.op == Op::CondJmp))
+				{
+					i.target += bb;
+					i.next += bb;
+				}
+				r.insts.push_back(i);
+			}
+			for(const auto& block : m.blocks)
+			{
+				CBlock copy;
+				for(ValueId id : block.insts) copy.insts.push_back(map(id));
+				r.blocks.push_back(copy);
+			}
+		}
+		r.begin = clones[0].f.begin;
+		r.end = clones[0].f.end;
+		if(blockMember)
+		{
+			blockMember->assign(r.blocks.size(), ~0U);
+			memberEntry->clear();
+			for(size_t c = 0; c < clones.size(); c++)
+			{
+				for(size_t b = 0; b < clones[c].f.blocks.size(); b++) (*blockMember)[blockBase[c] + b] = clones[c].address;
+				memberEntry->push_back(blockBase[c]);
+			}
+		}
+		constexpr uint32_t PC = offsetof(MIPSSTATE, nPC);
+		for(size_t c = 0; c < clones.size(); c++)
+		{
+			const auto& clone = clones[c];
+			for(uint32_t local = 0; local < clone.f.blocks.size(); local++)
+			{
+				uint32_t b = blockBase[c] + local;
+				if(r.blocks[b].insts.empty()) continue;
+				ValueId exitId = r.blocks[b].insts.back();
+				if(r.insts[exitId].op != Op::ExitDyn) continue;
+				const std::vector<std::pair<uint32_t, size_t>>* candidates = &dynamic;
+				auto found = clone.exitTargets.find(local);
+				if(found != clone.exitTargets.end()) candidates = &found->second;
+				if(candidates->empty()) continue;
+				CInst load;
+				load.op = Op::LoadField;
+				load.type = Type::I32;
+				load.offset = PC;
+				ValueId pc = r.Add(load);
+				r.blocks[b].insts.pop_back();
+				r.blocks[b].insts.push_back(pc);
+				uint32_t current = b;
+				for(const auto& [address, target] : *candidates)
+				{
+					CInst start;
+					start.op = Op::Const;
+					start.type = Type::I32;
+					start.cst[0] = address;
+					ValueId startId = r.Add(start);
+					uint32_t next = static_cast<uint32_t>(r.blocks.size());
+					r.blocks.emplace_back();
+					CInst jump;
+					jump.op = Op::CondJmp;
+					jump.cond = Cond::EQ;
+					jump.a = pc;
+					jump.b = startId;
+					jump.target = blockBase[target];
+					jump.next = next;
+					ValueId jumpId = r.Add(jump);
+					r.blocks[current].insts.push_back(startId);
+					r.blocks[current].insts.push_back(jumpId);
+					current = next;
+				}
+				r.blocks[current].insts.push_back(exitId); //none of them: leave as before
+			}
+		}
+		return r;
+	}
+
+	//The fields a member's context holds: the VI registers BAL/JALR write in micro memory (link
+	//registers) and the integer branch delay's register
+	std::vector<uint32_t> ContextFields(CMIPS& context)
+	{
+		//(link registers: written by BAL/JALR and read by JR/JALR; others, as loop counters, would
+		//only make more copies)
+		uint32_t linked = 0, jumped = 0;
+		for(uint32_t pair = 0; pair < 0x4000; pair += 8)
+		{
+			uint32_t lower = context.m_pMemoryMap->GetInstruction(pair);
+			uint32_t op = lower >> 25;
+			if((op == 0x21) || (op == 0x25)) linked |= 1U << ((lower >> 16) & 0xF); //BAL, JALR: it
+			if((op == 0x24) || (op == 0x25)) jumped |= 1U << ((lower >> 11) & 0xF); //JR, JALR: is
+		}
+		std::vector<uint32_t> fields = {offsetof(MIPSSTATE, savedNextBlockIntRegIdx)};
+		for(uint32_t r = 1; r < 16; r++)
+			if((linked & jumped) & (1U << r)) fields.push_back(offsetof(MIPSSTATE, nCOP2VI) + r * 4);
+		return fields;
+	}
+
+	//Copies of one address (more: the copy knowing nothing); copies in all (more: new ones know nothing)
+	size_t g_maxContexts = 1, g_contextBudget = 0; //(measured: copies by context gave 0.1% fewer ARM instructions for 50% more code)
+
+	void Build(PROGRAM& program, CMIPS& context)
+	{
+		if(const char* limits = std::getenv("VUAOT_CONTEXTS")) std::sscanf(limits, "%zu,%zu", &g_maxContexts, &g_contextBudget);
+		auto start = std::chrono::steady_clock::now();
+		const auto buildStart = start;
+		auto executor = context.m_executor.get();
+		program.generation = executor->m_codeGeneration;
+		program.members.clear();
+		program.ranges.clear();
+		program.dynamicExits = 0;
+		program.stickySkipped = g_programStickyDead && !StatusReaderPresent(context);
+		const auto contextFields = ContextFields(context);
+		std::vector<uint32_t> tracked = {offsetof(MIPSSTATE, nPC), offsetof(MIPSSTATE, nDelayedJumpAddr)};
+		for(uint32_t field : contextFields) tracked.push_back(field);
+		//Captured once per address
+		struct CAPTURED
+		{
+			uint32_t begin = 0, end = 0;
+			CFunction raw;
+		};
+		std::map<uint32_t, CAPTURED> captured;
+		std::string failure;
+		auto capture = [&](uint32_t address) -> const CAPTURED* {
+			auto found = captured.find(address);
+			if(found != captured.end()) return &found->second;
+			auto block = executor->PrepareBlockAt(address);
+			if(!block)
+			{
+				failure = "no block";
+				return nullptr;
+			}
+			auto vuBlock = static_cast<CVuBasicBlock*>(block);
+			CAPTURED c;
+			c.begin = block->GetBeginAddress();
+			c.end = block->GetEndAddress();
+			if(HasDtBits(context, c.begin, c.end))
+			{
+				failure = "D/T bit";
+				return nullptr;
+			}
+			//Flag work: as VuRec's blocks (VuRecVerify.cpp, CompileEntry)
+			std::vector<CODE_RANGE> macRanges;
+			bool macRead = MacFlagsReadAfter(context, c.end, macRanges);
+			CVuBasicBlock::g_flagsDeadOutside = g_macLiveness && !macRead;
+			CVuBasicBlock::g_skipSticky = program.stickySkipped;
+			CVuBasicBlock::g_stickySegments = g_stickySegments;
+			std::string error;
+			bool ok = CaptureBlock(*vuBlock, c.raw, error);
+			CVuBasicBlock::g_flagsDeadOutside = false;
+			CVuBasicBlock::g_skipSticky = false;
+			CVuBasicBlock::g_stickySegments = false;
+			if(!ok)
+			{
+				failure = "capture: " + error;
+				return nullptr;
+			}
+			if(g_programNoQuota) NoQuotaExits(c.raw);
+			for(const auto& range : macRanges) program.ranges.push_back(range);
+			CODE_RANGE own;
+			own.begin = c.begin;
+			own.end = c.end + 4;
+			own.hash = HashRange(context, own.begin, own.end);
+			program.ranges.push_back(own);
+			return &(captured[address] = std::move(c));
+		};
+		std::vector<CLONE> clones;
+		std::map<std::pair<uint32_t, KNOWN_SET>, size_t> cloneOf;
+		std::map<uint32_t, size_t> copies;
+		std::vector<size_t> work;
+		auto cloneFor = [&](uint32_t address, KNOWN_SET known) -> size_t {
+			//(only the context fields: nPC is the address, the delayed jump none)
+			KNOWN_SET ctx;
+			for(const auto& k : known)
+				if(std::find(contextFields.begin(), contextFields.end(), k.offset) != contextFields.end()) ctx.push_back(k);
+			auto key = std::make_pair(address, ctx);
+			auto found = cloneOf.find(key);
+			if(found != cloneOf.end()) return found->second;
+			if(!ctx.empty() && ((copies[address] >= g_maxContexts) || (clones.size() >= g_contextBudget)))
+			{
+				ctx.clear();
+				key = std::make_pair(address, ctx);
+				found = cloneOf.find(key);
+				if(found != cloneOf.end()) return found->second;
+			}
+			copies[address]++;
+			CLONE clone;
+			clone.address = address;
+			clone.context = ctx;
+			clones.push_back(std::move(clone));
+			cloneOf[key] = clones.size() - 1;
+			work.push_back(clones.size() - 1);
+			return clones.size() - 1;
+		};
+		//The entry: no saved integer branch register (BeginProgramContext; RunProgram checks)
+		cloneFor(program.entry & 0x3FFF, {{offsetof(MIPSSTATE, savedNextBlockIntRegIdx), 0}});
+		std::vector<uint32_t> dynamicTargets = program.roots; //where JR exits are looked up
+		std::vector<std::pair<uint32_t, size_t>> dynamic;
+		bool dynamicMade = false;
+		for(;;)
+		{
+			while(!work.empty())
+			{
+				size_t index = work.back();
+				work.pop_back();
+				if(clones.size() > MAX_MEMBERS) return Fail(program, "too many blocks");
+				uint32_t address = clones[index].address;
+				KNOWN_SET ctx = clones[index].context;
+				//(the address as nPC holds it: the JIT's PC is not wrapped to micro memory's size, and
+				//link registers are made from it; the code is micro memory's, wrapped)
+				const CAPTURED* c = capture(address & 0x3FFF);
+				if(!c) return Fail(program, failure);
+				CFunction f = c->raw;
+				//nPC stored as the constant it is first (the blocks' nPC-relative branch targets fold)
+				{
+					CInst constant;
+					constant.op = Op::Const;
+					constant.type = Type::I32;
+					constant.cst[0] = address;
+					ValueId value = f.Add(constant);
+					CInst store;
+					store.op = Op::StoreField;
+					store.type = Type::I32;
+					store.offset = offsetof(MIPSSTATE, nPC);
+					store.a = value;
+					ValueId stored = f.Add(store);
+					auto& entry = f.blocks[0].insts;
+					entry.insert(entry.begin(), {value, stored});
+				}
+				KNOWN_SET entryKnown = ctx;
+				entryKnown.push_back({offsetof(MIPSSTATE, nPC), address});
+				entryKnown.push_back({offsetof(MIPSSTATE, nDelayedJumpAddr), MIPS_INVALID_PC});
+				std::sort(entryKnown.begin(), entryKnown.end());
+				PropagateKnownFields(f, entryKnown, tracked, true);
+				OPT_STATS ignored;
+				g_contextFreeCall = ContextFreeCall;
+				Optimize(f, ignored);
+				g_contextFreeCall = nullptr;
+				std::map<uint32_t, KNOWN_SET> exits;
+				PropagateKnownFields(f, entryKnown, tracked, false, &exits);
+				if(const char* dump = std::getenv("VUAOT_DUMP"))
+					if(!std::strcmp(dump, "all") || (std::strtoul(dump, nullptr, 16) == c->begin))
+						if(FILE* file = std::fopen("vuaot_dump.txt", "a"))
+						{
+							std::fprintf(file, "==== member %04X-%04X context", c->begin, c->end);
+							for(const auto& k : ctx) std::fprintf(file, " [%u]=%X", k.offset, k.value);
+							std::fprintf(file, "\n%s", Dump(f).c_str());
+							std::fclose(file);
+						}
+				std::map<uint32_t, std::vector<std::pair<uint32_t, size_t>>> exitTargets;
+				std::vector<uint32_t> unknownExits;
+				for(const auto& [b, known] : exits)
+				{
+					if(f.insts[f.blocks[b].insts.back()].op != Op::ExitDyn) continue;
+					std::vector<uint32_t> targets;
+					ValueId stored = 0;
+					for(ValueId id : f.blocks[b].insts)
+					{
+						const auto& i = f.insts[id];
+						if((i.op == Op::StoreField) && (i.offset == offsetof(MIPSSTATE, nPC)) && (i.type == Type::I32)) stored = i.a;
+					}
+					if(!stored || !ConstantsOf(f, stored, targets))
+					{
+						targets.clear();
+						for(const auto& k : known)
+							if(k.offset == offsetof(MIPSSTATE, nPC)) targets.push_back(k.value);
+					}
+					if(std::any_of(targets.begin(), targets.end(), [](uint32_t t) { return (t & 7) != 0; })) targets.clear();
+					if(targets.empty())
+					{
+						unknownExits.push_back(b);
+						continue;
+					}
+					auto& list = exitTargets[b];
+					for(uint32_t t : targets)
+					{
+						size_t target = cloneFor(t, known);
+						list.push_back({t, target});
+					}
+				}
+				if(!unknownExits.empty()) program.dynamicExits++;
+				//JR/JALR returns not known: the return sites of the calls are looked up (copies
+				//knowing nothing)
+				for(uint32_t pair = c->begin; pair <= c->end; pair += 8)
+				{
+					uint32_t lowerOp = context.m_pMemoryMap->GetInstruction(pair) >> 25;
+					if((lowerOp == 0x21) || (lowerOp == 0x25)) //BAL, JALR
+						if(std::find(dynamicTargets.begin(), dynamicTargets.end(), (pair + 16) & 0x3FFF) == dynamicTargets.end())
+							dynamicTargets.push_back((pair + 16) & 0x3FFF);
+				}
+				auto& clone = clones[index];
+				clone.f = std::move(f);
+				clone.exitTargets = std::move(exitTargets);
+				clone.unknownExits = std::move(unknownExits);
+			}
+			//Exits through unknown JRs: copies knowing nothing of the dynamic targets (made once,
+			//then their own successors)
+			bool anyUnknown = false;
+			for(const auto& clone : clones) anyUnknown |= !clone.unknownExits.empty();
+			if(!anyUnknown || dynamicMade) break;
+			dynamicMade = true;
+			for(uint32_t t : dynamicTargets) dynamic.push_back({t, cloneFor(t, {})});
+		}
+		//(dynamic targets found after the copies were made: not looked up)
+		for(auto& clone : clones)
+		{
+			MEMBER member;
+			member.begin = clone.address & 0x3FFF;
+			const auto& c = captured[clone.address & 0x3FFF];
+			member.end = c.end;
+			member.pairs = (c.end - c.begin) / 8 + 1;
+			program.members.push_back(std::move(member));
+		}
+		auto lap = [&](int phase) {
+			auto now = std::chrono::steady_clock::now();
+			g_state.phaseMs[phase] += std::chrono::duration<double, std::milli>(now - start).count();
+			start = now;
+		};
+		lap(0);
+		program.ir = StitchProgram(clones, dynamic, &program.blockMember, &program.memberEntry);
+		KnownProgramFields(program.ir, program.entry & 0x3FFF);
+		lap(1);
+		//Fields as SSA values across the whole program (calls: stored before, loaded again after)
+		g_promoteAcrossCalls = g_programPromote;
+		g_promoteStraight = g_programPromote;
+		g_promoteMaxI32 = g_programPromoteI32;
+		g_promoteMaxV128 = g_programPromoteV128;
+		g_contextFreeCall = ContextFreeCall;
+		Optimize(program.ir, g_state.optStats);
+		g_contextFreeCall = nullptr;
+		g_promoteAcrossCalls = false;
+		g_promoteStraight = false;
+		g_promoteMaxI32 = 0;
+		g_promoteMaxV128 = 0;
+		lap(2);
+		if(g_scheduleMaxLive) Schedule(program.ir, g_state.schedStats, g_scheduleMaxLive);
+		lap(3);
+		program.irInstructions = CountInstructions(program.ir);
+		std::string error;
+		program.armOk = CompileArm(program.ir, program.arm, error, &program.armInfo, nullptr);
+		if(!program.armOk) program.armError = error;
+		lap(4);
+		if(!program.armOk && g_programArm) return Fail(program, "arm: " + error);
+		if(program.armOk && g_programArm) program.code = std::make_unique<CMemoryFunction>(program.arm.data(), program.arm.size());
+		program.ok = true;
+		program.reason.clear();
+		program.compileMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - buildStart).count();
+		g_state.compileMs += program.compileMs;
+		g_state.compiles++;
+	}
+
+	PROGRAM* Find(CMIPS& context, uint32_t address)
+	{
+		uint32_t generation = context.m_executor->m_codeGeneration;
+		auto& slot = g_state.programs[address & 0x3FFF];
+		if(slot && slot->rebuild && (slot->runs >= 16)) //(JR targets learnt over a few runs: made again once for all)
+		{
+			g_state.relearns++;
+		}
+		else if(slot)
+		{
+			if(slot->generation == generation) return slot.get();
+			if(RangesUnchanged(context, slot->ranges) &&
+			   (slot->stickySkipped == (g_programStickyDead && !StatusReaderPresent(context))))
+			{
+				slot->generation = generation;
+				return slot.get();
+			}
+			g_state.recompiles++;
+		}
+		std::vector<uint32_t> roots = slot ? slot->roots : std::vector<uint32_t>();
+		slot = std::make_unique<PROGRAM>();
+		slot->entry = address & 0x3FFF;
+		slot->roots = std::move(roots);
+		Build(*slot, context);
+		if(!slot->ok)
+		{
+			//Refused: checked again only when the code changes
+			slot->generation = generation;
+			if(slot->ranges.empty())
+			{
+				CODE_RANGE all;
+				all.begin = 0;
+				all.end = 0x4000;
+				all.hash = HashRange(context, 0, 0x4000);
+				slot->ranges.push_back(all);
+			}
+		}
+		return slot.get();
+	}
+
+	//Why each field store of the stitched program is kept: what comes first after it on some way
+	//(a load of the field, a call, an exit, a context reference), for the PC's report
+	std::unordered_map<ValueId, std::string> StoreReasons(const CFunction& f)
+	{
+		std::unordered_map<ValueId, std::string> reasons;
+		auto successors = [&](uint32_t b) {
+			std::vector<uint32_t> out;
+			if(f.blocks[b].insts.empty()) return out;
+			const auto& last = f.insts[f.blocks[b].insts.back()];
+			if(last.op == Op::Jmp) out.push_back(last.target);
+			if(last.op == Op::CondJmp)
+			{
+				out.push_back(last.target);
+				out.push_back(last.next);
+			}
+			return out;
+		};
+		//the first event touching [lo, hi) from instruction n of block b on (true: found; reason
+		//empty: overwritten)
+		auto scan = [&](uint32_t b, size_t n, uint32_t lo, uint32_t hi, std::string& reason) {
+			const auto& insts = f.blocks[b].insts;
+			for(; n < insts.size(); n++)
+			{
+				const auto& i = f.insts[insts[n]];
+				switch(i.op)
+				{
+				case Op::LoadField:
+				{
+					uint32_t size = (i.type == Type::V128) ? 16 : 4;
+					if((i.offset < hi) && (lo < i.offset + size))
+					{
+						reason = "load";
+						return true;
+					}
+					break;
+				}
+				case Op::StoreField:
+					if((i.offset <= lo) && (hi <= i.offset + ((i.type == Type::V128) ? 16 : 4))) return true;
+					break;
+				case Op::LoadRef: case Op::LoadRefMasked: case Op::StoreRef: case Op::StoreRefMasked:
+				{
+					const CInst* root = &f.insts[i.a];
+					while((root->op == Op::AddRef) && root->a) root = &f.insts[root->a];
+					if(root->op == Op::LoadPtrField) break;
+					if((root->op == Op::FieldRef) && (root->offset > lo)) break;
+					reason = (root->op == Op::FieldRef) ? ("ref " + FieldName(root->offset)) : std::string("ref ?");
+					return true;
+				}
+				case Op::Call:
+					if(ContextFreeCall(f, i)) break;
+					reason = "call";
+					return true;
+				case Op::ExitDyn: reason = "exit"; return true;
+				case Op::Return: reason = "return"; return true;
+				case Op::Bail: reason = "bail"; return true;
+				case Op::GuestLoad: case Op::GuestStore: reason = "guest"; return true;
+				default: break;
+				}
+			}
+			return false;
+		};
+		for(uint32_t b = 0; b < f.blocks.size(); b++)
+			for(size_t n = 0; n < f.blocks[b].insts.size(); n++)
+			{
+				ValueId id = f.blocks[b].insts[n];
+				const auto& i = f.insts[id];
+				if(i.op != Op::StoreField) continue;
+				uint32_t lo = i.offset, hi = i.offset + ((i.type == Type::V128) ? 16 : 4);
+				std::string reason;
+				std::set<std::string> found;
+				if(scan(b, n + 1, lo, hi, reason))
+				{
+					if(!reason.empty()) found.insert(reason);
+				}
+				else
+				{
+					std::vector<uint32_t> work = successors(b);
+					std::set<uint32_t> seen(work.begin(), work.end());
+					while(!work.empty())
+					{
+						uint32_t s = work.back();
+						work.pop_back();
+						reason.clear();
+						if(scan(s, 0, lo, hi, reason))
+						{
+							if(!reason.empty()) found.insert(reason);
+							continue;
+						}
+						for(uint32_t t : successors(s))
+							if(seen.insert(t).second) work.push_back(t);
+					}
+				}
+				std::string text;
+				for(const auto& r : found) text += (text.empty() ? "" : "+") + r;
+				reasons[id] = text.empty() ? "dead?" : text;
+			}
+		return reasons;
+	}
+
+	//Runs the program's code on the context: 1 ran, 0 bailed (nothing written)
+	int RunCode(PROGRAM& program, CMIPS& context, bool count)
+	{
+		if(g_programArm)
+			return reinterpret_cast<int (*)(void*)>(program.code->GetCode())(&context);
+		std::vector<uint64_t> counts(program.ir.blocks.size(), 0);
+		uint32_t pipeBefore = context.m_State.pipeTime;
+		bool ran = Interpret(program.ir, context, &counts);
+		if(ran && count && program.armOk)
+		{
+			uint64_t dynamic = program.armInfo.prologue;
+			for(size_t n = 0; n < counts.size(); n++) dynamic += counts[n] * program.armInfo.blockInstructions[n];
+			for(size_t n = 0; n < counts.size(); n++)
+			{
+				if(!counts[n]) continue;
+				uint64_t inBlock = 0;
+				for(ValueId id : program.ir.blocks[n].insts)
+				{
+					uint32_t arm = (id < program.armInfo.valueInstructions.size()) ? program.armInfo.valueInstructions[id] : 0;
+					inBlock += arm;
+					g_state.opDynamic[OpName(program.ir.insts[id].op)] += counts[n] * arm;
+					{
+						const auto& inst = program.ir.insts[id];
+						if((inst.op == Op::LoadField) || (inst.op == Op::StoreField))
+						{
+							g_state.fieldDynamic[((inst.op == Op::LoadField) ? "ld " : "st ") + FieldName(inst.offset)] += counts[n] * arm;
+							if(inst.op == Op::StoreField)
+							{
+								if(!program.storeReasonsDone)
+								{
+									program.storeReasons = StoreReasons(program.ir);
+									program.storeReasonsDone = true;
+								}
+								g_state.storeWhy[program.storeReasons[id]] += counts[n] * arm;
+								g_state.storeWhy[FieldName(inst.offset) + " <- " + program.storeReasons[id]] += counts[n] * arm;
+							}
+						}
+					}
+				}
+				if(program.armInfo.blockInstructions[n] > inBlock)
+					g_state.opDynamic["(block glue: moves, spills, epilogue)"] += counts[n] * (program.armInfo.blockInstructions[n] - inBlock);
+			}
+			//VU cycles (pipeTime: pairs and stalls; members' entry blocks may be gone after optimizing)
+			uint64_t pairs = context.m_State.pipeTime - pipeBefore;
+			program.armDynamic += dynamic;
+			program.pairsRun += pairs;
+			g_state.armDynamic += dynamic;
+			g_state.pairsRun += pairs;
+		}
+		return ran ? 1 : 0;
+	}
+
+	//State observable exactness lets differ (as VuRec's lockstep verify): the MAC and sticky flag
+	//pipelines and their mirrors, which VuRec's flag liveness leaves out where nothing reads them
+	bool IsFlagInternal(size_t offset)
+	{
+		auto in = [&](size_t begin, size_t size) { return (offset >= begin) && (offset < begin + size); };
+		return in(offsetof(MIPSSTATE, pipeMac), sizeof(MIPSSTATE::pipeMac)) || in(offsetof(MIPSSTATE, pipeSticky), sizeof(MIPSSTATE::pipeSticky)) ||
+		       in(offsetof(MIPSSTATE, nCOP2MF), 4) || in(offsetof(MIPSSTATE, nCOP2SF), 4);
+	}
+
+	void Log(const char* format, ...) __attribute__((format(printf, 1, 2)));
+	void Log(const char* format, ...)
+	{
+		char text[512];
+		va_list args;
+		va_start(args, format);
+		std::vsnprintf(text, sizeof(text), format, args);
+		va_end(args);
+		g_state.log += text;
+	}
+
+	//A run stopped at a block boundary: a JR to code that is not a member yet (no exception) becomes a
+	//member (a root) after a few runs stopped there, so jump tables and returns the static walk could
+	//not see are learnt; the program is made again at its next start
+	constexpr uint64_t LEARN_STOPS = 4;
+	constexpr size_t MAX_ROOTS = 32;
+	void NoteStop(PROGRAM& program, CMIPS& context)
+	{
+		uint32_t pc = context.m_State.nPC;
+		uint32_t exception = context.m_State.nHasException & 0xFF;
+		uint64_t count = ++program.stopPcs[(static_cast<uint64_t>(pc) << 8) | exception];
+		if(exception || (count != LEARN_STOPS) || (program.roots.size() >= MAX_ROOTS) || (pc & 7) || (pc >= 0x4000)) return;
+		//(a member already, but not among the JR exits' targets: one now)
+		if(std::find(program.roots.begin(), program.roots.end(), pc) != program.roots.end()) return;
+		program.roots.push_back(pc);
+		program.rebuild = true;
+	}
+
+	//Verify: the program's code on a copy of the state, then the JIT for real (its results kept)
+	//Debugging a mismatch: the run again, the program (through the interpreter, member by member)
+	//and the JIT (block by block), from the same start; the first member where the address or the
+	//VI registers differ is logged. The context is left as it was (the JIT's end)
+	void TraceMismatch(PROGRAM& program, CMIPS& context, const MIPSSTATE& before, const std::vector<uint8_t>& memoryBefore, uint8_t* memory,
+	                   uint32_t memorySize)
+	{
+		struct STEP
+		{
+			uint32_t address;
+			uint32_t vi[16];
+		};
+		MIPSSTATE end = context.m_State;
+		std::vector<uint8_t> memoryEnd(memory, memory + memorySize);
+		auto* kickLog = CVpu::g_kickLog;
+		bool kickLogOnly = CVpu::g_kickLogOnly;
+		std::vector<uint32_t> kicks;
+		CVpu::g_kickLog = &kicks;
+		CVpu::g_kickLogOnly = true;
+		//The program
+		std::vector<STEP> other;
+		{
+			context.m_State = before;
+			std::memcpy(memory, memoryBefore.data(), memorySize);
+			context.m_State.cycleQuota = PROGRAM_QUOTA;
+			std::vector<BLOCK_TRACE> trace;
+			g_blockTrace = &trace;
+			Interpret(program.ir, context);
+			g_blockTrace = nullptr;
+			std::set<uint32_t> entries(program.memberEntry.begin(), program.memberEntry.end());
+			uint32_t previous = ~0U, previousBlock = ~0U;
+			for(const auto& e : trace)
+			{
+				uint32_t member = (e.block < program.blockMember.size()) ? program.blockMember[e.block] : ~0U;
+				if(member == ~0U) continue;
+				bool entry = entries.count(e.block) || (entries.count(e.block - 1) && (previousBlock != e.block - 1));
+				if(((member != previous) || entry) && (other.empty() || (other.back().address != member)))
+				{
+					STEP step;
+					step.address = member;
+					std::memcpy(step.vi, e.vi, sizeof(step.vi));
+					other.push_back(step);
+				}
+				previous = member;
+				previousBlock = e.block;
+			}
+		}
+		//The JIT, a block at a time
+		std::vector<STEP> jit;
+		{
+			context.m_State = before;
+			std::memcpy(memory, memoryBefore.data(), memorySize);
+			for(int n = 0; n < 200000; n++)
+			{
+				STEP step;
+				step.address = context.m_State.nPC;
+				std::memcpy(step.vi, context.m_State.nCOP2VI, sizeof(step.vi));
+				if(jit.empty() || (jit.back().address != step.address)) jit.push_back(step);
+				context.m_executor->Execute(1);
+				if(context.m_State.nHasException & ~MIPS_EXCEPTION_STATUS_QUOTADONE) break;
+				context.m_State.nHasException = 0;
+			}
+		}
+		CVpu::g_kickLog = kickLog;
+		CVpu::g_kickLogOnly = kickLogOnly;
+		context.m_State = end;
+		std::memcpy(memory, memoryEnd.data(), memorySize);
+		size_t count = std::min(other.size(), jit.size()), first = count;
+		for(size_t n = 0; n < count; n++)
+			if((other[n].address != jit[n].address) || std::memcmp(other[n].vi, jit[n].vi, sizeof(other[n].vi)))
+			{
+				first = n;
+				break;
+			}
+		Log("  trace: program %zu members, JIT %zu blocks; first difference at %zu\n", other.size(), jit.size(), first);
+		size_t from = (first > 4) ? first - 4 : 0;
+		for(size_t n = from; (n < first + 3) && (n < std::max(other.size(), jit.size())); n++)
+		{
+			char line[512];
+			int len = std::snprintf(line, sizeof(line), "  %c%zu: program %04X jit %04X", (n == first) ? '>' : ' ', n,
+			                        (n < other.size()) ? other[n].address : 0xFFFF, (n < jit.size()) ? jit[n].address : 0xFFFF);
+			for(int r = 1; (r < 16) && (len > 0) && (static_cast<size_t>(len) < sizeof(line)); r++)
+			{
+				uint32_t x = (n < other.size()) ? other[n].vi[r] : 0, y = (n < jit.size()) ? jit[n].vi[r] : 0;
+				if(x != y) len += std::snprintf(line + len, sizeof(line) - len, " VI%d %X/%X", r, x, y);
+			}
+			Log("%s\n", line);
+		}
+	}
+
+	bool Verify(CVpu& vpu, PROGRAM& program, uint32_t address)
+	{
+		auto& context = vpu.GetContext();
+		uint8_t* memory = vpu.GetVuMemory();
+		uint32_t memorySize = vpu.GetVuMemorySize();
+		MIPSSTATE before = context.m_State;
+		std::vector<uint8_t> memoryBefore(memory, memory + memorySize);
+		std::vector<uint32_t> kicksOther, kicksJit;
+		CVpu::g_kickLog = &kicksOther;
+		CVpu::g_kickLogOnly = true;
+		context.m_State.cycleQuota = PROGRAM_QUOTA;
+		int ran = RunCode(program, context, true);
+		if(ran && (context.m_State.nHasException != MIPS_EXCEPTION_VU_EBIT))
+		{
+			//Stopped at a block boundary (a JR out of the program, the quota): the JIT goes on from
+			//there, as in run mode (its kicks logged too)
+			program.stopped++;
+			g_state.stopped++;
+			NoteStop(program, context);
+			context.m_State.nHasException &= ~MIPS_EXCEPTION_STATUS_QUOTADONE;
+			for(int i = 0; (i < 100) && !context.m_State.nHasException; i++) context.m_executor->Execute(5000);
+		}
+		else if(ran)
+		{
+			program.ended++;
+			g_state.ended++;
+		}
+		CVpu::g_kickLog = nullptr;
+		CVpu::g_kickLogOnly = false;
+		MIPSSTATE other = context.m_State;
+		std::vector<uint8_t> memoryOther(memory, memory + memorySize);
+		bool otherEnded = ran && (other.nHasException == MIPS_EXCEPTION_VU_EBIT);
+		//The JIT from the same state, to the program's end
+		context.m_State = before;
+		std::memcpy(memory, memoryBefore.data(), memorySize);
+		CVpu::g_kickLog = &kicksJit;
+		bool jitEnded = false;
+		for(int i = 0; i < 100; i++)
+		{
+			context.m_executor->Execute(5000);
+			if(context.m_State.nHasException == MIPS_EXCEPTION_VU_EBIT)
+			{
+				jitEnded = true;
+				break;
+			}
+			if(context.m_State.nHasException & ~MIPS_EXCEPTION_STATUS_QUOTADONE) break;
+			context.m_State.nHasException = 0;
+		}
+		CVpu::g_kickLog = nullptr;
+		if(!jitEnded)
+		{
+			//Not ended (or a D/T bit): the JIT goes on in the caller from nPC
+			g_state.jitNotEnded++;
+			context.m_State.nHasException &= ~MIPS_EXCEPTION_STATUS_QUOTADONE;
+			return false;
+		}
+		g_state.verified++;
+		std::vector<size_t> stateDiffs;
+		auto a = reinterpret_cast<const uint8_t*>(&other);
+		auto b = reinterpret_cast<const uint8_t*>(&context.m_State);
+		for(size_t offset = 0; offset < offsetof(MIPSSTATE, tlbEntries); offset += 4)
+		{
+			if(std::memcmp(a + offset, b + offset, 4) == 0) continue;
+			if((offset >= offsetof(MIPSSTATE, cycleQuota)) && (offset < offsetof(MIPSSTATE, cycleQuota) + sizeof(MIPSSTATE::cycleQuota))) continue;
+			if(IsFlagInternal(offset)) continue;
+			stateDiffs.push_back(offset);
+		}
+		size_t memoryDiffs = 0;
+		uint32_t firstMemoryDiff = 0;
+		for(uint32_t offset = 0; offset < memorySize; offset += 4)
+		{
+			if(std::memcmp(memoryOther.data() + offset, memory + offset, 4) == 0) continue;
+			if(!memoryDiffs) firstMemoryDiff = offset;
+			memoryDiffs++;
+		}
+		bool bad = !otherEnded || !stateDiffs.empty() || memoryDiffs || (kicksOther != kicksJit);
+		if(bad)
+		{
+			program.mismatches++;
+			g_state.mismatches++;
+			if(g_state.logged++ < 40)
+			{
+				Log("MISMATCH program %04X (run %llu): ended %d/%d, kicks %zu/%zu, %zu state words, %zu memory words\n", program.entry,
+				    static_cast<unsigned long long>(program.runs), otherEnded ? 1 : 0, 1, kicksOther.size(), kicksJit.size(), stateDiffs.size(), memoryDiffs);
+				for(size_t n = 0; n < stateDiffs.size() && n < 12; n++)
+				{
+					uint32_t x, y, z;
+					std::memcpy(&x, a + stateDiffs[n], 4);
+					std::memcpy(&y, b + stateDiffs[n], 4);
+					std::memcpy(&z, reinterpret_cast<const uint8_t*>(&before) + stateDiffs[n], 4);
+					Log("  state+%zu program %08X jit %08X (before %08X)\n", stateDiffs[n], x, y, z);
+				}
+				if(g_state.logged == 1) TraceMismatch(program, context, before, memoryBefore, memory, memorySize);
+				if(memoryDiffs)
+				{
+					uint32_t x, y;
+					std::memcpy(&x, memoryOther.data() + firstMemoryDiff, 4);
+					std::memcpy(&y, memory + firstMemoryDiff, 4);
+					Log("  memory qword %03X.%c program %08X jit %08X\n", firstMemoryDiff >> 4, "xyzw"[(firstMemoryDiff >> 2) & 3], x, y);
+				}
+			}
+		}
+		return true;
+	}
+}
+
+bool VuRec::RunProgram(CVpu& vpu, uint32_t address)
+{
+	if(g_programMode == PROGRAM_MODE::OFF) return false;
+	auto& context = vpu.GetContext();
+	g_state.runs++;
+	if(context.m_State.nPC != (address & 0x3FFF)) return false; //(KnownEntryPc)
+	if(context.m_State.nDelayedJumpAddr != MIPS_INVALID_PC) return false;
+	if(context.m_State.savedNextBlockIntRegIdx != 0) return false; //(KnownProgramFields)
+	PROGRAM* program = Find(context, address);
+	if(!program->ok || (g_programArm && !program->code))
+	{
+		g_state.refused++;
+		g_state.refusedRuns[program->reason]++;
+		return false;
+	}
+	program->runs++;
+	if(g_programMode == PROGRAM_MODE::VERIFY) return Verify(vpu, *program, address);
+	context.m_State.cycleQuota = PROGRAM_QUOTA;
+	if(!RunCode(*program, context, !g_programArm))
+	{
+		program->bailed++;
+		g_state.bailed++;
+		return false;
+	}
+	if(context.m_State.nHasException == MIPS_EXCEPTION_VU_EBIT)
+	{
+		program->ended++;
+		g_state.ended++;
+		return true;
+	}
+	//Stopped at a block boundary with the JIT's state: the JIT goes on from nPC
+	program->stopped++;
+	g_state.stopped++;
+	NoteStop(*program, context);
+	context.m_State.nHasException &= ~MIPS_EXCEPTION_STATUS_QUOTADONE;
+	return false;
+}
+
+std::string VuRec::ProgramSummary()
+{
+	std::ostringstream out;
+	auto& s = g_state;
+	out << "vuaot (" << (g_programArm ? "arm" : "interpreter") << (g_programMode == PROGRAM_MODE::VERIFY ? ", verify" : "") << "): " << s.runs
+	    << " program starts, " << s.ended << " ended in program code, " << s.stopped << " stopped early, " << s.bailed << " bailed, " << s.refused
+	    << " refused; " << s.compiles << " programs compiled (" << s.recompiles << " again after code changes, " << s.relearns << " with learnt JR targets), "
+	    << s.compileMs << " ms\n";
+	out << "  compile ms: members " << s.phaseMs[0] << ", stitch " << s.phaseMs[1] << ", optimize " << s.phaseMs[2] << ", schedule " << s.phaseMs[3]
+	    << ", arm " << s.phaseMs[4] << "\n";
+	if(g_programMode == PROGRAM_MODE::VERIFY)
+		out << "  verify: " << s.verified << " compared, " << s.mismatches << " mismatches, " << s.jitNotEnded << " not ended in the JIT\n";
+	if(s.pairsRun)
+		out << "  arm (PC, from the IR blocks run): " << static_cast<double>(s.armDynamic) / static_cast<double>(s.pairsRun) << " instructions per VU cycle ("
+		    << s.armDynamic << " instructions, " << s.pairsRun << " cycles)\n";
+	for(const auto& [reason, count] : s.refusedRuns) out << "  refused runs, " << reason << ": " << count << "\n";
+	if(s.pairsRun)
+	{
+		std::vector<std::pair<uint64_t, std::string>> ops;
+		for(const auto& [name, count] : s.opDynamic) ops.push_back({count, name});
+		std::sort(ops.rbegin(), ops.rend());
+		out << "  ARM per VU cycle by IR op:";
+		for(size_t n = 0; (n < ops.size()) && (n < 20); n++)
+			out << " " << ops[n].second << " " << static_cast<double>(ops[n].first) / static_cast<double>(s.pairsRun) << ";";
+		out << "\n";
+	}
+	if(s.pairsRun)
+	{
+		std::vector<std::pair<uint64_t, std::string>> fields;
+		for(const auto& [name, count] : s.fieldDynamic) fields.push_back({count, name});
+		std::sort(fields.rbegin(), fields.rend());
+		{
+			std::vector<std::pair<uint64_t, std::string>> why;
+			for(const auto& [name, count] : s.storeWhy) why.push_back({count, name});
+			std::sort(why.rbegin(), why.rend());
+			out << "  field stores kept by:";
+			for(size_t n = 0; (n < why.size()) && (n < 40); n++)
+				out << " " << why[n].second << " " << static_cast<double>(why[n].first) / static_cast<double>(s.pairsRun) << ";";
+			out << "\n";
+		}
+		out << "  ARM per VU cycle by field:";
+		for(size_t n = 0; (n < fields.size()) && (n < 24); n++)
+			out << " " << fields[n].second << " " << static_cast<double>(fields[n].first) / static_cast<double>(s.pairsRun) << ";";
+		out << "\n";
+	}
+	std::vector<const PROGRAM*> sorted;
+	for(const auto& [entry, program] : s.programs) sorted.push_back(program.get());
+	std::sort(sorted.begin(), sorted.end(), [](const PROGRAM* x, const PROGRAM* y) { return x->runs > y->runs; });
+	for(size_t n = 0; n < sorted.size() && n < 24; n++)
+	{
+		const auto& p = *sorted[n];
+		char line[512];
+		std::string status = p.ok ? (p.armError.empty() ? std::string("ok") : "ok (no ARM: " + p.armError + ")") : p.reason;
+		std::snprintf(line, sizeof(line), "  %04X: %s, %llu runs (%llu ended, %llu stopped), %zu blocks (%u JR), %zu IR, %zu ARM bytes, %.1f ms; %.1f ARM per pair, %llu mismatches\n", p.entry,
+		              status.c_str(), static_cast<unsigned long long>(p.runs), static_cast<unsigned long long>(p.ended), static_cast<unsigned long long>(p.stopped), p.members.size(), p.dynamicExits, p.irInstructions, p.arm.size(), p.compileMs,
+		              p.pairsRun ? static_cast<double>(p.armDynamic) / static_cast<double>(p.pairsRun) : 0.0, static_cast<unsigned long long>(p.mismatches));
+		out << line;
+		int shown = 0;
+		for(const auto& [key, count] : p.stopPcs)
+			if(shown++ < 6) out << "      stopped at " << std::hex << (key >> 8) << " exception " << (key & 0xFF) << std::dec << ": " << count << "\n";
+		if(n < 3)
+			for(const auto& m : p.members) out << "      member " << std::hex << m.begin << "-" << m.end << std::dec << "\n";
+	}
+	return out.str();
+}
+
+void VuRec::WriteProgramReport(const std::string& path)
+{
+	if(FILE* file = std::fopen(path.c_str(), "w"))
+	{
+		std::fputs(ProgramSummary().c_str(), file);
+		std::fputs(g_state.log.c_str(), file);
+		std::fclose(file);
+	}
+}

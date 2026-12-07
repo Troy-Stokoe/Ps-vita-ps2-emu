@@ -144,6 +144,7 @@ namespace
 			FindWrites();
 			Allocate(false);
 			Allocate(true);
+			ReuseSlots();
 			if((((m_gSlots * 4 + 15) & ~15U) + m_qSlots * 16 > (m_chainTable ? CHAIN_FLAG : 60000)) || (m_gSlots * 4 > 4000))
 			{
 				error = "frame too large";
@@ -155,6 +156,7 @@ namespace
 			Prologue();
 			uint32_t prologue = static_cast<uint32_t>(m_stream.GetSize() / 4);
 			std::vector<uint32_t> blockInstructions(m_f.blocks.size(), 0);
+			uint64_t lastPool = 0;
 			for(size_t n = 0; n < m_order.size(); n++)
 			{
 				uint32_t b = m_order[n];
@@ -174,6 +176,16 @@ namespace
 					m_valueInstructions[id] = static_cast<uint16_t>((m_stream.GetSize() - before) / 4);
 				}
 				blockInstructions[b] = static_cast<uint32_t>((m_stream.GetSize() - start) / 4);
+				//Large functions (VU programs): a literal pool between blocks every 48 KB, branched
+				//over (Thumb literal loads reach 64 KB ahead)
+				if((m_stream.GetSize() - lastPool > 0xC000) && (n + 1 < m_order.size()))
+				{
+					auto over = m_asm.CreateLabel();
+					m_asm.BCc(ASM::CONDITION_AL, over);
+					m_asm.ResolveLiteralReferences();
+					m_asm.MarkLabel(over);
+					lastPool = m_stream.GetSize();
+				}
 			}
 			//Out of line code (guest memory page lookups and handler calls), after every block
 			for(size_t n = 0; n < m_cold.size(); n++) m_cold[n]();
@@ -533,22 +545,27 @@ namespace
 					}
 				}
 			}
+			//(the set bits only: big functions have many blocks and values)
+			auto forEach = [&](const std::vector<uint64_t>& set, auto&& f) {
+				for(size_t w = 0; w < words; w++)
+					for(uint64_t bits = set[w]; bits; bits &= bits - 1)
+					{
+						ValueId v = static_cast<ValueId>(w * 64 + __builtin_ctzll(bits));
+						if((v >= 1) && (v < count)) f(v);
+					}
+			};
 			for(uint32_t b : m_order)
 			{
-				for(ValueId v = 1; v < count; v++)
-				{
+				forEach(liveIn[b], [&](ValueId v) {
 					auto& value = m_values[v];
-					if(has(liveIn[b], v))
-					{
-						if((value.start < 0) || (blockStart[b] < value.start)) value.start = blockStart[b];
-						if(blockStart[b] > value.end) value.end = blockStart[b];
-					}
-					if(has(liveOut[b], v))
-					{
-						if(blockEnd[b] > value.end) value.end = blockEnd[b];
-						if((value.start < 0) || (blockEnd[b] < value.start)) value.start = blockEnd[b];
-					}
-				}
+					if((value.start < 0) || (blockStart[b] < value.start)) value.start = blockStart[b];
+					if(blockStart[b] > value.end) value.end = blockStart[b];
+				});
+				forEach(liveOut[b], [&](ValueId v) {
+					auto& value = m_values[v];
+					if(blockEnd[b] > value.end) value.end = blockEnd[b];
+					if((value.start < 0) || (blockEnd[b] < value.start)) value.start = blockEnd[b];
+				});
 			}
 			for(auto& v : m_values)
 			{
@@ -764,6 +781,47 @@ namespace
 				m_gprSpilled++;
 			}
 			v.place = Place::Spill;
+		}
+
+		//Spill slots shared by values whose intervals do not overlap (as registers are): a slot
+		//per value made big functions' frames too large (ldr/str reach 4 KB)
+		void ReuseSlots()
+		{
+			for(int vector = 0; vector < 2; vector++)
+			{
+				std::vector<ValueId> spilled;
+				for(ValueId id = 0; id < m_values.size(); id++)
+					if((m_values[id].place == Place::Spill) && (m_values[id].vector == (vector != 0))) spilled.push_back(id);
+				std::sort(spilled.begin(), spilled.end(), [&](ValueId x, ValueId y) { return m_values[x].start < m_values[y].start; });
+				std::vector<std::pair<int32_t, uint32_t>> active; //(end, slot)
+				std::vector<uint32_t> free;
+				uint32_t slots = 0;
+				for(ValueId id : spilled)
+				{
+					auto& v = m_values[id];
+					for(size_t n = 0; n < active.size();)
+						if(active[n].first < v.start)
+						{
+							free.push_back(active[n].second);
+							active[n] = active.back();
+							active.pop_back();
+						}
+						else
+							n++;
+					uint32_t slot = 0;
+					if(!free.empty())
+					{
+						slot = free.back();
+						free.pop_back();
+					}
+					else
+						slot = slots++;
+					v.slot = slot * (vector ? 16 : 4);
+					active.push_back({std::max(v.end, v.start), slot});
+				}
+				if(vector) m_qSlots = slots;
+				else m_gSlots = slots;
+			}
 		}
 
 		//---- Emission helpers ---------------------------------------------------------------

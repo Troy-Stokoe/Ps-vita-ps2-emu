@@ -31,6 +31,15 @@ namespace VuRec
 	extern thread_local bool g_promoteStraight;
 	//EeRec: no promotion at all (loops included)
 	extern thread_local bool g_noPromote;
+	//Promotion in functions with calls too (VU program mode): the fields written are stored before
+	//each call and all promoted fields loaded again after it
+	extern thread_local bool g_promoteAcrossCalls;
+	//Calls that neither read nor write the context's state fields (VU1 program mode: XGKICK, TOP/ITOP
+	//reads): fields stay known across them and stores before them are not kept for them
+	extern thread_local bool (*g_contextFreeCall)(const CFunction&, const CInst&);
+	//At most this many I32 / V128 fields promoted, the most used (0, 0: no limit)
+	extern thread_local uint32_t g_promoteMaxI32;
+	extern thread_local uint32_t g_promoteMaxV128;
 	extern bool g_splitSticky;   //sticky accumulation as two OR chains (off: more registers alive, slower on the Vita)
 	//Each use after its definition (dominated by it; phi arguments: at their predecessor's end):
 	//"" when so, else what is not

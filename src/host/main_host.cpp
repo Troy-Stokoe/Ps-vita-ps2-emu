@@ -53,6 +53,7 @@
 #include "ee/Vif.h"
 #include "iop/IopBios.h"
 #include "vurec/VuRecVerify.h"
+#include "vurec/VuRecProgram.h"
 #include "eerec/EeRecVerify.h"
 #include "Vu1Stats.h"
 #include "Vu1Verify.h"
@@ -411,6 +412,12 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--no-fast-registers")) CGSH_Primitives::g_fastRegisters = false; //gs_fast_registers=0
 		else if(!std::strcmp(argv[i], "--re4-skin")) CVpu::g_nativeProgram = Re4Skin::Run; //RE4 skinning programs natively (re4_skin)
 		else if(!std::strcmp(argv[i], "--skin-verify")) CVpu::g_programHook = Re4Skin::VerifyHook; //skinverify.txt (inline VU1)
+		else if(!std::strcmp(argv[i], "--vuaot-verify")) { VuRec::g_programMode = VuRec::PROGRAM_MODE::VERIFY; CVpu::g_nativeProgram = VuRec::RunProgram; } //VU1 programs compiled whole (VuRecProgram), each run against the JIT (vuaot_verify.txt)
+		else if(!std::strcmp(argv[i], "--vuaot-quota")) VuRec::g_programNoQuota = false; //vuaot: members keep their quota exits
+		else if(!std::strcmp(argv[i], "--vuaot-no-sticky-dead")) VuRec::g_programStickyDead = false; //vuaot: sticky flag work kept even with no status reader in micro memory
+		else if(!std::strcmp(argv[i], "--vuaot-no-promote")) VuRec::g_programPromote = false; //vuaot: fields not promoted across calls / in programs without loops
+		else if(!std::strcmp(argv[i], "--vuaot-promote") && (i + 2 < argc)) { VuRec::g_programPromote = true; VuRec::g_programPromoteI32 = std::atoi(argv[++i]); VuRec::g_programPromoteV128 = std::atoi(argv[++i]); } //vuaot: at most I32 / V128 fields promoted (0 0: all)
+		else if(!std::strcmp(argv[i], "--vuaot")) { VuRec::g_programMode = VuRec::PROGRAM_MODE::RUN; CVpu::g_nativeProgram = VuRec::RunProgram; } //VU1 programs compiled whole, run through the IR interpreter (vuaot.txt)
 		else if(!std::strcmp(argv[i], "--skin-model")) Re4Skin::g_modelCheck = true; //native skinning against a plain float model
 		else if(!std::strcmp(argv[i], "--skin-sparse-state")) Re4Skin::g_sparseState = true; //experiment: skinning leaves only cheap registers
 		else if(!std::strcmp(argv[i], "--gpu-skin")) Re4Skin::g_gpuSkin = true; //skinning batches through the GPU world path (gpu_skin)
@@ -654,6 +661,11 @@ int main(int argc, char** argv)
 		mpegHle.Disable();
 		if(Re4Skin::g_stats.verified != 0) Re4Skin::WriteReport("skinverify.txt");
 		else if(CVpu::g_programHook) Vu1Verify::Write("vu1verify.txt");
+		if(VuRec::g_programMode != VuRec::PROGRAM_MODE::OFF)
+		{
+			VuRec::WriteProgramReport((VuRec::g_programMode == VuRec::PROGRAM_MODE::VERIFY) ? "vuaot_verify.txt" : "vuaot.txt");
+			std::printf("%s", VuRec::ProgramSummary().c_str());
+		}
 		if(CVpu::g_nativeProgram) std::printf("re4 skin: %llu native runs, %llu refused\n", (unsigned long long)Re4Skin::g_stats.runs, (unsigned long long)Re4Skin::g_stats.refused);
 		if(EmuProfile::g_vu1Programs.enabled)
 		{

@@ -13,6 +13,7 @@
 using namespace VuRec;
 
 thread_local GUEST_TRACE* VuRec::g_guestTrace = nullptr;
+thread_local std::vector<VuRec::BLOCK_TRACE>* VuRec::g_blockTrace = nullptr;
 
 namespace
 {
@@ -247,6 +248,13 @@ bool VuRec::Interpret(const CFunction& f, CMIPS& context, std::vector<uint64_t>*
 	{
 		const auto& block = f.blocks[blockIndex];
 		if(blockCounts) (*blockCounts)[blockIndex]++;
+		if(g_blockTrace)
+		{
+			BLOCK_TRACE entry;
+			entry.block = blockIndex;
+			std::memcpy(entry.vi, context.m_State.nCOP2VI, sizeof(entry.vi));
+			g_blockTrace->push_back(entry);
+		}
 		//Phis (at the start): all read from the edge taken, then all set
 		phiValues.clear();
 		for(ValueId id : block.insts)

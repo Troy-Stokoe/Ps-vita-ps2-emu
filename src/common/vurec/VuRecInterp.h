@@ -20,6 +20,13 @@ namespace VuRec
 		bool slowPath = false;
 	};
 	extern thread_local GUEST_TRACE* g_guestTrace;
+	//Debugging: each block entered (its index), with the VU's VI registers then
+	struct BLOCK_TRACE
+	{
+		uint32_t block;
+		uint32_t vi[16];
+	};
+	extern thread_local std::vector<BLOCK_TRACE>* g_blockTrace;
 
 	//Runs a function on a VU context, with the semantics of the PC's Jitter back end (x86: SSE
 	//arithmetic in the thread's MXCSR mode, cvtt* giving 0x80000000 out of range, minps/maxps
