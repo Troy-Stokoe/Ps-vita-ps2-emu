@@ -1,0 +1,94 @@
+# VU1 programs translated ahead of time, for any game (plan, 6 Dec 2026)
+
+Goal: what `tools/vu_aot.py` did by hand for RE4's skinning programs (`Re4Skin`, C++ made at build
+time), done automatically on the device for every program any game uploads. Each program is
+translated once with whole-program analysis, stored on the memory card next to the JIT cache,
+and loaded on later boots. General: nothing in it knows a game.
+
+## Where things stand (measured 6 Dec 2026, Vita, RE4 gameplay, ms per game frame)
+
+| | Re4Skin (default) | `re4_skin=0`: skinning through VuRec |
+|---|---|---|
+| game fps (steady) | 5.31 | 4.72 |
+| skinning programs on the VU1 worker | VU1native 59 | VIFcmd 87 (about 78 for the programs) |
+| VU1 worker idle | 55 | 46 |
+| GS thread idle | 47 | 17 (`gpu_skin` needs `re4_skin`: vertices go through the GS) |
+| emulation thread busy (of the frame) | 180 of 188 | 201 of 212 |
+
+- VuRec, the general VU1 recompiler, is already within about 1.3x of the ahead-of-time C++ path
+  on RE4's skinning. The rest of RE4's loss without `Re4Skin` is the GS side: `gpu_skin` (GPU
+  skinning) only works with `re4_skin`.
+- After today's changes (mixer on core 3, direct exits) the VU1 worker is no longer RE4's limit:
+  it is idle 55 ms a frame. The emulation thread is (EE 85, VIF1 feeding about 55, IOP 21).
+  **So for RE4 alone this project moves fps little until the emulation thread gets faster.** It
+  matters for: retiring the RE4-only paths without losing speed, and VU1-bound games (Silent
+  Hill 2: VU1 programs about 300 ms a game frame through VuRec, 2.05 fps).
+
+## What whole-program translation can do that per-block VuRec cannot
+
+VuRec must leave every block in the state Play's JIT would (its contract: flag pipelines,
+pipeTime, the FMAC stall slots, Q/P in flight), because any block may be entered from anywhere.
+Its own device bench says what that costs on SH2's hottest block: flag computation 31%, clamps
+18%, flag ring bookkeeping 17%, the VU math under a quarter.
+
+A program known whole (all code reachable from its entries, up to the E bit) allows:
+1. **Program-level flag liveness.** MAC/status/clip results computed only where an instruction of
+   the program reads them (FMAND, FSAND, FCAND, ...), or where they leave the program (the last
+   values at the E bit). Most programs read no flags: then none are computed.
+2. **Static timing.** The pipeline (FMAC stalls, Q/P latency, flag ring slots) simulated at
+   translation time along each path; only loop back edges need a fixed point. The run time
+   keeps one cycle counter instead of pipeTime and rings.
+3. **Exactness at program granularity.** The contract becomes what other units and later programs
+   can see: VU1 data memory, the XGKICKs (address, order), VF/VI/ACC/Q/I/P/R and the flags at the
+   end, and the cycle count. Internal pipeline state is not observable once the program ends
+   (to be checked: Play carries the flag pipelines and pending Q/P across programs; the end
+   state is computed exactly, as `Re4Skin` does for its registers).
+4. **Proofs or fallback.** Translation goes ahead only when analysis proves its assumptions
+   (every Q/P use after its result lands, no VI read-after-write hazard Play models specially,
+   no branch in a delay slot, no self-modifying upload during the program, entries known).
+   Anything else stays with VuRec or the JIT, block by block, as now.
+
+## Design
+
+- **When:** at MSCAL/MSCNT of an address whose program is not known: hash the reachable code
+  (walk from the entry to E bits; branch targets; JR/JALR targets from a table of seen values,
+  or fall back). Translate on the VU1 worker the first time (or in the background while VuRec
+  runs it), then store under the hash in `ux0:data/VitaPS2/vuaot/<game>.cache`.
+- **Front end:** Play's VU decoder through VuRec's capture (`VuRecCapture.cpp`), one IR function
+  per program instead of per block, with the CFG of the whole program.
+- **Passes:** VuRec's optimizer (`VuRecOpt.cpp`: forwarding, dead stores, CSE, folds) plus the new
+  program-level passes: static timing, flag liveness, dead pipeline state, Q/P resolution.
+- **Back end:** VuRec's AArch32/NEON back end and A9 scheduler (`VuRecArm.cpp`, `VuRecSched.cpp`),
+  with VF in q registers across the whole program and loops kept in registers.
+- **Cache:** relocatable like the JIT cache (`JitCache.cpp`), with its own file and fingerprint.
+- **Fallback and coexistence:** an untranslatable program runs as today. `g_nativeProgram` (the
+  hook `Re4Skin` uses) is the entry point, so the new path replaces it generally.
+
+## Verification
+
+- PC: `--vuaot-verify` runs every program through the JIT and the AOT code (IR interpreter on
+  the PC) on copies of the state, and compares the program-level contract (as `--skin-verify`
+  does for `Re4Skin`: 68,269 programs, no difference). RE4 and SH2 from boot to gameplay, VuTest.
+- Vita: the same with ARM code (`vuaot=2`), then A/B in gameplay.
+- Picture checks on the PC (frame hashes) with the feature on and off.
+
+## Stages (estimates)
+
+1. Program discovery, hashing, CFG, the contract and the verify harness on the PC; the IR
+   interpreter running whole programs (about 1 week).
+2. Static timing and the proofs; flag liveness at program level; RE4 skinning and SH2's programs
+   fully covered on the PC with zero differences (1-2 weeks).
+3. ARM back end on whole programs, register allocation across loops, the disk cache; Vita verify
+   (1-2 weeks).
+4. A/B: RE4 with `re4_skin=0` against `Re4Skin` (target: 59 ms or better, so `Re4Skin` can go);
+   SH2 against VuRec (target: VU1 programs well under 300 ms a game frame).
+5. GS side, separate: a general GPU path for skinned batches, so `gpu_skin` no longer needs
+   `re4_skin` (without it RE4 loses about 60 ms of GS time). Its own plan.
+
+## Risks
+
+- Programs that branch on flags or use JR with computed targets get less from it (more fallback).
+- The program-level contract must hold for every game: verified per program, and anything
+  unproven falls back, so a wrong assumption costs speed, not correctness.
+- The Vita's 512 KB L2: whole-program code for many programs at once; measure the footprint.
+- For RE4 itself the gain is mostly in generality until the emulation thread gets faster.
