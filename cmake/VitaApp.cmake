@@ -96,6 +96,12 @@ target_compile_definitions(vitaps2_core3 PRIVATE __VITA_KERNEL__)
 target_link_libraries(vitaps2_core3 taihenForKernel_stub taihenModuleUtils_stub SceIofilemgrForDriver_stub gcc)
 set_target_properties(vitaps2_core3 PROPERTIES LINK_FLAGS "-nostdlib")
 vita_create_self(vitaps2_core3.skprx vitaps2_core3 CONFIG ${CMAKE_CURRENT_SOURCE_DIR}/src/vita/core3/core3.yml)
+# Read-only check the app loads before asking for 500 MHz (src/vita/clockprobe/clockprobe.c, cpu_mhz)
+add_executable(vitaps2_clockprobe src/vita/clockprobe/clockprobe.c)
+target_compile_definitions(vitaps2_clockprobe PRIVATE __VITA_KERNEL__)
+target_link_libraries(vitaps2_clockprobe taihenForKernel_stub taihenModuleUtils_stub SceIofilemgrForDriver_stub gcc)
+set_target_properties(vitaps2_clockprobe PROPERTIES LINK_FLAGS "-nostdlib")
+vita_create_self(vitaps2_clockprobe.skprx vitaps2_clockprobe CONFIG ${CMAKE_CURRENT_SOURCE_DIR}/src/vita/clockprobe/clockprobe.yml)
 vita_create_vpk(${VITA_APP_NAME}.vpk ${VITA_TITLEID} eboot.bin
 	VERSION ${VITA_VERSION}
 	NAME ${VITA_APP_TITLE}
@@ -107,6 +113,7 @@ vita_create_vpk(${VITA_APP_NAME}.vpk ${VITA_TITLEID} eboot.bin
 	FILE assets/gs_test.elf gs_test.elf
 	FILE assets/game_profiles.ini game_profiles.ini
 	FILE ${CMAKE_CURRENT_BINARY_DIR}/vitaps2_core3.skprx vitaps2_core3.skprx
+	FILE ${CMAKE_CURRENT_BINARY_DIR}/vitaps2_clockprobe.skprx vitaps2_clockprobe.skprx
 	FILE assets/brand/wordmark.a8 brand/wordmark.a8
 	FILE assets/brand/digit.a8 brand/digit.a8
 	FILE assets/brand/glow.a8 brand/glow.a8

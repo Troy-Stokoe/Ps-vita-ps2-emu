@@ -843,3 +843,13 @@ the general path) the XGKICK relay is large: VU1relay 82-87, VIFlock 52-56.
   `docs/VU_AOT_PLAN.md`), plus an exact clamp peephole: PC 22.94 -> 20.87 ARM instructions per VU
   cycle, 0 mismatches (PC and Vita). Vita `re4_skin=0`: no clear change in game frames in three
   pairs; the emulation thread (about 94% busy) is the limit.
+- **VIF1 ring 8 MB (patch 0175, default; `vif_ring_kb`):** with `direct_ring_ref`, DIRECT parts held
+  for the GS thread filled the 4 MB ring, so the EE thread waited (VIFlock) or copied kicks out
+  (DetachRingKicks). At 8 MB both are 0. Vita, RE4 gameplay, two pairs: 469/472 -> 502/501 game
+  frames in 120 s (+6.5%); 16 MB gave 495/493. PC screenshots identical to 4 MB.
+- **500 MHz CPU (`cpu_mhz=500`, off; unresolved):** the app's own request for 500 is refused
+  (0x802B0000); PSVshell can set it through a per-app profile. A read-only kernel probe
+  (`src/vita/clockprobe`, loaded only with `cpu_mhz`) checks ScePower's layout first; it matched.
+  The first run with a 500 MHz profile never reported and the Vita went offline, cause not known
+  yet. A clock guard thread (always on, acts only above 444) drops to 444 and then quits the app at
+  `clock_guard_c` (42 C) battery temperature or low battery. Do not retry without a new go-ahead.

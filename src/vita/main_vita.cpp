@@ -531,6 +531,124 @@ namespace
 		return std::string(STATES_PATH) + "/" + gamePath.substr(slash + 1) + ".state";
 	}
 
+	// Clock guard: an overclocking plugin (PSVshell, LOLIcon) may run the CPU above 444 MHz. While
+	// it does, a thread checks every 2 s: at clock_guard_c degrees (battery temperature, the only
+	// sensor apps can read) or more, or below 20% battery and not charging, it sets 444 MHz. If the
+	// clock stays above 444 (a plugin profile forcing it), the app exits, which hands the clocks
+	// back to the system. Reasons go to ux0:data/VitaPS2/clock_guard.txt. 0 turns it off.
+	int g_clockGuardC = 42;
+
+	void ClockGuardNote(const char* text)
+	{
+		std::printf("clock guard: %s", text);
+		if(std::FILE* file = std::fopen("ux0:data/VitaPS2/clock_guard.txt", "a"))
+		{
+			std::fputs(text, file);
+			std::fclose(file);
+		}
+	}
+
+	int ClockGuardThread(SceSize, void*)
+	{
+		while(true)
+		{
+			sceKernelDelayThread(2 * 1000 * 1000);
+			int limit = g_clockGuardC;
+			int mhz = scePowerGetArmClockFrequency();
+			if((limit <= 0) || (mhz <= 444)) continue;
+			int temp = scePowerGetBatteryTemp() / 100;
+			int pct = scePowerGetBatteryLifePercent();
+			bool charging = scePowerIsBatteryCharging() != 0;
+			bool hot = temp >= limit, low = !charging && (pct >= 0) && (pct < 20);
+			if(!hot && !low) continue;
+			char line[160];
+			std::snprintf(line, sizeof(line), "CPU %d MHz, battery %d C %d%% %s: %s, setting 444 MHz\n", mhz, temp, pct,
+			              charging ? "charging" : "not charging", hot ? "too hot" : "battery low");
+			ClockGuardNote(line);
+			scePowerSetArmClockFrequency(444);
+			sceKernelDelayThread(500 * 1000);
+			if(scePowerGetArmClockFrequency() > 444)
+			{
+				std::snprintf(line, sizeof(line), "CPU still %d MHz after setting 444: exiting\n", scePowerGetArmClockFrequency());
+				ClockGuardNote(line);
+				sceKernelExitProcess(0);
+			}
+		}
+		return 0;
+	}
+
+	// cpu_mhz=500 (off by default): asks for 500 MHz, which an overclocking plugin (PSVshell 1.1)
+	// grants by writing two ScePower data words at fixed offsets. First a read-only probe module
+	// (src/vita/clockprobe) checks that those words are inside ScePower's data and that the
+	// first holds the clock the system reports; otherwise the app stays at 444. The clock guard
+	// (above) watches temperature and battery after that. Log: ux0:data/VitaPS2/cpu500.txt.
+	int g_cpuMhz = 0;
+
+	void ApplyCpuClock()
+	{
+		static bool done = false;
+		if(done || ((g_cpuMhz != 500) && (g_cpuMhz != 1))) return; //1: the probe only
+		done = true;
+		std::FILE* log = std::fopen("ux0:data/VitaPS2/cpu500.txt", "w");
+		auto note = [&](const char* text) {
+			std::printf("cpu500: %s", text);
+			if(log) std::fputs(text, log);
+		};
+		char line[200];
+		int temp = scePowerGetBatteryTemp() / 100, pct = scePowerGetBatteryLifePercent();
+		bool charging = scePowerIsBatteryCharging() != 0;
+		int before = scePowerGetArmClockFrequency();
+		std::snprintf(line, sizeof(line), "before: CPU %d MHz, battery %d C %d%% %s\n", before, temp, pct, charging ? "charging" : "not charging");
+		note(line);
+		if((g_clockGuardC > 0) && (temp >= g_clockGuardC - 3))
+			note("battery too warm to start at 500 MHz: staying\n");
+		else if(!charging && (pct < 30))
+			note("battery under 30% and not charging: staying\n");
+		else if(before != 444)
+			note("CPU not at 444 MHz: staying\n");
+		else
+		{
+			sceIoRemove("ux0:data/VitaPS2/clockprobe.txt");
+			char titleId[16] = "VTPS20000";
+			sceAppMgrAppParamGetString(0, 12 /* title ID */, titleId, sizeof(titleId));
+			char path[64];
+			std::snprintf(path, sizeof(path), "ux0:app/%s/vitaps2_clockprobe.skprx", titleId);
+			SceIoStat probeStat;
+			if(sceIoGetstat(path, &probeStat) < 0) std::snprintf(path, sizeof(path), "ux0:data/VitaPS2/vitaps2_clockprobe.skprx"); //an eboot pushed alone
+			int loaded = taiLoadStartKernelModule(path, 0, nullptr, 0);
+			char probe[128] = {};
+			if(std::FILE* file = std::fopen("ux0:data/VitaPS2/clockprobe.txt", "r"))
+			{
+				if(!std::fgets(probe, sizeof(probe), file)) probe[0] = '\0';
+				std::fclose(file);
+			}
+			unsigned int word = 0, divider = 0;
+			bool ok = std::sscanf(probe, "ok %u %u", &word, &divider) == 2;
+			std::snprintf(line, sizeof(line), "probe module %08X: %s%s", static_cast<unsigned int>(loaded), probe[0] ? probe : "no result",
+			              probe[0] ? "" : "\n");
+			note(line);
+			if(!ok || (word != static_cast<unsigned int>(before)))
+				note("ScePower's clock word is not the current clock: unknown layout, staying at 444\n");
+			else if(g_cpuMhz == 1)
+				note("layout as expected; probe only (cpu_mhz=1), staying at 444\n");
+			else
+			{
+				int result = scePowerSetArmClockFrequency(500);
+				sceKernelDelayThread(200 * 1000);
+				int after = scePowerGetArmClockFrequency();
+				std::snprintf(line, sizeof(line), "asked for 500: result %08X, CPU now %d MHz\n", static_cast<unsigned int>(result), after);
+				note(line);
+				if(after != 500)
+				{
+					scePowerSetArmClockFrequency(444);
+					std::snprintf(line, sizeof(line), "not 500: back to 444 (now %d MHz)\n", scePowerGetArmClockFrequency());
+					note(line);
+				}
+			}
+		}
+		if(log) std::fclose(log);
+	}
+
 	void ApplySetting(GAME_SETTINGS& settings, const std::string& key, const std::string& text)
 	{
 		uint32_t value = static_cast<uint32_t>(std::strtoul(text.c_str(), nullptr, 0));
@@ -568,6 +686,8 @@ namespace
 		else if(key == "iop_thread") settings.iopThread = value != 0;
 		else if(key == "iop_core") settings.iopCore = value;
 		else if(key == "iop_priority") settings.iopPriority = value;
+		else if(key == "cpu_mhz") g_cpuMhz = static_cast<int>(value); //500: ask for 500 MHz (needs PSVshell; checked first, ApplyCpuClock), 0 leaves 444
+		else if(key == "clock_guard_c") g_clockGuardC = static_cast<int>(value); //above 444 MHz: back to 444 (or exit) at this battery temperature or low battery (42; 0 off)
 		else if(key == "spu_core") settings.spuCore = value;
 		else if(key == "spu_priority") settings.spuPriority = value;
 		else if(key == "mpeg_copy_core") settings.mpegCopyCore = value;
@@ -725,7 +845,7 @@ namespace
 		else if(key == "pump_keep_batch") CGSH_Hardware::g_pumpKeepBatch = value != 0; //the GS batch stays open across pumps, flushed at flips (exact on the PC; off until measured)
 		else if(key == "clut_load_keep_batch") CGSH_Hardware::g_clutLoadKeepBatch = value != 0; //CLUT loads end the batch only when a target holds CLUT memory or the CLUT changes (exact; on)
 		else if(key == "vif_merge") CVpu::g_asyncMerge = value != 0; //DMA tag records joined with their data records in the VIF1 ring (exact; on)
-		else if(key == "vif_ring_kb") CVpu::g_asyncRingSize = static_cast<uint32>(value) * 1024; //VIF1 ring size in KB (power of 2, >= 128; 4096)
+		else if(key == "vif_ring_kb") CVpu::g_asyncRingSize = static_cast<uint32>(value) * 1024; //VIF1 ring size in KB (power of 2, >= 128; 8192)
 		else if(key == "image_no_copy") CGSHandler::g_imageNoCopy = value != 0; //DIRECT image data to the GS thread without a copy (exact; on)
 		else if(key == "texture_page_hash") CTextureCache::g_exactPageHash = value != 0; //hash only the pages a texture reads (exact; on)
 		else if(key == "alpha_clut_reuse") CGSH_Hardware::g_alphaClutReuse = value != 0; //alpha CLUT results reused while no target alpha changed (exact; on)
@@ -1139,6 +1259,7 @@ namespace
 		            profile ? (gameName.empty() ? "yes" : gameName.c_str()) : "none");
 		bool tuned = false, playerFile = false;
 		GAME_SETTINGS settings = LoadSettings(path, profile, tuned, playerFile);
+		ApplyCpuClock(); //cpu_mhz from the game's settings (autostart's are applied below, then again)
 		// First boot of a game the player has not configured: try the speed
 		// settings that help some games and hurt others (scripted runs only with
 		// auto_tune=1, so experiments keep their settings).
@@ -1147,6 +1268,7 @@ namespace
 		if(autostart)
 		{
 			for(const auto& [key, value] : autostart->settings) ApplySetting(settings, key, value);
+			ApplyCpuClock();
 			bool tuneRequested = std::any_of(autostart->settings.begin(), autostart->settings.end(),
 			                                 [](const auto& setting) { return (setting.first == "auto_tune") && (setting.second == "1"); });
 			autoTune = autoTune && tuneRequested;
@@ -2646,6 +2768,7 @@ int main()
 	if(scePowerGetGpuXbarClockFrequency() < 166) scePowerSetGpuXbarClockFrequency(166);
 	std::printf("clocks: cpu %d MHz, bus %d, gpu %d, xbar %d\n", scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(),
 	            scePowerGetGpuClockFrequency(), scePowerGetGpuXbarClockFrequency());
+	if(SceUID guard = sceKernelCreateThread("clock_guard", ClockGuardThread, 0x10000100, 0x2000, 0, 0, nullptr); guard >= 0) sceKernelStartThread(guard, 0, nullptr);
 
 	sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
 
