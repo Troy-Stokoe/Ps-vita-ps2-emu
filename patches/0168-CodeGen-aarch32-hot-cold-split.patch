@@ -1,0 +1,431 @@
+diff --git a/include/AArch32Assembler.h b/include/AArch32Assembler.h
+--- a/include/AArch32Assembler.h
++++ b/include/AArch32Assembler.h
+@@ -219,6 +219,17 @@
+ 	LABEL CreateLabel();
+ 	void ClearLabels();
+ 	void MarkLabel(LABEL);
++	//Hot/cold split: code from this offset on is placed apart from the code before it.
++	//ResolveLabelReferences records the ARM branches that cross it (branch offset, target offset).
++	void SetSplitOffset(size_t offset)
++	{
++		m_splitOffset = offset;
++		m_crossBranches.clear();
++	}
++	const std::vector<std::pair<uint32, uint32>>& GetCrossBranches() const
++	{
++		return m_crossBranches;
++	}
+ 	void ResolveLabelReferences();
+ 
+ 	void ResolveLiteralReferences();
+@@ -446,6 +457,8 @@
+ 	unsigned int m_nextLabelId = 1;
+ 	LabelMapType m_labels;
+ 	LabelReferenceMapType m_labelReferences;
++	size_t m_splitOffset = 0;
++	std::vector<std::pair<uint32, uint32>> m_crossBranches;
+ 	Literal128ArrayType m_literal128Refs;
+ 
+ 	Framework::CStream* m_stream = nullptr;
+diff --git a/include/Jitter_CodeGen.h b/include/Jitter_CodeGen.h
+--- a/include/Jitter_CodeGen.h
++++ b/include/Jitter_CodeGen.h
+@@ -1,5 +1,8 @@
+ #pragma once
+ 
++#include <vector>
++#include <utility>
++
+ #include "Stream.h"
+ #include "Jitter_Statement.h"
+ #include <map>
+@@ -64,6 +67,18 @@
+ 			return 0;
+ 		}
+ 
++		//Hot/cold split of the last function generated: the code from GetSplitOffset() on (0:
++		//none) may be placed apart; GetCrossBranches() lists the branches between the two parts
++		//(branch offset, target offset; ARM B/BL with a 24-bit offset)
++		virtual uint32 GetSplitOffset() const
++		{
++			return 0;
++		}
++		virtual std::vector<std::pair<uint32, uint32>> GetCrossBranches() const
++		{
++			return {};
++		}
++
+ 		//Whether OP_GUESTLOAD/OP_GUESTSTORE are implemented. Their handler call
+ 		//must preserve the registers used for allocation.
+ 		virtual bool SupportsGuestMemoryOps() const
+diff --git a/include/Jitter_CodeGen_AArch32.h b/include/Jitter_CodeGen_AArch32.h
+--- a/include/Jitter_CodeGen_AArch32.h
++++ b/include/Jitter_CodeGen_AArch32.h
+@@ -78,6 +78,18 @@
+ 		static bool GetExceptionPoison();
+ 
+ 		uint32 GetLinkEntryOffset() const override;
++		uint32 GetSplitOffset() const override
++		{
++			return m_splitOffset;
++		}
++		std::vector<std::pair<uint32, uint32>> GetCrossBranches() const override
++		{
++			return m_crossBranches;
++		}
++		//Hot/cold split (ARM code only): the code after a function's first chained exit (with
++		//the slow paths, the other exits and the second literal pool) goes to a cold area
++		static void SetSplitCold(bool);
++		static bool GetSplitCold();
+ 		bool IsSymbolPinned(const CSymbol*) const override;
+ 
+ 		void GenerateCode(const StatementList&, unsigned int) override;
+@@ -652,6 +664,9 @@
+ 		void AddColdCode(std::function<void()>);
+ 		void Emit_GuestSlowPath(uint32 info, CAArch32Assembler::LABEL slowLabel, CAArch32Assembler::LABEL doneLabel, std::function<void()> body);
+ 		std::vector<std::function<void()>> m_coldCode;
++		uint32 m_splitOffset = 0;
++		uint32 m_chainedExitsLeft = 0; //chained exits not emitted yet (the split goes after the last)
++		std::vector<std::pair<uint32, uint32>> m_crossBranches;
+ 		void LoadStackOrContextAddress(CAArch32Assembler::REGISTER, CAArch32Assembler::REGISTER, uint32);
+ 		void LoadMemorySymbolAddress(CAArch32Assembler::REGISTER, CSymbol*);
+ 
+diff --git a/include/MemoryFunction.h b/include/MemoryFunction.h
+--- a/include/MemoryFunction.h
++++ b/include/MemoryFunction.h
+@@ -1,4 +1,7 @@
+ #pragma once
++#include <cstdint>
++#include <utility>
++#include <vector>
+ 
+ #include "Types.h"
+ 
+@@ -11,6 +14,10 @@
+ public:
+ 	CMemoryFunction();
+ 	CMemoryFunction(const void*, size_t);
++	//Hot/cold split (AArch32): the code from splitOffset on goes to a cold area apart from the
++	//code before it; crossBranches (branch offset, target offset: ARM B/BL/Bcc) are encoded again
++	//for where the parts land. Placed whole when the parts can't be (crossBranches stay valid)
++	CMemoryFunction(const void*, size_t, uint32 splitOffset, std::vector<std::pair<uint32, uint32>> crossBranches);
+ 	CMemoryFunction(const CMemoryFunction&) = delete;
+ 	CMemoryFunction(CMemoryFunction&&);
+ 
+@@ -25,6 +32,26 @@
+ 
+ 	void* GetCode() const;
+ 	size_t GetSize() const;
++	//Address of an offset of the code as generated (split functions: in either part)
++	void* GetAddress(size_t offset) const
++	{
++		return static_cast<uint8_t*>((m_splitOffset && (offset >= m_splitOffset)) ? m_coldCode : m_code) + offset - ((m_splitOffset && (offset >= m_splitOffset)) ? m_splitOffset : 0);
++	}
++	bool IsSplit() const
++	{
++		return m_splitOffset != 0;
++	}
++	uint32 GetSplitOffset() const
++	{
++		return m_splitOffset;
++	}
++	const std::vector<std::pair<uint32, uint32>>& GetCrossBranches() const
++	{
++		return m_crossBranches;
++	}
++	//The code as generated, contiguous, with the cold part 'gap' bytes after the hot one
++	//(its crossing branches encoded for that layout; for tests)
++	std::vector<uint8_t> GetImage(size_t gap = 0) const;
+ 	//Thumb code: called with the low address bit set
+ 	void SetThumb(bool thumb)
+ 	{
+@@ -42,6 +69,10 @@
+ 
+ 	void* m_code;
+ 	size_t m_size;
++	void* m_coldCode = nullptr;
++	uint32 m_splitOffset = 0;
++	std::vector<std::pair<uint32, uint32>> m_crossBranches;
++	void ApplyCrossBranches();
+ 	bool m_thumb = false;
+ #if defined(__EMSCRIPTEN__)
+ 	emscripten::val m_wasmModule;
+diff --git a/src/AArch32Assembler.cpp b/src/AArch32Assembler.cpp
+--- a/src/AArch32Assembler.cpp
++++ b/src/AArch32Assembler.cpp
+@@ -113,6 +113,10 @@
+ 		}
+ 		size_t referencePos = labelReferencePair.second;
+ 		size_t labelPos = label->second;
++		if((m_splitOffset != 0) && ((referencePos < m_splitOffset) != (labelPos < m_splitOffset)))
++		{
++			m_crossBranches.emplace_back(static_cast<uint32>(referencePos), static_cast<uint32>(labelPos));
++		}
+ 		int offset = static_cast<int>(labelPos - referencePos) / 4;
+ 		offset -= 2;
+ 
+diff --git a/src/Jitter_CodeGen_AArch32.cpp b/src/Jitter_CodeGen_AArch32.cpp
+--- a/src/Jitter_CodeGen_AArch32.cpp
++++ b/src/Jitter_CodeGen_AArch32.cpp
+@@ -449,6 +449,18 @@
+ 	return g_chainedFrames;
+ }
+ 
++static bool g_splitCold = false;
++
++void CCodeGen_AArch32::SetSplitCold(bool split)
++{
++	g_splitCold = split;
++}
++
++bool CCodeGen_AArch32::GetSplitCold()
++{
++	return g_splitCold;
++}
++
+ static bool g_thumb = false;
+ 
+ void CCodeGen_AArch32::SetThumb(bool thumb)
+@@ -642,6 +654,12 @@
+ 	m_chained = g_chainedFrames;
+ 	m_pinned = m_chained && GetPinnedFields();
+ 	m_coldCode.clear();
++	m_splitOffset = 0;
++	m_chainedExitsLeft = 0;
++	for(const auto& statement : statements)
++		if(statement.op == OP_EXTERNJMP_DYN) m_chainedExitsLeft++;
++	m_crossBranches.clear();
++	m_assembler.SetSplitOffset(0);
+ 	m_chainedExtraStack = 0;
+ 	m_linkEntryOffset = 0;
+ 	if(m_chained)
+@@ -742,6 +760,11 @@
+ 	m_assembler.ClearLabels();
+ 	m_assembler.ResolveLiteralReferences();
+ 	m_labels.clear();
++	if(m_splitOffset != 0)
++	{
++		m_crossBranches = m_assembler.GetCrossBranches();
++		m_assembler.SetSplitOffset(0);
++	}
+ }
+ 
+ void CCodeGen_AArch32::InsertMatchers(const CONSTMATCHER* constMatchers)
+@@ -2153,6 +2176,18 @@
+ 			m_externalSymbolReferencedHandler(src1->GetConstantPtr(), position, CCodeGen::SYMBOL_REF_TYPE::NATIVE_POINTER);
+ 		}
+ 		m_stream->Write32(static_cast<uint32>(CChainedThunks::Get(src1->GetConstantPtr())));
++		//Hot/cold split after the last chained exit (nothing falls through it): the hot code's
++		//literals go here, and the rest (the out-of-cycles path, the epilog, slow paths, the
++		//other literals) may be placed apart (CMemoryFunction split constructor). Both exits
++		//stay hot: a loop's back edge is usually one of them.
++		if(m_chainedExitsLeft != 0) m_chainedExitsLeft--;
++		if(g_splitCold && (m_chainedExitsLeft == 0) && (m_splitOffset == 0) && !m_assembler.IsThumb())
++		{
++			m_assembler.ResolveLiteralReferences();
++			while((m_stream->GetLength() & 15) != 0) m_stream->Write32(0);
++			m_splitOffset = static_cast<uint32>(m_stream->GetLength());
++			m_assembler.SetSplitOffset(m_splitOffset);
++		}
+ 		return;
+ 	}
+ 
+diff --git a/src/MemoryFunction.cpp b/src/MemoryFunction.cpp
+--- a/src/MemoryFunction.cpp
++++ b/src/MemoryFunction.cpp
+@@ -50,6 +50,7 @@
+ #elif defined(MEMFUNC_USE_VITA)
+ extern "C" void* vitaps2_jit_alloc(size_t);
+ extern "C" void vitaps2_jit_free(void*);
++extern "C" void* vitaps2_jit_alloc_cold(size_t, void* near);
+ extern "C" void vitaps2_jit_begin_write();
+ extern "C" void vitaps2_jit_end_write(void*, size_t);
+ #elif defined(MEMFUNC_USE_WASM)
+@@ -155,6 +156,13 @@
+ #endif
+ }
+ 
++CMemoryFunction::CMemoryFunction(CMemoryFunction&& rhs)
++    : m_code(nullptr)
++    , m_size(0)
++{
++	*this = std::move(rhs);
++}
++
+ CMemoryFunction::~CMemoryFunction()
+ {
+ 	Reset();
+@@ -168,7 +176,13 @@
+ 	//Cache maintenance is done by vitaps2_jit_end_write
+ #elif defined(MEMFUNC_USE_MMAP)
+ 	#if defined(__arm__) || defined(__aarch64__)
+-		__clear_cache(m_code, reinterpret_cast<uint8*>(m_code) + m_size);
++		if(m_splitOffset)
++		{
++			__clear_cache(m_code, reinterpret_cast<uint8*>(m_code) + m_splitOffset);
++			__clear_cache(m_coldCode, reinterpret_cast<uint8*>(m_coldCode) + (m_size - m_splitOffset));
++		}
++		else
++			__clear_cache(m_code, reinterpret_cast<uint8*>(m_code) + m_size);
+ 	#endif
+ #endif
+ }
+@@ -182,9 +196,16 @@
+ #elif defined(MEMFUNC_USE_MACHVM)
+ 		vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(m_code), m_size);
+ #elif defined(MEMFUNC_USE_MMAP)
+-		munmap(m_code, m_size);
++		if(m_splitOffset)
++		{
++			munmap(m_code, m_splitOffset);
++			munmap(m_coldCode, m_size - m_splitOffset);
++		}
++		else
++			munmap(m_code, m_size);
+ #elif defined(MEMFUNC_USE_VITA)
+ 		vitaps2_jit_free(m_code);
++		if(m_coldCode) vitaps2_jit_free(m_coldCode);
+ #elif defined(MEMFUNC_USE_WASM)
+ 		WasmDeleteFunction(reinterpret_cast<int>(m_code));
+ #endif
+@@ -192,6 +213,9 @@
+ 	m_code = nullptr;
+ 	m_size = 0;
+ 	m_thumb = false;
++	m_coldCode = nullptr;
++	m_splitOffset = 0;
++	m_crossBranches.clear();
+ #if defined(MEMFUNC_USE_WASM)
+ 	m_wasmModule = emscripten::val();
+ #endif
+@@ -208,6 +232,9 @@
+ 	std::swap(m_code, rhs.m_code);
+ 	std::swap(m_size, rhs.m_size);
+ 	std::swap(m_thumb, rhs.m_thumb);
++	std::swap(m_coldCode, rhs.m_coldCode);
++	std::swap(m_splitOffset, rhs.m_splitOffset);
++	std::swap(m_crossBranches, rhs.m_crossBranches);
+ #if defined(MEMFUNC_USE_WASM)
+ 	std::swap(m_wasmModule, rhs.m_wasmModule);
+ #endif
+@@ -252,11 +279,104 @@
+ 	pthread_jit_write_protect_np(true);
+ #endif
+ #if defined(MEMFUNC_USE_VITA)
+-	vitaps2_jit_end_write(m_code, m_size);
++	if(m_splitOffset)
++	{
++		vitaps2_jit_end_write(m_code, m_splitOffset);
++		vitaps2_jit_begin_write();
++		vitaps2_jit_end_write(m_coldCode, m_size - m_splitOffset);
++	}
++	else
++		vitaps2_jit_end_write(m_code, m_size);
+ #endif
+ 	ClearCache();
+ }
+ 
++CMemoryFunction::CMemoryFunction(const void* code, size_t size, uint32 splitOffset, std::vector<std::pair<uint32, uint32>> crossBranches)
++    : m_code(nullptr)
++{
++#if defined(MEMFUNC_USE_VITA) || defined(MEMFUNC_USE_MMAP)
++	if((splitOffset != 0) && (splitOffset < size) && ((splitOffset & (BLOCK_ALIGN - 1)) == 0))
++	{
++		size_t coldSize = size - splitOffset;
++#if defined(MEMFUNC_USE_VITA)
++		void* hot = vitaps2_jit_alloc(splitOffset);
++		void* cold = vitaps2_jit_alloc_cold(coldSize, hot);
++#else
++		void* hot = mmap(nullptr, splitOffset, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++		void* cold = mmap(nullptr, coldSize, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++		if(cold == MAP_FAILED) cold = nullptr;
++#endif
++		//ARM branches reach +-32 MB
++		auto distance = reinterpret_cast<intptr_t>(cold) - reinterpret_cast<intptr_t>(hot);
++		if(cold && (distance < (30 << 20)) && (distance > -(30 << 20)))
++		{
++			m_code = hot;
++			m_coldCode = cold;
++			m_size = size;
++			m_splitOffset = splitOffset;
++			m_crossBranches = std::move(crossBranches);
++#if defined(MEMFUNC_USE_VITA)
++			vitaps2_jit_begin_write();
++#endif
++			memcpy(m_code, code, splitOffset);
++			memcpy(m_coldCode, static_cast<const uint8*>(code) + splitOffset, coldSize);
++			ApplyCrossBranches();
++#if defined(MEMFUNC_USE_VITA)
++			vitaps2_jit_end_write(m_code, splitOffset);
++			vitaps2_jit_begin_write();
++			vitaps2_jit_end_write(m_coldCode, coldSize);
++#else
++			ClearCache();
++#endif
++			return;
++		}
++#if defined(MEMFUNC_USE_VITA)
++		if(cold) vitaps2_jit_free(cold);
++		vitaps2_jit_free(hot);
++#else
++		if(cold) munmap(cold, coldSize);
++		munmap(hot, splitOffset);
++#endif
++	}
++#endif
++	//Whole: the code as generated is valid in one piece
++	*this = CMemoryFunction(code, size);
++}
++
++void CMemoryFunction::ApplyCrossBranches()
++{
++	for(const auto& branch : m_crossBranches)
++	{
++		auto at = static_cast<uint8*>(GetAddress(branch.first));
++		auto target = static_cast<uint8*>(GetAddress(branch.second));
++		int32 offset = static_cast<int32>((target - at - 8) / 4);
++		auto word = reinterpret_cast<uint32*>(at);
++		*word = (*word & 0xFF000000) | (static_cast<uint32>(offset) & 0x00FFFFFF);
++	}
++}
++
++std::vector<uint8_t> CMemoryFunction::GetImage(size_t gap) const
++{
++	std::vector<uint8_t> image;
++	if(!m_code) return image;
++	if(!m_splitOffset)
++	{
++		image.assign(static_cast<const uint8*>(m_code), static_cast<const uint8*>(m_code) + m_size);
++		return image;
++	}
++	image.resize(m_size + gap, 0);
++	memcpy(image.data(), m_code, m_splitOffset);
++	memcpy(image.data() + m_splitOffset + gap, m_coldCode, m_size - m_splitOffset);
++	auto address = [&](uint32 offset) { return (offset >= m_splitOffset) ? (offset + gap) : offset; };
++	for(const auto& branch : m_crossBranches)
++	{
++		int32 offset = static_cast<int32>((static_cast<int64>(address(branch.second)) - address(branch.first) - 8) / 4);
++		auto word = reinterpret_cast<uint32*>(image.data() + address(branch.first));
++		*word = (*word & 0xFF000000) | (static_cast<uint32>(offset) & 0x00FFFFFF);
++	}
++	return image;
++}
++
+ CMemoryFunction CMemoryFunction::CreateInstance()
+ {
+ #if defined(MEMFUNC_USE_WASM)
+@@ -266,6 +386,13 @@
+ 	result.m_code = reinterpret_cast<void*>(WasmCreateFunction(m_wasmModule.as_handle()));
+ 	return result;
+ #else
++	if(m_splitOffset)
++	{
++		auto image = GetImage();
++		CMemoryFunction result(image.data(), image.size(), m_splitOffset, m_crossBranches);
++		result.m_thumb = m_thumb;
++		return result;
++	}
+ 	CMemoryFunction result(GetCode(), GetSize());
+ 	result.m_thumb = m_thumb;
+ 	return result;

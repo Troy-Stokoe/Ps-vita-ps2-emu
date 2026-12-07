@@ -47,7 +47,7 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--thumb")) Jitter::CCodeGen_AArch32::SetThumb(true); //Thumb-2 code (disassemble with -M force-thumb)
 		else if(!std::strcmp(argv[i], "--no-vu0-macro-flags")) CCOP_VU::g_macroFlagRuns = false;
 		else if(!std::strcmp(argv[i], "--vu0-macro-flags")) CCOP_VU::g_macroFlagRuns = true; //VU0 macro flag runs (COP_VU.h)
-		else if(!std::strcmp(argv[i], "--vector-moves")) CCOP_VU::g_vectorMoves = true; //QMFC2/QMTC2 as 128-bit moves (COP_VU.h)
+		else if(!std::strcmp(argv[i], "--split-cold")) Jitter::CCodeGen_AArch32::SetSplitCold(true); //hot/cold split (the cold part written 128 KB after the hot one)
 		else if(!std::strcmp(argv[i], "--vector-moves")) CCOP_VU::g_vectorMoves = true; //QMFC2/QMTC2 as 128-bit moves (COP_VU.h)
 		else if(!std::strcmp(argv[i], "--region")) regions = true; //compile a tier 2 region where there is one
 		else if(!std::strcmp(argv[i], "--tier2")) tier2 = true;    //a Tier2.h region: its IR (and ARM code in TIER2_DUMP)
@@ -172,6 +172,8 @@ int main(int argc, char** argv)
 		}
 		CEeBasicBlock block(ee, start, end, BLOCK_CATEGORY_PS2_EE);
 		Framework::CMemStream stream;
+		uint32 splitOffset = 0;
+		std::vector<std::pair<uint32, uint32>> crossBranches;
 		{
 			CMipsJitter jitter(new Jitter::CCodeGen_AArch32());
 			jitter.SetStream(&stream);
@@ -179,15 +181,37 @@ int main(int argc, char** argv)
 			jitter.SetGuestFastRam(ee.m_fastRamKind);
 			block.CompileRange(&jitter);
 			jitter.End();
+			splitOffset = jitter.GetCodeGen()->GetSplitOffset();
+			crossBranches = jitter.GetCodeGen()->GetCrossBranches();
 		}
-		std::printf("%08X %08X %u %u\n", start, end, ((end - start) / 4) + 1, static_cast<unsigned int>(stream.GetSize()));
+		//Hot/cold split (--split-cold): the cold part SPLIT_GAP bytes after the hot one, its
+		//crossing branches encoded for that (tools/jit_split_check.py: nothing else may cross)
+		std::vector<uint8> image(static_cast<const uint8*>(stream.GetBuffer()), static_cast<const uint8*>(stream.GetBuffer()) + stream.GetSize());
+		if((splitOffset != 0) && (splitOffset < image.size()))
+		{
+			const uint32 SPLIT_GAP = 0x20000;
+			image.insert(image.begin() + splitOffset, SPLIT_GAP, 0);
+			auto address = [&](uint32 offset) { return (offset >= splitOffset) ? (offset + SPLIT_GAP) : offset; };
+			for(const auto& branch : crossBranches)
+			{
+				int32 offset = (static_cast<int32>(address(branch.second)) - static_cast<int32>(address(branch.first)) - 8) / 4;
+				uint32 word;
+				std::memcpy(&word, image.data() + address(branch.first), 4);
+				word = (word & 0xFF000000) | (static_cast<uint32>(offset) & 0x00FFFFFF);
+				std::memcpy(image.data() + address(branch.first), &word, 4);
+			}
+			std::printf("%08X %08X %u %u split %u cross %u\n", start, end, ((end - start) / 4) + 1, static_cast<unsigned int>(stream.GetSize()), splitOffset,
+			            static_cast<unsigned int>(crossBranches.size()));
+		}
+		else
+			std::printf("%08X %08X %u %u\n", start, end, ((end - start) / 4) + 1, static_cast<unsigned int>(stream.GetSize()));
 		if(!outDir.empty())
 		{
 			char path[1024];
 			std::snprintf(path, sizeof(path), "%s/%08X.bin", outDir.c_str(), start);
 			if(FILE* out = std::fopen(path, "wb"))
 			{
-				std::fwrite(stream.GetBuffer(), 1, stream.GetSize(), out);
+				std::fwrite(image.data(), 1, image.size(), out);
 				std::fclose(out);
 			}
 		}

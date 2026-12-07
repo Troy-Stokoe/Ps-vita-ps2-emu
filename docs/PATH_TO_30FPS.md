@@ -748,3 +748,34 @@ while tier 2 regions or EeRec are on. perf.csv: hot_layouts, hot_blocks, hot_kb.
   so contiguity changes little. What would pack them is hot/cold splitting: the code generator
   writing slow paths and exits to a separate cold area, so a block's main path is all that sits in
   the hot range (an estimated 30-40 KB for RE4's hot set instead of 100-170 KB).
+
+## 6 Dec 2026: hot/cold splitting of JIT code (patches 0168/0169, setting `split_cold`, off)
+
+With `split_cold=1` (ARM code only, not Thumb) the AArch32 code generator splits each block after
+its last chained exit, which nothing falls through: the prolog, the main path and both exits
+(a loop's back edge is one of them) stay hot, with their literals; the out-of-cycles path, the
+epilog, the memory ops' slow paths and the other literals go cold. `CMemoryFunction`'s split
+constructor puts the cold part at the top of the JIT pool (`CJitPool::AllocHigh`, within 30 MB
+of the hot part, so ARM branches reach), and re-encodes the branches that cross the split (the
+assembler records them while resolving labels). A block is placed whole when no such range is
+free. Link slots, patching and `CreateInstance` go through `GetAddress(offset)`. The JIT cache
+stores split blocks contiguous, with the split offset and the crossing branches after the relocs,
+and `split_cold` has its own cache file (`.split`).
+
+- Checked: `tools/jit_split_check.py` compiles blocks with `jit_arm_dump --split-cold`, which
+  writes the cold part 128 KB after the hot one, and disassembles both parts. Every branch target
+  in RE4's RAM (221,470 blocks, all split, 2.48 million crossing branches) has no PC-relative
+  reference into the gap or out of the code. 30% of code bytes are cold. The PC build is
+  unchanged (12 frames of RE4 gameplay identical). Vita: no crash. The pictures could not be checked.
+- The first version split after the first chained exit, which put the taken branch out of line.
+  That was slower, and splitting after the last exit fixed it.
+- Measuring it needed two cache fixes. Split blocks were first not cached at all, so they were
+  compiled again on every run: 27-34 blocks/s (92-113 ms/s) against 7 off. Then the shared
+  cache file was wiped on every switch between the modes, because `split_cold` changes the cache
+  fingerprint. Each code-changing setting needs its own file to be compared fairly: earlier A/Bs
+  of `thumb` and `vu0_vector_moves` were measured with warm-ups but on a shared file.
+- Vita RE4 gameplay (each measured run after a warm-up in its mode, compile load equal at 5-22
+  ms/s): EE ns per guest cycle off 41.5/41.9, on 40.0/40.4 (3.6% less), on with `ee_hot_layout`
+  41.5/41.0. Game fps off 5.00/4.95, on 4.85/4.93: no change. The EE thread is idle about 46% of
+  the time, waiting on the others, so a faster EE doesn't raise the frame rate here. Left off. It
+  is worth turning on once the EE is what limits the frame rate.

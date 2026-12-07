@@ -162,6 +162,12 @@ extern "C" void* vitaps2_jit_alloc(size_t size)
 	return result;
 }
 
+extern "C" void* vitaps2_jit_alloc_cold(size_t size, void* near)
+{
+	// May return nullptr (CMemoryFunction then places the code whole)
+	return g_pool.AllocHigh(size, reinterpret_cast<uintptr_t>(near), 30 << 20);
+}
+
 extern "C" void vitaps2_jit_free(void* ptr)
 {
 	g_pool.Free(ptr);

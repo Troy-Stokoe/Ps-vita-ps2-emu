@@ -1,0 +1,178 @@
+diff --git a/Source/BasicBlock.cpp b/Source/BasicBlock.cpp
+--- a/Source/BasicBlock.cpp
++++ b/Source/BasicBlock.cpp
+@@ -93,6 +93,8 @@
+ 	uint64 translatedUs = 0, finishedUs = 0;
+ 
+ 	Framework::CMemStream stream;
++	uint32 splitOffset = 0;
++	std::vector<std::pair<uint32, uint32>> crossBranches;
+ 	m_externalRefs.clear();
+ 	{
+ 		//One jitter per thread: blocks may be compiled concurrently (threaded VU1)
+@@ -112,9 +114,14 @@
+ 		jitter->End();
+ 		finishedUs = nowUs();
+ 		m_linkEntryOffset = jitter->GetCodeGen()->GetLinkEntryOffset();
++		splitOffset = jitter->GetCodeGen()->GetSplitOffset();
++		if(splitOffset != 0) crossBranches = jitter->GetCodeGen()->GetCrossBranches();
+ 	}
+ 
+-	m_function = CMemoryFunction(stream.GetBuffer(), stream.GetSize());
++	if(splitOffset != 0)
++		m_function = CMemoryFunction(stream.GetBuffer(), stream.GetSize(), splitOffset, std::move(crossBranches));
++	else
++		m_function = CMemoryFunction(stream.GetBuffer(), stream.GetSize());
+ #if defined(__arm__) && !defined(__aarch64__)
+ 	m_function.SetThumb(Jitter::CCodeGen_AArch32::GetThumb());
+ #endif
+@@ -129,8 +136,7 @@
+ 	for(uint32 i = 0; i < LINK_SLOT_MAX; i++)
+ 	{
+ 		if(m_linkBlockTrampolineOffset[i] == INVALID_LINK_SLOT) continue;
+-		auto code = reinterpret_cast<const uint8*>(m_function.GetCode());
+-		m_linkSlotDefault[i] = *reinterpret_cast<const uintptr_t*>(code + m_linkBlockTrampolineOffset[i]);
++		m_linkSlotDefault[i] = *reinterpret_cast<const uintptr_t*>(m_function.GetAddress(m_linkBlockTrampolineOffset[i]));
+ 	}
+ 
+ #ifdef VTUNE_ENABLED
+@@ -760,9 +766,8 @@
+ void CBasicBlock::PatchCodeWord(uint32 offset, uintptr_t value)
+ {
+ #if !defined(AOT_ENABLED) && !defined(__EMSCRIPTEN__)
+-	auto code = reinterpret_cast<uint8*>(m_function.GetCode());
+ 	m_function.BeginModify();
+-	*reinterpret_cast<uintptr_t*>(code + offset) = value;
++	*reinterpret_cast<uintptr_t*>(m_function.GetAddress(offset)) = value;
+ 	m_function.EndModify();
+ #else
+ 	(void)offset;
+@@ -881,9 +886,8 @@
+ 	m_linkBlock[linkSlot] = otherBlock;
+ #endif
+ 	auto patchValue = reinterpret_cast<uintptr_t>(otherBlock->m_function.GetCode()) + otherBlock->m_linkEntryOffset;
+-	auto code = reinterpret_cast<uint8*>(m_function.GetCode());
+ 	m_function.BeginModify();
+-	*reinterpret_cast<uintptr_t*>(code + m_linkBlockTrampolineOffset[linkSlot]) = patchValue;
++	*reinterpret_cast<uintptr_t*>(m_function.GetAddress(m_linkBlockTrampolineOffset[linkSlot])) = patchValue;
+ 	m_function.EndModify();
+ #endif //!AOT_ENABLED && !__EMSCRIPTEN__
+ }
+@@ -904,9 +908,8 @@
+ 		//The code generator may route unlinked slots through its own code
+ 		patchValue = m_linkSlotDefault[linkSlot];
+ 	}
+-	auto code = reinterpret_cast<uint8*>(m_function.GetCode());
+ 	m_function.BeginModify();
+-	*reinterpret_cast<uintptr_t*>(code + m_linkBlockTrampolineOffset[linkSlot]) = patchValue;
++	*reinterpret_cast<uintptr_t*>(m_function.GetAddress(m_linkBlockTrampolineOffset[linkSlot])) = patchValue;
+ 	m_function.EndModify();
+ #endif //!AOT_ENABLED && !__EMSCRIPTEN__
+ }
+@@ -933,9 +936,13 @@
+ #if defined(__arm__) && !defined(__aarch64__) && !defined(AOT_ENABLED)
+ 	auto& cache = CJitCache::GetInstance();
+ 	if(m_function.IsEmpty() || (m_function.GetSize() == 0)) return false;
+-	auto code = static_cast<const uint8*>(m_function.GetCode());
+-	size_t size = m_function.GetSize();
+-	entry.code.assign(code, code + size);
++	//Hot/cold split code: stored contiguous, as generated (the offsets below are in that layout)
++	if(m_function.IsSplit()) entry.code = m_function.GetImage(0);
++	else entry.code.assign(static_cast<const uint8*>(m_function.GetCode()), static_cast<const uint8*>(m_function.GetCode()) + m_function.GetSize());
++	entry.splitOffset = m_function.GetSplitOffset();
++	entry.crossBranches = m_function.GetCrossBranches();
++	auto code = entry.code.data();
++	size_t size = entry.code.size();
+ 	entry.relocs.clear();
+ 	for(const auto& ref : m_externalRefs)
+ 	{
+@@ -992,19 +999,21 @@
+ 		if(reloc.type == CJitCache::RELOC_THUNK) value = Jitter::CCodeGen_AArch32::GetChainedThunk(value);
+ 		CJitCache::ApplyReloc(code.data(), reloc.type, reloc.offset, value);
+ 	}
+-	m_function = CMemoryFunction(code.data(), code.size());
++	if(entry.splitOffset != 0)
++		m_function = CMemoryFunction(code.data(), code.size(), entry.splitOffset, entry.crossBranches);
++	else
++		m_function = CMemoryFunction(code.data(), code.size());
+ 	m_function.SetThumb(Jitter::CCodeGen_AArch32::GetThumb());
+ 	m_linkEntryOffset = entry.linkEntryOffset;
+ 	m_linkBlockTrampolineOffset[LINK_SLOT_NEXT] = entry.trampolineOffset[0];
+ 	m_linkBlockTrampolineOffset[LINK_SLOT_BRANCH] = entry.trampolineOffset[1];
+ 	SetJitCacheFlags(entry.flags);
+-	// As at the end of Compile(): what an unlinked slot points to.
+-	auto installed = reinterpret_cast<const uint8*>(m_function.GetCode());
++	// As at the end of Compile(): what an unlinked slot points to (split code: in either part).
+ 	for(uint32 i = 0; i < LINK_SLOT_MAX; i++)
+ 	{
+ 		m_linkSlotDefault[i] = 0;
+ 		if(m_linkBlockTrampolineOffset[i] == INVALID_LINK_SLOT) continue;
+-		m_linkSlotDefault[i] = *reinterpret_cast<const uintptr_t*>(installed + m_linkBlockTrampolineOffset[i]);
++		m_linkSlotDefault[i] = *reinterpret_cast<const uintptr_t*>(m_function.GetAddress(m_linkBlockTrampolineOffset[i]));
+ 	}
+ 	return true;
+ #else
+diff --git a/Source/JitCache.h b/Source/JitCache.h
+--- a/Source/JitCache.h
++++ b/Source/JitCache.h
+@@ -18,6 +18,7 @@
+ #include <mutex>
+ #include <string>
+ #include <unordered_map>
++#include <utility>
+ #include <vector>
+ #include "Types.h"
+ #include "uint128.h"
+@@ -68,6 +69,10 @@
+ 		uint32 linkEntryOffset = 0;
+ 		uint32 trampolineOffset[2] = {~0U, ~0U};
+ 		uint32 flags = 0; //block state computed while compiling (CBasicBlock::GetJitCacheFlags)
++		//Hot/cold split code (split_cold): code is contiguous as generated, the cold part from
++		//splitOffset on; crossBranches as CMemoryFunction's. Stored after the relocs, only when split
++		uint32 splitOffset = 0;
++		std::vector<std::pair<uint32, uint32>> crossBranches;
+ 	};
+ 
+ 	struct STATS
+diff --git a/Source/JitCache.cpp b/Source/JitCache.cpp
+--- a/Source/JitCache.cpp
++++ b/Source/JitCache.cpp
+@@ -209,6 +209,21 @@
+ 		reloc.type = static_cast<RELOC_TYPE>(type);
+ 		entry.relocs.push_back(reloc);
+ 	}
++	entry.splitOffset = 0;
++	entry.crossBranches.clear();
++	uint32 crossCount = 0;
++	if(ok && (record.position < size))
++	{
++		//Hot/cold split: offset, then the crossing branches
++		ok = record.Read32(entry.splitOffset) && (entry.splitOffset < codeSize) && ((entry.splitOffset & 3) == 0) &&
++		     record.Read32(crossCount) && (crossCount * 8 <= size);
++		for(uint32 i = 0; ok && (i < crossCount); i++)
++		{
++			std::pair<uint32, uint32> branch;
++			ok = record.Read32(branch.first) && record.Read32(branch.second) && (branch.first + 4 <= codeSize) && (branch.second < codeSize);
++			entry.crossBranches.push_back(branch);
++		}
++	}
+ 	return ok;
+ }
+ 
+@@ -258,6 +273,16 @@
+ 		Append(record, &reloc.range, 1);
+ 		Append32(record, reloc.rangeOffset);
+ 	}
++	if(entry.splitOffset != 0)
++	{
++		Append32(record, entry.splitOffset);
++		Append32(record, static_cast<uint32>(entry.crossBranches.size()));
++		for(const auto& branch : entry.crossBranches)
++		{
++			Append32(record, branch.first);
++			Append32(record, branch.second);
++		}
++	}
+ 	if(m_fileSize + 4 + record.size() > m_maxFileSize) return; //full: keep what is there
+ 	uint32 recordSize = static_cast<uint32>(record.size());
+ 	if((std::fwrite(&recordSize, 4, 1, m_file) != 1) || (std::fwrite(record.data(), 1, record.size(), m_file) != record.size()))
