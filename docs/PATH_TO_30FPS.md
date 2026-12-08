@@ -847,9 +847,14 @@ the general path) the XGKICK relay is large: VU1relay 82-87, VIFlock 52-56.
   for the GS thread filled the 4 MB ring, so the EE thread waited (VIFlock) or copied kicks out
   (DetachRingKicks). At 8 MB both are 0. Vita, RE4 gameplay, two pairs: 469/472 -> 502/501 game
   frames in 120 s (+6.5%); 16 MB gave 495/493. PC screenshots identical to 4 MB.
-- **500 MHz CPU (`cpu_mhz=500`, off; unresolved):** the app's own request for 500 is refused
-  (0x802B0000); PSVshell can set it through a per-app profile. A read-only kernel probe
-  (`src/vita/clockprobe`, loaded only with `cpu_mhz`) checks ScePower's layout first; it matched.
-  The first run with a 500 MHz profile never reported and the Vita went offline, cause not known
-  yet. A clock guard thread (always on, acts only above 444) drops to 444 and then quits the app at
-  `clock_guard_c` (42 C) battery temperature or low battery. Do not retry without a new go-ahead.
+- **500 MHz CPU through a PSVshell profile: +9.2% RE4 gameplay.** The app's own request for 500
+  is refused (0x802B0000, so `cpu_mhz=500` stays off). PSVshell 1.1 sets it from a per-app profile
+  (ur0:data/PSVshell/profiles/<title ID>), which must be made with PSVshell's own menu (SELECT + UP
+  to its full menu, CPU 500, save): its file is 28 bytes. The first try used a 40-byte file written
+  by hand and hung the Vita at start, between the "core 3" log line and the clock setup (likely
+  PSVshell reading the bad fields). The app now logs each clock step before it runs (log.txt:
+  "clocks before", "clocks: setting ..."); under the profile it starts at CPU 500, bus 222, GPU 41,
+  xbar 111 and raises GPU to 222 and xbar to 166. Vita, RE4 gameplay, 90 s, two pairs with a warm
+  JIT cache: 382/375 game frames at 444 -> 414/413 at 500 (+9.2%), battery 29 C throughout. The
+  clock guard thread (acts only above 444) drops to 444, then quits the app, at `clock_guard_c`
+  (42 C) battery temperature or low battery.

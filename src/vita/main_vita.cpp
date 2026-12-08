@@ -2764,10 +2764,30 @@ int main()
 
 	// Maximum clocks. Only raise them: an overclocking plugin (PSVshell,
 	// LOLIcon) may already run the CPU at 500 MHz, which must be kept.
-	if(scePowerGetArmClockFrequency() < 444) scePowerSetArmClockFrequency(444);
-	if(scePowerGetBusClockFrequency() < 222) scePowerSetBusClockFrequency(222);
-	if(scePowerGetGpuClockFrequency() < 222) scePowerSetGpuClockFrequency(222);
-	if(scePowerGetGpuXbarClockFrequency() < 166) scePowerSetGpuXbarClockFrequency(166);
+	// Each step is logged before it runs (stderr: unbuffered): the first run under a PSVshell 500 MHz
+	// profile (7 Dec 2026) hung after "core 3" and before the clocks line, somewhere in here
+	std::fprintf(stderr, "clocks before: cpu %d MHz, bus %d, gpu %d, xbar %d\n", scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(),
+	             scePowerGetGpuClockFrequency(), scePowerGetGpuXbarClockFrequency());
+	if(scePowerGetArmClockFrequency() < 444)
+	{
+		std::fprintf(stderr, "clocks: setting cpu 444\n");
+		scePowerSetArmClockFrequency(444);
+	}
+	if(scePowerGetBusClockFrequency() < 222)
+	{
+		std::fprintf(stderr, "clocks: setting bus 222\n");
+		scePowerSetBusClockFrequency(222);
+	}
+	if(scePowerGetGpuClockFrequency() < 222)
+	{
+		std::fprintf(stderr, "clocks: setting gpu 222\n");
+		scePowerSetGpuClockFrequency(222);
+	}
+	if(scePowerGetGpuXbarClockFrequency() < 166)
+	{
+		std::fprintf(stderr, "clocks: setting xbar 166\n");
+		scePowerSetGpuXbarClockFrequency(166);
+	}
 	std::printf("clocks: cpu %d MHz, bus %d, gpu %d, xbar %d\n", scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(),
 	            scePowerGetGpuClockFrequency(), scePowerGetGpuXbarClockFrequency());
 	if(SceUID guard = sceKernelCreateThread("clock_guard", ClockGuardThread, 0x10000100, 0x2000, 0, 0, nullptr); guard >= 0) sceKernelStartThread(guard, 0, nullptr);
