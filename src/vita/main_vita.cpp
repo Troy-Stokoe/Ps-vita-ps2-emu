@@ -210,6 +210,9 @@ static void RunMemBench()
 }
 
 void FastNewStats(uint32_t& smallFallbacks, uint32_t& largeAllocations, uint32_t& lockSleeps, uint32_t& fullestClass, uint32_t& fullestUsed); //FastNew.cpp
+void FastNewBigReport(char* text, size_t size);                                                                                                   //FastNew.cpp
+void FastNewSetTracking(bool track);                                                                                                             //FastNew.cpp
+bool FastNewTracking();                                                                                                                          //FastNew.cpp
 extern "C" void* vitaps2_jit_alloc(size_t size);
 extern "C" void vitaps2_jit_free(void* ptr);
 extern "C" void vitaps2_jit_begin_write();
@@ -836,6 +839,9 @@ namespace
 		else if(key == "feed_neon") GsTransferWrite::g_columns = value != 0; //PSMCT32 transfer blocks written by columns with NEON (exact; on)
 		else if(key == "spu_adma_full_fast") Iop::CSubSystem::g_fastSpuAdmaFull = value != 0; //ADMA into a full input buffer answered without pausing the mixer (on)
 		else if(key == "texture_lazy_texels") CTextureCache::g_lazyTexels = value != 0; //texture cache entries allocate their texels on first decode (on since 28 Nov: SH2 +4-12%)
+		else if(key == "texture_lazy_budget") CTextureCache::g_lazyBudget = value != 0; //lazy texels count against the 48 MB budget when allocated
+		else if(key == "gpu_texture_budget_mb") CGSH_Hardware::g_glTextureBudgetMb = value; //MB of GPU textures from GS memory, least recently used go past it (0: no limit)
+		else if(key == "alloc_track") FastNewSetTracking(value != 0); //blocks over 256 bytes noted by caller, bigalloc.txt every 5 s (diagnostics; costs a lock per allocation)
 		else if(key == "feed_prefetch_dest") GsTransferWrite::g_prefetchDest = value != 0; //transfer writes prefetch the GS memory block 2 ahead for writing (off until measured)
 		else if(key == "direct_prefetch") CVpu::g_directPrefetch = value != 0; //the worker's DIRECT copies prefetch their source (off until measured)
 		else if(key == "vif_stat_nowait") CVpu::g_vifStatNoWait = value != 0; //measurement only: VIF status reads do not wait for the VU1 worker (not exact)
@@ -2340,6 +2346,21 @@ namespace
 						}
 						std::fprintf(perfFile, "\n");
 						std::fflush(perfFile);
+						// Every 5 s: live big blocks by caller, with the heap's use (bigalloc.txt)
+						static uint32_t bigTicks = 0;
+						if(FastNewTracking() && ((bigTicks++ % 5) == 0))
+						{
+							static char bigText[2048];
+							FastNewBigReport(bigText, sizeof(bigText));
+							if(FILE* bigFile = std::fopen(VITAPS2_DATA_DIR "/bigalloc.txt", (bigTicks == 1) ? "w" : "a"))
+							{
+								struct mallinfo heap = mallinfo();
+								std::fprintf(bigFile, "heap %.1f MB gltex peak %u MB (%u evicted) texels peak %u MB %s\n", heap.uordblks / 1048576.0,
+								             static_cast<unsigned int>(CGSH_Hardware::g_glTextureBytesPeak >> 20), static_cast<unsigned int>(CGSH_Hardware::g_glTextureBudgetEvictions),
+								             static_cast<unsigned int>(CTextureCache::g_texelBytesPeak >> 20), bigText);
+								std::fclose(bigFile);
+							}
+						}
 					}
 					// Largest first.
 					unsigned int order[EmuProfile::SECTION_COUNT];

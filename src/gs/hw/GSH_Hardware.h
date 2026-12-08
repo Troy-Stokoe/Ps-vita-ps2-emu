@@ -227,6 +227,12 @@ public:
 	static inline uint32 g_pictureUploadCount = 0;
 	// GL textures shared by textures with the same contents (content_textures, on by default)
 	static inline bool g_contentTextures = true;
+	// gpu_texture_budget_mb: GL textures uploaded from GS memory (m_glTextures) are held to this many MB;
+	// past it, the least recently used go at the next flip (0: no limit). Before, only their number was
+	// bounded (over 512, those unused for 8192 binds): a texture whose contents change each frame left a
+	// new content entry each frame, and Sonic Riders' menus held 2664 textures, 1.4 GB (PC, --hw)
+	static inline uint32 g_glTextureBudgetMb = 96;
+	static inline uint64 g_glTextureBytesPeak = 0, g_glTextureBudgetEvictions = 0;
 	// Targets copied into a new layout (buffer width) on the GPU (gpu_relayout, on by default)
 	static inline bool g_gpuRelayout = true;
 	static inline bool g_partialRelayout = true; //W1: also targets the new one starts inside (partial_relayout)
@@ -567,6 +573,7 @@ private:
 		GLuint texture = 0;
 		uint32 generation = 0;
 		uint32 lastUse = 0;
+		uint32 bytes = 0; //of its storage, counted in m_glTextureBytes
 	};
 
 	TARGET* FindTarget(uint32 fbp, uint32 fbw, uint32 psm, bool create, uint32 minHeight);
@@ -954,6 +961,8 @@ private:
 	std::vector<std::unique_ptr<TARGET>> m_targets;
 	// Keyed by texture cache entry and uploaded region (see TEXTURE_REGION).
 	std::map<std::pair<uint64, uint64>, CACHED_TEXTURE> m_glTextures;
+	uint64 m_glTextureBytes = 0; //CACHED_TEXTURE::bytes of m_glTextures
+	void EvictGlTexturesOverBudget(); //gpu_texture_budget_mb (at a flip: no batch pending)
 	uint32 m_useCounter = 0;
 	uint32 m_frameNumber = 0; //MarkNewFrame calls
 	uint64 m_clutHash = 0;

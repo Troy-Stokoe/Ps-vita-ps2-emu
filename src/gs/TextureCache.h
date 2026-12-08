@@ -77,6 +77,12 @@ public:
 	//rewritten, and of those the ones whose pages hashed the same as before
 	static inline std::unordered_map<uint64, uint64>* g_createShapes = nullptr; //host --tex-shapes: creates by psm << 32 | tw << 16 | th
 	static inline uint64 g_creates = 0, g_evictions = 0, g_evictedBytes = 0, g_rewritten = 0, g_rewrittenSame = 0, g_gets = 0;
+	//texture_lazy_budget (on): lazy texel storage counts against the byte budget when it is allocated
+	//(EnsureTexels evicts the least recently used other entries that hold texels). Before, the
+	//budget was checked only when an entry was made, so up to MAX_TEXTURES decoded entries were
+	//kept whatever their size: Sonic Riders' menus grew the Vita heap past 240 MB (std::bad_alloc)
+	static inline bool g_lazyBudget = true;
+	static inline uint64 g_texelBytesPeak = 0, g_lazyEvictions = 0;
 
 	class CTexture
 	{
@@ -240,6 +246,10 @@ private:
 
 	bool IsValid(const CTexture&) const;
 	void Reset(CTexture&);
+	// texture_lazy_budget: evicts least recently used entries holding texels, never `keep`,
+	// until the texel bytes fit the budget
+	void EvictOverBudget(const CTexture* keep);
+	void EvictAt(std::vector<std::unique_ptr<CTexture>>::iterator);
 
 	struct PICTURE_SOURCE
 	{

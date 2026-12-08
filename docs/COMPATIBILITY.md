@@ -207,3 +207,36 @@ Still open: Yakuza draws nothing on the Vita (the "first picture" is a black fra
   stalled or nothing is outstanding; the clock costs several microseconds a read on the Vita.
 
 Sonic Riders now reaches its main menu on the Vita; Yakuza is still to be measured there.
+
+### Sonic Riders out of memory on the Vita (std::bad_alloc)
+
+Sonic Riders crashed on the Vita (`terminate: std::bad_alloc`) about 100 s into the sweep, on its
+course select screen. The heap (240 MB) went from 165 to 235 MB within a few seconds of heavy
+texture decoding there.
+
+- **GPU textures held to a byte budget** (`gpu_texture_budget_mb`, 96 by default; `--gl-texture-budget`
+  on the PC). The textures uploaded from GS memory were bounded only by number: over 512, those not
+  bound for 8192 binds went. A texture whose contents change keeps leaving a new entry under its new
+  contents, and on the PC (`--hw`) Sonic Riders' menus held 2664 of them, 1.4 GB. Past the budget the
+  least recently used now go at the next flip (no draw pending then), down to 3/4 of it. Same
+  pictures on the PC with and without the budget (Sonic Riders, 7000 frames, `--hw`).
+  On the Vita, same run (120 s, the sweep's presses) with `alloc_track=1`: no budget, heap 167 -> 235
+  MB and std::bad_alloc on course select; with it, heap flat at 165 MB through the end (GPU textures
+  peak 100 MB, 187 evicted). The extra heap was not in blocks over 256 bytes (the tracker below saw
+  none of it), so where the CPU memory went is not identified, but it grows and stops with the GPU
+  textures.
+- **Lazy texels held to the texture cache's 48 MB budget** (`texture_lazy_budget`, on;
+  `--no-lazy-budget`). Since lazy texels, an entry's texels counted when first decoded, but the budget
+  was only checked when an entry was made; decoding now evicts the least recently used other entries
+  holding texels. On the PC Sonic Riders' cache peaked at 50 MB either way, so this is a bound, not
+  the fix.
+- **`alloc_track=1`** (Vita, diagnostics; off by default): blocks over 256 bytes (operator new, and
+  malloc, realloc, calloc and memalign through `-Wl,--wrap`) are noted with their caller, and
+  `bigalloc.txt` gets the heap, GPU texture and texel peaks and the 16 callers holding the most, every
+  5 s (`tools/vita_game_test.sh` fetches it). Caller addresses are run time ones; `base=` is
+  FastNewBigReport's.
+- **Vita sweep (fix8 vs fix5, 500 MHz, 120 s each):** Sonic Riders no longer crashes (menus 21.8
+  emulated fps, now reaching course select; fix5 26.3 before its crash at about 100 s). Yakuza 11.9
+  (12.2), Shrek 2 10.8 (10.7), BMX XXX 18.1 (18.3), TimeSplitters menus 39.9 (32.4), Namco Museum
+  17.5 (16.6). Silent Hill 2's movie phase read 6.5 (9.5), but that run played the intro movie (24
+  MPEG pictures/s decoded against 6) where fix5 sat in the menus: other content, not a slowdown.

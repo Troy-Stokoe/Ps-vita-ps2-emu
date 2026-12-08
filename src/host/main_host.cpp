@@ -304,6 +304,8 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--hot-from") && (i + 1 < argc)) hotFrom = std::strtoull(argv[++i], nullptr, 10);
 		else if(!std::strcmp(argv[i], "--lazy-texels")) CTextureCache::g_lazyTexels = true; //texture cache entries allocate their texels on first decode (the default)
 		else if(!std::strcmp(argv[i], "--no-lazy-texels")) CTextureCache::g_lazyTexels = false;
+		else if(!std::strcmp(argv[i], "--no-lazy-budget")) CTextureCache::g_lazyBudget = false; //lazy texels are not held to the byte budget (the old behaviour)
+		else if(!std::strcmp(argv[i], "--gl-texture-budget") && (i + 1 < argc)) CGSH_Hardware::g_glTextureBudgetMb = std::atoi(argv[++i]); //MB of GL textures from GS memory (0: no limit)
 		else if(!std::strcmp(argv[i], "--tex-shapes")) CTextureCache::g_createShapes = new std::unordered_map<uint64, uint64>(); //texture cache entries created, by format and size
 		else if(!std::strcmp(argv[i], "--gs-from") && (i + 1 < argc)) gsFrom = std::strtoull(argv[++i], nullptr, 10);
 		else if(!std::strcmp(argv[i], "--dump-ram") && (i + 1 < argc)) ramDumpPath = argv[++i];
@@ -731,6 +733,10 @@ int main(int argc, char** argv)
 			std::printf("texture cache: %llu lookups, %llu entries created, %llu evicted (%llu MB), %llu found rewritten (%llu with the same pages)\n", (unsigned long long)CTextureCache::g_gets,
 			            (unsigned long long)CTextureCache::g_creates, (unsigned long long)CTextureCache::g_evictions, (unsigned long long)(CTextureCache::g_evictedBytes >> 20),
 			            (unsigned long long)CTextureCache::g_rewritten, (unsigned long long)CTextureCache::g_rewrittenSame);
+			std::printf("texture cache texels: most held %llu MB, %llu evicted when decoded over the budget\n", (unsigned long long)(CTextureCache::g_texelBytesPeak >> 20),
+			            (unsigned long long)CTextureCache::g_lazyEvictions);
+			std::printf("GL textures: most held %llu MB, %llu evicted over the %u MB budget\n", (unsigned long long)(CGSH_Hardware::g_glTextureBytesPeak >> 20),
+			            (unsigned long long)CGSH_Hardware::g_glTextureBudgetEvictions, CGSH_Hardware::g_glTextureBudgetMb);
 			if(CTextureCache::g_createShapes)
 			{
 				std::vector<std::pair<uint64, uint64>> shapes;

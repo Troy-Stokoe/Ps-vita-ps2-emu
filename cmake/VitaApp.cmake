@@ -47,6 +47,8 @@ target_compile_definitions(vitaps2 PRIVATE VITAPS2_DATA_DIR="${VITAPS2_DATA_DIR}
 # __sce_headroom bytes before aligning the data segment; without it the gap
 # depends on the code size. Costs address space only.
 target_link_options(vitaps2 PRIVATE -Wl,--defsym,__sce_headroom=0x8000)
+# FastNew.cpp sees malloc, free, realloc, calloc and memalign calls (bigalloc.txt: live blocks by caller)
+target_link_options(vitaps2 PRIVATE -Wl,--wrap=malloc,--wrap=free,--wrap=realloc,--wrap=calloc,--wrap=memalign)
 # Build identification shown in the UI, so photos and logs name the build.
 # CI passes -DVITAPS2_COMMIT (git may refuse to run inside the SDK container).
 if(NOT VITAPS2_COMMIT)

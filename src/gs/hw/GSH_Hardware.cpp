@@ -499,6 +499,7 @@ void CGSH_Hardware::ReleaseImpl()
 		Dev().DestroyTexture(texture.second.texture);
 	}
 	m_glTextures.clear();
+	m_glTextureBytes = 0;
 	if(m_fogRamp) Dev().DestroyTexture(m_fogRamp);
 	m_fogRamp = 0;
 	if(m_displayUploadTexture) Dev().DestroyTexture(m_displayUploadTexture);
@@ -3233,6 +3234,9 @@ void CGSH_Hardware::BindTexture()
 		uint64 glStart = NowUs();
 		// New storage, as below
 		Dev().SetTextureImage(CurrentTex(), s.tw, rows, nullptr);
+		m_glTextureBytes += static_cast<uint64>(s.tw) * rows * 4;
+		m_glTextureBytes -= glTexture.bytes;
+		glTexture.bytes = s.tw * rows * 4;
 		for(const auto& rect : pictureRects)
 		{
 			//The first rows of a rectangle are the first bytes of its data
@@ -3273,6 +3277,9 @@ void CGSH_Hardware::BindTexture()
 		// sample the previous contents.
 		uint64 glStart = NowUs();
 		Dev().SetTextureImage(CurrentTex(), regionU.size, regionV.size, texels);
+		m_glTextureBytes += static_cast<uint64>(regionU.size) * regionV.size * 4;
+		m_glTextureBytes -= glTexture.bytes;
+		glTexture.bytes = regionU.size * regionV.size * 4;
 		GetTimes().texGlUs += NowUs() - glStart;
 		GetTimes().partUs[GPU_PART_TEX_GL] += NowUs() - glStart;
 		glTexture.generation = texture->GetGeneration();
@@ -3284,9 +3291,11 @@ void CGSH_Hardware::BindTexture()
 			// sample this one).
 			auto& contentTexture = m_glTextures[{contentKey, regionKey}];
 			if(contentTexture.texture) Dev().DestroyTexture(contentTexture.texture);
+			m_glTextureBytes -= contentTexture.bytes;
 			contentTexture = glTexture;
 			glTexture.texture = 0;
 			glTexture.generation = ~0U;
+			glTexture.bytes = 0;
 			contentTexture.lastUse = ++m_useCounter;
 			BindTex(contentTexture.texture);
 			GLint filter = s.bilinear ? GL_LINEAR : GL_NEAREST;
@@ -3323,6 +3332,7 @@ void CGSH_Hardware::BindTexture()
 			if((it->first.first != 0) && ((m_useCounter - it->second.lastUse > 8192) || !it->second.texture))
 			{
 				Dev().DestroyTexture(it->second.texture);
+				m_glTextureBytes -= it->second.bytes;
 				it = m_glTextures.erase(it);
 			}
 			else
@@ -3331,6 +3341,31 @@ void CGSH_Hardware::BindTexture()
 			}
 		}
 	}
+}
+
+void CGSH_Hardware::EvictGlTexturesOverBudget()
+{
+	g_glTextureBytesPeak = std::max<uint64>(g_glTextureBytesPeak, m_glTextureBytes);
+	uint64 budget = static_cast<uint64>(g_glTextureBudgetMb) << 20;
+	if((budget == 0) || (m_glTextureBytes <= budget)) return;
+	// Least recently used first, down to 3/4 of the budget (so this runs now and then, not each flip)
+	std::vector<std::pair<uint32, std::pair<uint64, uint64>>> order;
+	order.reserve(m_glTextures.size());
+	for(const auto& [key, cached] : m_glTextures)
+		if((key.first != 0) && (cached.bytes != 0)) order.emplace_back(m_useCounter - cached.lastUse, key);
+	std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+	for(const auto& [age, key] : order)
+	{
+		if(m_glTextureBytes <= budget / 4 * 3) break;
+		auto it = m_glTextures.find(key);
+		Dev().DestroyTexture(it->second.texture);
+		m_glTextureBytes -= it->second.bytes;
+		m_glTextures.erase(it);
+		g_glTextureBudgetEvictions++;
+	}
+	// A texture bound before may be gone: the next draw binds again
+	m_unit0Texture = 0;
+	m_stateApplied = false;
 }
 
 namespace
@@ -7175,6 +7210,7 @@ void CGSH_Hardware::FlipImpl(const DISPLAY_INFO& dispInfo)
 	SettleStripCover(); //W1: a strip clear in progress ends here
 	CStageTimer stageTimer(GPU_STAGE_DISPLAY);
 	FlushBatch();
+	EvictGlTexturesOverBudget();
 	m_depthSceneValid = false;
 	WriteFlipDiagnostics(dispInfo);
 	if(!m_targetDumpDirectory.empty()) DumpTargets();
@@ -7304,6 +7340,7 @@ void CGSH_Hardware::DiscardGpuCopies()
 			continue;
 		}
 		Dev().DestroyTexture(it->second.texture);
+		m_glTextureBytes -= it->second.bytes;
 		it = m_glTextures.erase(it);
 	}
 	m_textureCache.MarkAllWritten();

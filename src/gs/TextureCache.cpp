@@ -348,12 +348,7 @@ CTextureCache::CTexture* CTextureCache::Get(const KEY& key)
 	{
 		auto lru = std::min_element(m_textures.begin(), m_textures.end(),
 		                            [](const auto& a, const auto& b) { return a->m_lastUse < b->m_lastUse; });
-		m_textureBytes -= (*lru)->m_texelBytes;
-		g_evictions++;
-		g_evictedBytes += (*lru)->m_texelBytes;
-		m_index.erase((*lru)->m_key);
-		if(m_deferredRelease) m_retired.push_back(std::move(*lru));
-		m_textures.erase(lru);
+		EvictAt(lru);
 	}
 	m_textureBytes += newBytes;
 
@@ -401,6 +396,32 @@ CTextureCache::CTexture* CTextureCache::Get(const KEY& key)
 	m_index[key] = texture.get();
 	m_textures.push_back(std::move(texture));
 	return m_textures.back().get();
+}
+
+void CTextureCache::EvictAt(std::vector<std::unique_ptr<CTexture>>::iterator it)
+{
+	m_textureBytes -= (*it)->m_texelBytes;
+	g_evictions++;
+	g_evictedBytes += (*it)->m_texelBytes;
+	m_index.erase((*it)->m_key);
+	if(m_deferredRelease) m_retired.push_back(std::move(*it));
+	m_textures.erase(it);
+}
+
+void CTextureCache::EvictOverBudget(const CTexture* keep)
+{
+	while(m_textureBytes > MAX_TEXTURE_BYTES)
+	{
+		auto lru = m_textures.end();
+		for(auto it = m_textures.begin(); it != m_textures.end(); ++it)
+		{
+			if((it->get() == keep) || ((*it)->m_texelBytes == 0)) continue;
+			if((lru == m_textures.end()) || ((*it)->m_lastUse < (*lru)->m_lastUse)) lru = it;
+		}
+		if(lru == m_textures.end()) break;
+		g_lazyEvictions++;
+		EvictAt(lru);
+	}
 }
 
 void CTextureCache::SetDeferredRelease(bool deferred)
@@ -683,6 +704,8 @@ void CTextureCache::CTexture::EnsureTexels()
 	m_texels.resize(static_cast<size_t>(m_key.tw) * m_key.th);
 	m_texelBytes = m_texels.size() * 4;
 	m_cache->m_textureBytes += m_texelBytes;
+	if(g_lazyBudget) m_cache->EvictOverBudget(this);
+	g_texelBytesPeak = std::max<uint64>(g_texelBytesPeak, m_cache->m_textureBytes);
 }
 
 void CTextureCache::CTexture::DecodeAll()

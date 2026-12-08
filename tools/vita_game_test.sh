@@ -53,11 +53,11 @@ run() { # run NAME SECONDS settings...
 	vitalab cmd "nosleep on" >/dev/null 2>&1
 	vitalab quit all >/dev/null 2>&1
 	sleep 2
-	for f in perf.csv gsdiag.txt crash.txt eehot.txt iophot.txt syscalls.txt mpeghle.txt eeram.bin iopram.bin; do vitalab rm "$DATA/$f" >/dev/null 2>&1; done
+	for f in perf.csv gsdiag.txt bigalloc.txt crash.txt eehot.txt iophot.txt syscalls.txt mpeghle.txt eeram.bin iopram.bin; do vitalab rm "$DATA/$f" >/dev/null 2>&1; done
 	vitalab put "$dir/autostart.txt" "$DATA/autostart.txt" >/dev/null || { echo "could not send autostart.txt (Vita Lab busy or out of memory?)"; return 1; }
 	vitalab launch VTPS20000 >/dev/null
 	sleep $((secs + 12))
-	for f in perf.csv crash.txt eehot.txt iophot.txt syscalls.txt mpeghle.txt eeram.bin iopram.bin; do vitalab get "$DATA/$f" "$dir/$f" >/dev/null 2>&1; done
+	for f in perf.csv bigalloc.txt crash.txt eehot.txt iophot.txt syscalls.txt mpeghle.txt eeram.bin iopram.bin; do vitalab get "$DATA/$f" "$dir/$f" >/dev/null 2>&1; done
 	if vitalab ls "$DATA/frames" >/dev/null 2>&1; then
 		for f in $(vitalab ls "$DATA/frames" 2>/dev/null | awk '{print $NF}' | grep ppm); do
 			vitalab get "$DATA/frames/$f" "$dir/$f" >/dev/null 2>&1; vitalab rm "$DATA/frames/$f" >/dev/null 2>&1
