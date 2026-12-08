@@ -141,3 +141,43 @@ Latest run of each game (tools/vitalab_compat.sh).
 | TimeSplitters (USA) (v2.00)/TimeSplitters (USA) (v2.00) | - | boots | 31.8 | 58.9 | 0.0 | 5.3 | 0.9 | 0.0 | 2.29 | 2026-11-03 |
 
 <!-- compat-runs-end -->
+
+## Game sweep, December 2026
+
+Seven games, 120 s each on the Vita, before and after patch 0176. The runs were made with `runs/sweep/sweep.sh`, and the
+reports are the profiler's report.md. "VM fps" is the boot phase's emulated rate (the menus
+row where there is one). The first run of a game after a new build compiles everything (30-65 s
+of JIT); a second run compiles almost nothing. So each pair below is cold vs cold or warm vs
+warm. Silent Hill 2, Yakuza and TimeSplitters were cold in the "before" sweep, and the table compares them cold.
+Their warm runs (after) show what the persistent JIT cache alone is worth.
+
+| Game | First picture (s) before / after | VM fps before / after | Shown fps before / after | Notes |
+|---|---|---|---|---|
+| Namco Museum | none / 6.9 | - / 16.7 | 0 / 7.7 | Fixed: memory card check, title, menu and in-game Pac-Man draw (warm) |
+| Shrek 2 | 3.8 / 3.8 | 9.0 / 10.5 | 1.8 / 1.9 | RotateThreadReadyQueue calls 4.2M -> 1.1M (warm) |
+| Silent Hill 2 (cold) | 21.5 / 21.5 | 12.9 / 12.8 | 6.2 / 6.2 | Unchanged. Warm: first picture 12.1 s, movie at 54 s instead of 109 s (9.7 vs 2.1 emulated fps), reaches the inventory screen |
+| Yakuza (cold) | 25.3 / 54.9 | 16.8 / 12.7 | 0 / 0 | No picture on the Vita (the PC shows 873 frames in the same build). The "before" run compiled 37 s, the after run 65 s (its cache was partly warm before). Warm: first picture 6.1 s, 26.2 VM fps |
+| TimeSplitters (cold) | 7.3 / 7.3 | 31.0 / 31.8 (menus) | 30.3 / 31.1 | Unchanged. Warm: first picture 4.5 s, menus 39.8 VM fps |
+| Sonic Riders | 6.2 / 6.3 | 35.0 / 34.9 (menus) | 33.4 / 33.3 | Unchanged (warm) |
+| BMX XXX | 4.3 / 3.7 | 18.2 / 17.5 | 16.3 / 15.7 | Unchanged (warm; GPU bound: UI/GPU 75%) |
+
+What patch 0176 changes:
+
+- **Code overwritten after FlushCache(2).** The Vita has no page protection, so writes over
+  compiled EE code were never seen. Namco Museum's loader flushes, copies the game over 0x100000
+  and jumps there; the Vita ran the loader's old blocks (wrong gp, no picture). The pages that
+  blocks were compiled from are now noted, and an instruction-cache flush drops their blocks.
+  Unchanged code comes back from the block cache without compiling. RE4: 2 flushes in 3000 frames,
+  0.25 ms. Host test of the Vita's path: `--no-write-protect`.
+- **Semaphore groups.** The idle detector now recognises a thread polling up to 4 semaphores in turn,
+  not only one (Namco Museum: 72M -> 0.5M WaitSema/PollSema calls, 150 vs 56 fps on the PC).
+  `sema_group_idle=0` / `--one-sema-idle` turns it off.
+- **Yield loops.** When up to 4 threads hand over to each other with RotateThreadReadyQueue,
+  over 1000 rotations with 100 between interrupts, the slice is counted as idle (Shrek 2: 70.5 vs
+  48.5 fps on the PC, same 1406 frames shown). `yield_idle=0` / `--no-yield-idle` turns it off.
+- RE4 is unchanged (PC: 123.1 vs 121.4 fps; the same syscalls).
+
+Debugging aids: `syscall_trace=N` / `--syscall-trace N` prints the first N kernel calls and
+thread switches. syscalls.txt now has a "code invalidations" line.
+
+Still open: Yakuza draws nothing on the Vita (the "first picture" is a black frame), SH2's movie runs below full speed, and Sonic Riders and TimeSplitters menus run at 35-40 fps.

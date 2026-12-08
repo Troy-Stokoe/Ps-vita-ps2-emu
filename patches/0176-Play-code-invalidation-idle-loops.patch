@@ -1,0 +1,384 @@
+diff --git a/Source/ee/EeExecutor.h b/Source/ee/EeExecutor.h
+--- a/Source/ee/EeExecutor.h
++++ b/Source/ee/EeExecutor.h
+@@ -12,6 +12,7 @@
+ #endif
+ 
+ #include <optional>
++#include <unordered_map>
+ 
+ #include "../GenericMipsExecutor.h"
+ #include "EeBasicBlock.h"
+@@ -46,6 +47,20 @@
+ 	void DiscardCompiledCode();
+ 	void ClearActiveBlocksInRange(uint32, uint32, bool) override;
+ 
++	//Code written over without page protection (the Vita has none; SetMemoryProtected): the
++	//4 KB pages of EE RAM that blocks were compiled from (from 0x100000) are noted, and
++	//InvalidateCodePages, called when the game invalidates the instruction cache
++	//(FlushCache(2)), drops their blocks, as the real cache is emptied: code written after
++	//the flush is run as written (a loader that flushes, then copies a game over itself and
++	//jumps to it, Namco Museum, ran its own old blocks for the game's start-up code).
++	//Blocks come back from m_cachedBlocks while the code is the same (no compiling).
++	void InvalidateCodePages();
++	static bool HasWriteProtection();
++	static inline bool g_writeProtect = true;         //false: no page protection (host tests of the Vita's path)
++	static inline uint32 g_codeInvalidations = 0;     //InvalidateCodePages calls that dropped blocks
++	static inline uint32 g_codeInvalidatedPages = 0;  //pages they dropped
++	static inline uint64 g_codeInvalidateUs = 0;      //time in them
++
+ 	BasicBlockPtr BlockFactory(CMIPS&, uint32, uint32) override;
+ 	void PartitionFunction(uint32) override;
+ 	void PartitionFunctionJit(uint32);
+@@ -131,6 +147,13 @@
+ 	uint8* m_ram = nullptr;
+ 	size_t m_pageSize = 0;
+ 
++	enum
++	{
++		CODE_PAGE_SHIFT = 12,
++	};
++	std::set<uint32> m_codePages; //pages blocks were made from since the last InvalidateCodePages
++	void NoteCodePages(uint32 start, uint32 end);
++
+ 	bool HandleAccessFault(intptr_t);
+ 	void SetMemoryProtected(void*, size_t, bool);
+ 
+diff --git a/Source/ee/EeExecutor.cpp b/Source/ee/EeExecutor.cpp
+--- a/Source/ee/EeExecutor.cpp
++++ b/Source/ee/EeExecutor.cpp
+@@ -1,3 +1,4 @@
++#include <chrono>
+ #include <unordered_set>
+ #include <unordered_map>
+ #include "EeExecutor.h"
+@@ -136,6 +137,7 @@
+ 	m_cachedBlocks.clear();
+ 	m_tier2Ranges.clear();
+ 	m_tier2Links.clear();
++	m_codePages.clear();
+ 	CGenericMipsExecutor::Reset();
+ }
+ 
+@@ -146,6 +148,7 @@
+ 	m_tier2Ranges.clear();
+ 	m_tier2Failed.clear();
+ 	m_tier2Links.clear();
++	m_codePages.clear();
+ 	m_blockFpRoundingModes.clear();
+ 	m_idleLoopBlocks.clear();
+ 	CGenericMipsExecutor::Reset();
+@@ -500,6 +503,7 @@
+ 		if(start >= 0x100000 && start < PS2::EE_RAM_SIZE)
+ 		{
+ 			SetMemoryProtected(m_ram + start, blockSize, true);
++			NoteCodePages(start, end);
+ 		}
+ 		auto region = std::make_shared<CEeRegionBlock>(context, m_pendingRegion, m_blockCategory);
+ 		region->Compile(); //not in the JIT caches: compiled each run
+@@ -514,6 +518,7 @@
+ 	if(start >= 0x100000 && start < PS2::EE_RAM_SIZE)
+ 	{
+ 		SetMemoryProtected(m_ram + start, blockSize, true);
++		NoteCodePages(start, end);
+ 	}
+ 
+ 	auto blockMemory = reinterpret_cast<uint32*>(alloca(blockSize));
+@@ -611,11 +616,43 @@
+ 	return false;
+ }
+ 
+-void CEeExecutor::SetMemoryProtected(void* addr, size_t size, bool protect)
++bool CEeExecutor::HasWriteProtection()
+ {
+-#ifdef DISABLE_PROTECTION
+-	return;
++#if defined(DISABLE_PROTECTION) || defined(__EMSCRIPTEN__) || !(defined(_WIN32) || defined(__unix__) || defined(__ANDROID__) || defined(__APPLE__))
++	return false;
++#else
++	return g_writeProtect;
+ #endif
++}
++
++void CEeExecutor::NoteCodePages(uint32 start, uint32 end)
++{
++	if(HasWriteProtection() || (start < 0x100000) || (end >= PS2::EE_RAM_SIZE)) return;
++	for(uint32 page = start >> CODE_PAGE_SHIFT; page <= (end >> CODE_PAGE_SHIFT); page++) m_codePages.insert(page);
++}
++
++void CEeExecutor::InvalidateCodePages()
++{
++	if(HasWriteProtection() || m_codePages.empty()) return;
++	auto begin = std::chrono::steady_clock::now();
++	g_codeInvalidations++;
++	g_codeInvalidatedPages += static_cast<uint32>(m_codePages.size());
++	//Runs of consecutive pages cleared at once (blocks made again note their pages again)
++	std::vector<std::pair<uint32, uint32>> runs;
++	for(uint32 page : m_codePages)
++	{
++		if(!runs.empty() && (runs.back().second == page)) runs.back().second = page + 1;
++		else runs.emplace_back(page, page + 1);
++	}
++	m_codePages.clear();
++	//(called between blocks: kernel calls run outside compiled code)
++	for(const auto& run : runs) ClearActiveBlocksInRange(run.first << CODE_PAGE_SHIFT, run.second << CODE_PAGE_SHIFT, false);
++	g_codeInvalidateUs += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count();
++}
++
++void CEeExecutor::SetMemoryProtected(void* addr, size_t size, bool protect)
++{
++	if(!HasWriteProtection()) return;
+ 
+ #if defined(_WIN32)
+ 	DWORD oldProtect = 0;
+diff --git a/Source/ee/PS2OS.h b/Source/ee/PS2OS.h
+--- a/Source/ee/PS2OS.h
++++ b/Source/ee/PS2OS.h
+@@ -73,6 +73,9 @@
+ 	};
+ 	//Profiling: kernel calls by number.
+ 	static inline uint32 g_syscallCounts[128] = {};
++	//Debugging: the first g_syscallTrace kernel calls printed to stderr in order (number,
++	//a0-a2, the caller's pc), to compare two runs of a game call by call (0: off)
++	static inline uint32 g_syscallTrace = 0;
+ 	//With g_syscallTiming: microseconds spent in HandleSyscall and calls, by number
+ 	//(0-127), then 128 reschedule, 129 exit interrupt, 130 libmc2, 131 dispatch
+ 	//unlock, 132-147 HLE calls 0xA00-0xA0F, 148 other; 149 thread switches
+diff --git a/Source/ee/PS2OS.cpp b/Source/ee/PS2OS.cpp
+--- a/Source/ee/PS2OS.cpp
++++ b/Source/ee/PS2OS.cpp
+@@ -1,5 +1,6 @@
+ #include <chrono>
+ #include <cstring>
++#include <cstdio>
+ #include <stddef.h>
+ #include <stdlib.h>
+ #include <exception>
+@@ -1288,6 +1289,7 @@
+ 		}
+ 	}
+ 
++	if(g_syscallTrace != 0) std::fprintf(stderr, "thread switch %u to %u pc %08X\n", static_cast<uint32>(m_currentThreadId), id, m_ee.m_State.nPC);
+ 	m_currentThreadId = id;
+ 	m_idleEvaluator.NotifyEvent(Ee::CIdleEvaluator::EVENT_CHANGETHREAD, id);
+ 
+@@ -3115,7 +3117,13 @@
+ //64
+ void CPS2OS::sc_FlushCache()
+ {
+-	FRAMEWORK_MAYBE_UNUSED uint32 operationType = m_ee.m_State.nGPR[SC_PARAM0].nV[0];
++	uint32 operationType = m_ee.m_State.nGPR[SC_PARAM0].nV[0];
++	//2: instruction cache invalidated: without page protection, the compiled blocks go
++	//(CEeExecutor::InvalidateCodePages; code written after this runs as written)
++	if(operationType == 2)
++	{
++		static_cast<CEeExecutor*>(m_ee.m_executor.get())->InvalidateCodePages();
++	}
+ }
+ 
+ //70
+@@ -3498,6 +3506,13 @@
+ 			func = 0 - func;
+ 		}
+ 		g_syscallCounts[func & 0x7F]++;
++		if(g_syscallTrace != 0)
++		{
++			g_syscallTrace--;
++			std::fprintf(stderr, "syscall %02X a0 %08X a1 %08X a2 %08X pc %08X ra %08X thread %u%s\n", func,
++			             m_ee.m_State.nGPR[SC_PARAM0].nV[0], m_ee.m_State.nGPR[SC_PARAM1].nV[0], m_ee.m_State.nGPR[SC_PARAM2].nV[0],
++			             m_ee.m_State.nPC, m_ee.m_State.nGPR[CMIPS::RA].nV[0], static_cast<uint32>(m_currentThreadId), (GetCustomSyscallTable()[func] != 0) ? " custom" : "");
++		}
+ 		//Save for custom handler
+ 		m_ee.m_State.nGPR[3].nV[0] = func;
+ 
+diff --git a/Source/ee/Ee_IdleEvaluator.h b/Source/ee/Ee_IdleEvaluator.h
+--- a/Source/ee/Ee_IdleEvaluator.h
++++ b/Source/ee/Ee_IdleEvaluator.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "Types.h"
++#include <array>
+ 
+ namespace Ee
+ {
+@@ -21,6 +22,14 @@
+ 
+ 		void NotifyEvent(EVENT, uint32, uint32 = 0);
+ 
++		//The semaphore strategy also counts loops that wait and signal up to 4 semaphores in turn
++		//(locks taken inside each other, polled; on)
++		static inline bool g_semaphoreGroups = true;
++		//Yield loops: up to 4 threads calling RotateThreadReadyQueue in turn, whichever runs next
++		//(Shrek 2: two threads, one at times alone, 35000 calls a frame with a timer interrupt
++		//every 350 of them, which kept the other strategies' counts from their limits; on)
++		static inline bool g_yieldLoops = true;
++
+ 	private:
+ 		//For Shadow of the Colossus
+ 		struct STRATEGY_SEMACHECKER
+@@ -29,6 +38,7 @@
+ 			void NotifyEvent(EVENT, uint32, uint32);
+ 
+ 			int32 m_lastWaitSema = -1;
++			std::array<int32, 3> m_otherSemas = {-1, -1, -1}; //the ones before (g_semaphoreGroups)
+ 			uint32 m_lastSemaWaitCounter = 0;
+ 			bool m_isIdle = false;
+ 		} m_semaChecker;
+@@ -55,5 +65,21 @@
+ 			uint32 m_bounceCount = 0;
+ 			bool m_isIdle = false;
+ 		} m_threadRotateBounce;
++
++		//g_yieldLoops: idle once the same few threads made 1000 rotations in a row, 100 of
++		//them since the last interrupt (dense: a thread that yields between pieces of work
++		//does not), while one of them runs
++		struct STRATEGY_YIELDLOOP
++		{
++			void Reset();
++			void NotifyEvent(EVENT, uint32, uint32);
++			bool IsMember(uint32) const;
++
++			std::array<uint32, 4> m_threads = {~0U, ~0U, ~0U, ~0U};
++			uint32 m_nextSlot = 0;
++			uint32 m_count = 0;       //rotations by the members in a row
++			uint32 m_periodCount = 0; //of them since the last interrupt
++			bool m_isIdle = false;
++		} m_yieldLoop;
+ 	};
+ }
+diff --git a/Source/ee/Ee_IdleEvaluator.cpp b/Source/ee/Ee_IdleEvaluator.cpp
+--- a/Source/ee/Ee_IdleEvaluator.cpp
++++ b/Source/ee/Ee_IdleEvaluator.cpp
+@@ -7,13 +7,15 @@
+ 	m_semaChecker.Reset();
+ 	m_selfThreadRotate.Reset();
+ 	m_threadRotateBounce.Reset();
++	m_yieldLoop.Reset();
+ }
+ 
+ bool CIdleEvaluator::IsIdle() const
+ {
+ 	return m_semaChecker.m_isIdle ||
+ 	       m_selfThreadRotate.m_isIdle ||
+-	       m_threadRotateBounce.m_isIdle;
++	       m_threadRotateBounce.m_isIdle ||
++	       m_yieldLoop.m_isIdle;
+ }
+ 
+ void CIdleEvaluator::NotifyEvent(EVENT eventType, uint32 arg0, uint32 arg1)
+@@ -21,11 +23,13 @@
+ 	m_semaChecker.NotifyEvent(eventType, arg0, arg1);
+ 	m_selfThreadRotate.NotifyEvent(eventType, arg0, arg1);
+ 	m_threadRotateBounce.NotifyEvent(eventType, arg0, arg1);
++	m_yieldLoop.NotifyEvent(eventType, arg0, arg1);
+ }
+ 
+ void CIdleEvaluator::STRATEGY_SEMACHECKER::Reset()
+ {
+ 	m_lastWaitSema = -1;
++	m_otherSemas.fill(-1);
+ 	m_lastSemaWaitCounter = 0;
+ 	m_isIdle = false;
+ }
+@@ -36,7 +40,16 @@
+ 	{
+ 	case EVENT_WAITSEMA:
+ 	case EVENT_SIGNALSEMA:
+-		if(m_lastWaitSema == arg0)
++	{
++		//One semaphore, or (g_semaphoreGroups) a few in turn: locks taken inside each
++		//other around a polled state (Namco Museum: 3, 72 million calls in 30 s)
++		int32 id = static_cast<int32>(arg0);
++		bool known = (m_lastWaitSema == id);
++		if(g_semaphoreGroups)
++		{
++			for(int32 other : m_otherSemas) known |= (other == id);
++		}
++		if(known)
+ 		{
+ 			m_lastSemaWaitCounter++;
+ 			if(m_lastSemaWaitCounter >= 100)
+@@ -48,13 +61,26 @@
+ 		{
+ 			m_lastSemaWaitCounter = 0;
+ 			m_isIdle = false;
++			//The oldest one makes room
++			for(std::size_t i = m_otherSemas.size() - 1; i > 0; i--) m_otherSemas[i] = m_otherSemas[i - 1];
++			m_otherSemas[0] = m_lastWaitSema;
+ 		}
+-		m_lastWaitSema = arg0;
+-		break;
++		if(known && (m_lastWaitSema != id))
++		{
++			//(the group stays the same: the last one and the others swap places)
++			for(auto& other : m_otherSemas)
++			{
++				if(other == id) other = m_lastWaitSema;
++			}
++		}
++		m_lastWaitSema = id;
++	}
++	break;
+ 	case EVENT_INTERRUPT:
+ 	case EVENT_CHANGETHREAD:
+ 		m_lastSemaWaitCounter = 0;
+ 		m_lastWaitSema = -1;
++		m_otherSemas.fill(-1);
+ 		m_isIdle = false;
+ 		break;
+ 	default:
+@@ -148,3 +174,53 @@
+ 	}
+ 	m_isIdle = (m_bounceCount > 1000);
+ }
++
++void CIdleEvaluator::STRATEGY_YIELDLOOP::Reset()
++{
++	m_threads.fill(~0U);
++	m_nextSlot = 0;
++	m_count = 0;
++	m_periodCount = 0;
++	m_isIdle = false;
++}
++
++bool CIdleEvaluator::STRATEGY_YIELDLOOP::IsMember(uint32 threadId) const
++{
++	for(uint32 member : m_threads)
++	{
++		if(member == threadId) return true;
++	}
++	return false;
++}
++
++void CIdleEvaluator::STRATEGY_YIELDLOOP::NotifyEvent(EVENT eventType, uint32 arg0, uint32 arg1)
++{
++	if(!g_yieldLoops) return;
++	switch(eventType)
++	{
++	case EVENT_ROTATETHREADREADYQUEUE:
++		//arg0: the thread that rotated, arg1: the one running after it
++		if(!IsMember(arg0))
++		{
++			//A new member: the count starts again (the oldest one makes room)
++			m_threads[m_nextSlot] = arg0;
++			m_nextSlot = (m_nextSlot + 1) % m_threads.size();
++			m_count = 0;
++			m_periodCount = 0;
++		}
++		m_count++;
++		m_periodCount++;
++		m_isIdle = (m_count >= 1000) && (m_periodCount >= 100) && IsMember(arg1);
++		break;
++	case EVENT_CHANGETHREAD:
++		//Another thread's turn: it is not idle (the members may go on after it)
++		if(!IsMember(arg0)) m_isIdle = false;
++		break;
++	case EVENT_INTERRUPT:
++		m_periodCount = 0;
++		m_isIdle = false;
++		break;
++	default:
++		break;
++	}
++}

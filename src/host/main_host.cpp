@@ -30,6 +30,7 @@
 #include "ee/Dmac_Channel.h"
 #include "ee/COP_VU.h"
 #include "ee/EeExecutor.h"
+#include "ee/PS2OS.h"
 #include "ee/Tier2.h"
 #include "ee/VuBasicBlock.h"
 #include "ee/VUShared.h"
@@ -437,6 +438,10 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--vif-ref-check")) CVpu::g_refCheck = true; //test: would VIF1 zero copy without the hold read changed data?
 		else if(!std::strcmp(argv[i], "--vif-worker-spin-us") && (i + 1 < argc)) CVpu::g_slowWorkerUs = std::atoi(argv[++i]); //test: a slow VU1 worker
 		else if(!std::strcmp(argv[i], "--native-int")) CPS2OS::g_nativeIntDispatch = true; //EE interrupt dispatch in C++ instead of BIOS code
+		else if(!std::strcmp(argv[i], "--syscall-trace") && (i + 1 < argc)) CPS2OS::g_syscallTrace = std::atoi(argv[++i]); //the first N EE kernel calls to stderr
+		else if(!std::strcmp(argv[i], "--no-write-protect")) CEeExecutor::g_writeProtect = false; //EE code pages without page protection, as on the Vita (CEeExecutor::InvalidateCodePages)
+		else if(!std::strcmp(argv[i], "--one-sema-idle")) Ee::CIdleEvaluator::g_semaphoreGroups = false; //idle loops of one semaphore only (Ee::CIdleEvaluator::g_semaphoreGroups)
+		else if(!std::strcmp(argv[i], "--no-yield-idle")) Ee::CIdleEvaluator::g_yieldLoops = false; //no idle detection of yield loops (Ee::CIdleEvaluator::g_yieldLoops)
 		else if(!std::strcmp(argv[i], "--no-branch-flag-exits")) CBasicBlock::EnableBranchFlagExits(false); //blocks ending in a conditional branch exit through nDelayedJumpAddr (the old exits)
 		else if(!std::strcmp(argv[i], "--vu-split")) CVpu::g_splitPrograms = true; //VU1 programs on their own thread, VIF1 going on meanwhile
 		else if(!std::strcmp(argv[i], "--direct-ring-ref")) CVpu::g_directRingRef = true; //threaded VU1: DIRECT packets stay in the VIF1 ring (no copy; the default)
@@ -829,6 +834,15 @@ int main(int argc, char** argv)
 		uint64_t vmFrames = session.GetVmFrameCount();
 		std::printf("vm frames: %llu, presented frames: %llu, %.2fs (%.1f fps)\n",
 		            (unsigned long long)vmFrames, (unsigned long long)presented, seconds, vmFrames / seconds);
+		{
+			//(the Vita's syscalls.txt: EE system calls by number, decimal)
+			std::printf("syscalls:");
+			for(uint32_t i = 0; i < 0x80; i++)
+				if(CPS2OS::g_syscallCounts[i] != 0) std::printf(" %u:%u", i, CPS2OS::g_syscallCounts[i]);
+			std::printf("\n");
+			std::printf("code invalidations: %u, %u pages, %llu us\n", CEeExecutor::g_codeInvalidations, CEeExecutor::g_codeInvalidatedPages,
+			            static_cast<unsigned long long>(CEeExecutor::g_codeInvalidateUs));
+		}
 #ifdef VITAPS2_HAS_GL
 		if(hardware)
 			std::printf("game frames (GPU renderer): %u, primitives drawn: %u\n", CGSH_Hardware::g_gameFrames,

@@ -675,6 +675,9 @@ namespace
 		else if(key == "vif_publish_batch") CVpu::g_publishBatch = std::max<uint32>(1, static_cast<uint32>(value)); //VIF1 ring records published to the worker in batches (1: each)
 		else if(key == "spu_irq_edge") Iop::CSubSystem::g_spuIrqEdge = value != 0;
 		else if(key == "native_int") CPS2OS::g_nativeIntDispatch = value != 0; //EE interrupt dispatch in C++ instead of BIOS code
+		else if(key == "syscall_trace") CPS2OS::g_syscallTrace = static_cast<uint32>(value); //the first N EE kernel calls in log.txt (CPS2OS::g_syscallTrace)
+		else if(key == "sema_group_idle") Ee::CIdleEvaluator::g_semaphoreGroups = value != 0; //idle loops of up to 4 semaphores in turn too (on)
+		else if(key == "yield_idle") Ee::CIdleEvaluator::g_yieldLoops = value != 0; //idle detection of yield loops (RotateThreadReadyQueue; on)
 		else if(key == "split_cold") Jitter::CCodeGen_AArch32::SetSplitCold(value != 0); //hot/cold split: code after a block's last chained exit (out-of-cycles path, epilog, slow paths) goes to the top of the JIT pool (ARM code only)
 		else if(key == "thumb") Jitter::CCodeGen_AArch32::SetThumb(value != 0); //JIT code in Thumb-2 (CCodeGen_AArch32::SetThumb)
 		else if(key == "branch_flag_exits") CBasicBlock::EnableBranchFlagExits(value != 0); //blocks ending in a conditional branch exit on a 0/1 flag (CBasicBlock::EnableBranchFlagExits)
@@ -2029,6 +2032,7 @@ namespace
 									if(CPS2OS::g_syscallTimedCalls[i] != 0)
 										std::fprintf(calls, "time %u %u %llu\n", i, CPS2OS::g_syscallTimedCalls[i], static_cast<unsigned long long>(CPS2OS::g_syscallTimeUs[i]));
 								}
+								std::fprintf(calls, "code invalidations %u pages %u us %llu\n", CEeExecutor::g_codeInvalidations, CEeExecutor::g_codeInvalidatedPages, static_cast<unsigned long long>(CEeExecutor::g_codeInvalidateUs));
 								std::fclose(calls);
 							}
 							if(FILE* calls = std::fopen(VITAPS2_DATA_DIR "/iopcalls.txt", "w"))
