@@ -30,6 +30,7 @@
 #include "ee/Dmac_Channel.h"
 #include "ee/COP_VU.h"
 #include "ee/EeExecutor.h"
+#include "ee/EeBasicBlock.h"
 #include "ee/PS2OS.h"
 #include "ee/Tier2.h"
 #include "ee/VuBasicBlock.h"
@@ -442,6 +443,7 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--no-write-protect")) CEeExecutor::g_writeProtect = false; //EE code pages without page protection, as on the Vita (CEeExecutor::InvalidateCodePages)
 		else if(!std::strcmp(argv[i], "--one-sema-idle")) Ee::CIdleEvaluator::g_semaphoreGroups = false; //idle loops of one semaphore only (Ee::CIdleEvaluator::g_semaphoreGroups)
 		else if(!std::strcmp(argv[i], "--no-yield-idle")) Ee::CIdleEvaluator::g_yieldLoops = false; //no idle detection of yield loops (Ee::CIdleEvaluator::g_yieldLoops)
+		else if(!std::strcmp(argv[i], "--no-pollsema-idle")) Ee::CIdleEvaluator::g_pollSemaLoops = false; //no idle detection of PollSema loops
 		else if(!std::strcmp(argv[i], "--no-branch-flag-exits")) CBasicBlock::EnableBranchFlagExits(false); //blocks ending in a conditional branch exit through nDelayedJumpAddr (the old exits)
 		else if(!std::strcmp(argv[i], "--vu-split")) CVpu::g_splitPrograms = true; //VU1 programs on their own thread, VIF1 going on meanwhile
 		else if(!std::strcmp(argv[i], "--direct-ring-ref")) CVpu::g_directRingRef = true; //threaded VU1: DIRECT packets stay in the VIF1 ring (no copy; the default)
@@ -454,6 +456,8 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--vu1-async")) CVpu::g_asyncVif1 = true;               //VIF1 work on the VU1 thread (with --mtvu; the default)
 		else if(!std::strcmp(argv[i], "--no-vu1-async")) CVpu::g_asyncVif1 = false;
 		else if(!std::strcmp(argv[i], "--no-vu1-async-while-running")) CVpu::g_asyncWhileRunning = false; //queued VIF1 data waits for a running program to end
+		else if(!std::strcmp(argv[i], "--no-path3-past-stall")) CVpu::g_path3PastStall = false; //GIF DMA data queued behind a stalled VIF1 packet waits for it
+		else if(!std::strcmp(argv[i], "--no-poll-loop-idle")) CEeBasicBlock::g_pollLoopIdle = false; //polling loops over several blocks (timeouts) are not idle
 		else if(!std::strcmp(argv[i], "--vu1-async-no-p3sync")) CVpu::g_asyncPath3Sync = false; //PATH3 does not wait for queued VIF1 work
 		else if(!std::strcmp(argv[i], "--vu1-async-no-p3queue")) CVpu::g_asyncPath3Queue = false; //PATH3 waits for queued VIF1 work instead of queueing after it
 #ifdef VITAPS2_HAS_GL
@@ -868,6 +872,9 @@ int main(int argc, char** argv)
 		}
 		if(CGSH_Hardware::g_re4SkipDof) std::printf("draws skipped (re4_skip_dof): %llu\n", (unsigned long long)CGSH_Hardware::g_skippedDraws);
 #endif
+			std::printf("EE slices: %llu, %llu idle; polling loops compiled as idle: %u\n", (unsigned long long)CPS2VM::g_eeSlices, (unsigned long long)CPS2VM::g_eeIdleSlices, CEeBasicBlock::g_pollLoopBlocks);
+			std::printf("VIF0/VIF1 i-bits %llu/%llu, interrupts %llu/%llu, STC writes %llu/%llu\n", (unsigned long long)CVif::g_intBits[0], (unsigned long long)CVif::g_intBits[1], (unsigned long long)CVif::g_intRaised[0],
+			            (unsigned long long)CVif::g_intRaised[1], (unsigned long long)CVif::g_stcWrites[0], (unsigned long long)CVif::g_stcWrites[1]);
 		if(CVpu::g_asyncVif1)
 		{
 			auto& a = CVpu::g_asyncStats;
@@ -888,6 +895,9 @@ int main(int argc, char** argv)
 			std::printf("DIRECT ring refs: %llu kicks, %.1f MB, %llu with the hold table full; ring waits on holds %llu, to overflow %llu (in a relay %llu, GS %llu), detached %llu\n",
 			            (unsigned long long)CVpu::g_ringRefKicks, CVpu::g_ringRefBytes / 1048576.0, (unsigned long long)CVpu::g_ringRefFull, (unsigned long long)CVpu::g_ringRefWaits, (unsigned long long)CVpu::g_ringRefOverflows, (unsigned long long)CVpu::g_ringRefOverflowsInRelay, (unsigned long long)CVpu::g_ringRefOverflowsGs, (unsigned long long)CVpu::g_ringRefDetached);
 			std::printf("idle VU1 waits: %llu of %llu idle checks, %llu ms\n", (unsigned long long)CVpu::g_idleWaits, (unsigned long long)CVpu::g_idleChecks, (unsigned long long)(CVpu::g_idleWaitUs / 1000));
+			std::printf("GIF DMA records past a stalled VIF1: %llu\n", (unsigned long long)CVpu::g_asyncStats.path3PastStall.load());
+			std::printf("PATH3 idle waits (delivered / VIF1 stalled / all with the EE): %llu/%llu/%llu, %llu/%llu/%llu ms\n", (unsigned long long)CVpu::g_path3WaitExits[0], (unsigned long long)CVpu::g_path3WaitExits[1],
+			            (unsigned long long)CVpu::g_path3WaitExits[2], (unsigned long long)(CVpu::g_path3WaitExitUs[0] / 1000), (unsigned long long)(CVpu::g_path3WaitExitUs[1] / 1000), (unsigned long long)(CVpu::g_path3WaitExitUs[2] / 1000));
 			std::printf("DBF scan: predicted %llu, verified %llu, mismatches %llu (last %08X vs %08X), unsafe %llu, resyncs %llu, lost %llu; DMA end holds %llu, end waits %llu, hold waits %llu, stall releases %llu, zero copy %llu bytes\n",
 			            (unsigned long long)CVif::g_dbfPredicted, (unsigned long long)CVif::g_dbfVerified, (unsigned long long)CVif::g_dbfMismatches, CVif::g_dbfLastMismatch[0], CVif::g_dbfLastMismatch[1],
 			            (unsigned long long)CVif::g_dbfUnsafe, (unsigned long long)CVif::g_scanResyncs, (unsigned long long)CVif::g_scanLost,

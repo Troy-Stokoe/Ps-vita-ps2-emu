@@ -62,6 +62,7 @@
 #include "xxhash.h"
 #include "EmuSession.h"
 #include "ee/EeExecutor.h"
+#include "ee/EeBasicBlock.h"
 #include "EmuProfile.h"
 #include "iop/Iop_SubSystem.h"
 #include "MpegHle.h"
@@ -678,6 +679,7 @@ namespace
 		else if(key == "syscall_trace") CPS2OS::g_syscallTrace = static_cast<uint32>(value); //the first N EE kernel calls in log.txt (CPS2OS::g_syscallTrace)
 		else if(key == "sema_group_idle") Ee::CIdleEvaluator::g_semaphoreGroups = value != 0; //idle loops of up to 4 semaphores in turn too (on)
 		else if(key == "yield_idle") Ee::CIdleEvaluator::g_yieldLoops = value != 0; //idle detection of yield loops (RotateThreadReadyQueue; on)
+		else if(key == "pollsema_idle") Ee::CIdleEvaluator::g_pollSemaLoops = value != 0; //idle detection of PollSema loops (on)
 		else if(key == "split_cold") Jitter::CCodeGen_AArch32::SetSplitCold(value != 0); //hot/cold split: code after a block's last chained exit (out-of-cycles path, epilog, slow paths) goes to the top of the JIT pool (ARM code only)
 		else if(key == "thumb") Jitter::CCodeGen_AArch32::SetThumb(value != 0); //JIT code in Thumb-2 (CCodeGen_AArch32::SetThumb)
 		else if(key == "branch_flag_exits") CBasicBlock::EnableBranchFlagExits(value != 0); //blocks ending in a conditional branch exit on a 0/1 flag (CBasicBlock::EnableBranchFlagExits)
@@ -800,6 +802,8 @@ namespace
 		else if(key == "vurec") g_vurecMode = static_cast<int>(value); //VU1 recompiler: 1 run, 2 verify against the JIT (off)
 		else if(key == "vu_short_minmax") VUShared::g_shortComparable = value != 0; //MINI/MAX compare keys with one constant (same results; on since 28 Nov: SH2 VU1 366 to 351 ms)
 		else if(key == "vu1_async_while_running") CVpu::g_asyncWhileRunning = value != 0; //the worker takes queued VIF1 data between a long program's slices (on)
+		else if(key == "path3_past_stall") CVpu::g_path3PastStall = value != 0; //GIF DMA data queued behind a stalled VIF1 packet goes to the GIF (on)
+		else if(key == "poll_loop_idle") CEeBasicBlock::g_pollLoopIdle = value != 0; //polling loops over several blocks (a timeout counter allowed) are idle (on)
 		else if(key == "vu1_async_path3_sync") CVpu::g_asyncPath3Sync = value != 0; //PATH3 waits for queued VIF1 work (on)
 		else if(key == "vu1_async_path3_queue") CVpu::g_asyncPath3Queue = value != 0; //PATH3 data queued after VIF1 work instead of waiting for it (on)
 		else if(key == "re4_vu1_hle") Re4Vu1Hle::Enable(value != 0); //RE4: world vertex program without VU1
@@ -2144,6 +2148,9 @@ namespace
 								std::fprintf(syncFile, "DIRECT ring refs %llu kicks, %.1f MB, %llu table full; ring waits on holds %llu, to overflow %llu (in a relay %llu, GS %llu), detached %llu\n",
 								             (unsigned long long)CVpu::g_ringRefKicks, CVpu::g_ringRefBytes / 1048576.0, (unsigned long long)CVpu::g_ringRefFull, (unsigned long long)CVpu::g_ringRefWaits, (unsigned long long)CVpu::g_ringRefOverflows, (unsigned long long)CVpu::g_ringRefOverflowsInRelay, (unsigned long long)CVpu::g_ringRefOverflowsGs, (unsigned long long)CVpu::g_ringRefDetached);
 								std::fprintf(syncFile, "idle VU1 waits %llu of %llu idle checks, %llu ms\n", (unsigned long long)CVpu::g_idleWaits, (unsigned long long)CVpu::g_idleChecks, (unsigned long long)(CVpu::g_idleWaitUs / 1000));
+								std::fprintf(syncFile, "GIF DMA records past a stalled VIF1 %llu\n", static_cast<unsigned long long>(CVpu::g_asyncStats.path3PastStall.load()));
+								std::fprintf(syncFile, "PATH3 idle waits (delivered / VIF1 stalled / all with the EE) %llu/%llu/%llu, %llu/%llu/%llu ms\n", (unsigned long long)CVpu::g_path3WaitExits[0], (unsigned long long)CVpu::g_path3WaitExits[1],
+								             (unsigned long long)CVpu::g_path3WaitExits[2], (unsigned long long)(CVpu::g_path3WaitExitUs[0] / 1000), (unsigned long long)(CVpu::g_path3WaitExitUs[1] / 1000), (unsigned long long)(CVpu::g_path3WaitExitUs[2] / 1000));
 								std::fprintf(syncFile, "quiet waits %llu (%llu ms)\n", static_cast<unsigned long long>(CVpu::g_asyncStats.quietWaits.load()), static_cast<unsigned long long>(CVpu::g_asyncStats.quietWaitUs.load() / 1000));
 								std::fprintf(syncFile, "DBF scan: predicted %llu, verified %llu, mismatches %llu (last %08X vs %08X), unsafe %llu, resyncs %llu, lost %llu; DMA end holds %llu, end waits %llu, hold waits %llu, stall releases %llu, zero copy %llu bytes\n",
 								             (unsigned long long)CVif::g_dbfPredicted, (unsigned long long)CVif::g_dbfVerified, (unsigned long long)CVif::g_dbfMismatches, CVif::g_dbfLastMismatch[0], CVif::g_dbfLastMismatch[1],

@@ -181,3 +181,29 @@ Debugging aids: `syscall_trace=N` / `--syscall-trace N` prints the first N kerne
 thread switches. syscalls.txt now has a "code invalidations" line.
 
 Still open: Yakuza draws nothing on the Vita (the "first picture" is a black frame), SH2's movie runs below full speed, and Sonic Riders and TimeSplitters menus run at 35-40 fps.
+
+### Patch 0177: GIF DMA past a stalled VIF1, PollSema loops, timeout polling loops
+
+- **GIF DMA past a stalled VIF1 packet.** With asynchronous VIF1 (the Vita default, `--mtvu` on the
+  PC), GIF DMA (PATH3) transfers are queued in the VIF1 ring behind the VIF1 data sent before them.
+  When a VIF1 packet stopped on an interrupt (i-bit), the GIF DMA data behind it never reached the
+  GIF. On the hardware the GIF DMA channel runs while VIF1 is stopped, and games wait for it:
+  Yakuza's VIF1 handler resumes VIF1 (FBRST.STC) only after the GIF DMA end handler has moved a
+  counter (black screen), and Sonic Riders froze on the SEGA / Sonic Team logo (the Vita then died
+  with an undefined-instruction abort). The worker now hands GIF DMA records queued behind a
+  stalled packet (ring and overflow queue) to the GIF, in their own order; MSKPATH3 still holds them.
+  PC, `--mtvu`, 1800 frames: Yakuza 0 -> 872 shown (873 with synchronous VIF1), Sonic Riders
+  421 -> 1781 shown; RE4, BMX XXX and Shrek 2 unchanged (no record passes). `path3_past_stall=0` /
+  `--no-path3-past-stall` turns it off.
+- **PollSema loops.** A thread polling the same semaphore from the same call site 100 times in a
+  row, with no interrupt, thread switch, signal or wait in between, is idle. Sonic Riders' menus:
+  PollSema calls 12.6M -> 0.31M over 45 s on the Vita, menus median 20 -> 30 VM fps (27 average,
+  same screens: memory card check, title, main menu). `pollsema_idle=0` / `--no-pollsema-idle`.
+- **Polling loops over several blocks with a timeout counter** (sceGsSyncPath's waits on the GIF
+  and VIF1 DMA channels) are compiled as idle like the one-block idle loop. Only loops that read
+  memory, store nothing, leave on what they read and compare any counter with a bound qualify.
+  `poll_loop_idle=0` / `--no-poll-loop-idle`. No change measured on the PC (RE4, Shrek 2, Sonic).
+- **WaitPath3Delivered** (each idle EE slice) answers without reading the clock when VIF1 is
+  stalled or nothing is outstanding; the clock costs several microseconds a read on the Vita.
+
+Sonic Riders now reaches its main menu on the Vita; Yakuza is still to be measured there.

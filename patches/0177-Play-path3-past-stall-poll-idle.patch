@@ -1,0 +1,683 @@
+diff --git a/Source/ee/Vpu.h b/Source/ee/Vpu.h
+--- a/Source/ee/Vpu.h
++++ b/Source/ee/Vpu.h
+@@ -33,6 +33,7 @@
+ 	std::atomic<uint64> path3Syncs = 0;
+ 	std::atomic<uint64> path3Queued = 0; //GIF DMA transfers queued (vu1_async_path3_queue)
+ 	std::atomic<uint64> path3Passes = 0; //kicks let past PATH3 data waiting on MSKPATH3
++	std::atomic<uint64> path3PastStall = 0; //GIF DMA records sent to the GIF past a stalled VIF1 packet
+ 	std::atomic<uint64> signalHolds = 0;  //kick delivery stopped by a GS SIGNAL not yet acknowledged
+ 	std::atomic<uint64> path3InFlightUs = 0; //GIF DMA transfers queued: time until the GIF had them
+ 	std::atomic<uint64> kickBacklogMax = 0;
+@@ -153,6 +154,7 @@
+ 	static inline bool g_asyncVif1 = true;
+ 	//Asynchronous VIF1: the worker takes queued VIF1 data between a running program's slices (vu1_async_while_running, on)
+ 	static inline bool g_asyncWhileRunning = true;
++	static inline bool g_path3PastStall = true; //VIF1 stalled (interrupt): GIF DMA data queued behind it goes to the GIF, as on the hardware
+ 	//vu_split (off): VU1 programs started by VIF1 run on a second thread (the program thread) while
+ 	//the worker goes on with the VIF1 data after MSCAL: UNPACKs go to a staging copy of VU memory
+ 	//(CVif::SetStaging), committed when the program has ended and before the next one starts;
+@@ -284,6 +286,7 @@
+ 	//output is relayed; false when there was nothing to wait for
+ 	bool WaitWorkDelivered();
+ 	static inline uint64 g_idleWaits = 0, g_idleWaitUs = 0, g_idleChecks = 0;
++	static inline uint64 g_path3WaitExits[3] = {}, g_path3WaitExitUs[3] = {}; //WaitPath3Delivered: delivered, VIF1 stalled, all with the EE
+ 	//EE thread, after it changed VIF1 state: a stalled worker tries again
+ 	void ResumeAsync();
+ 	static inline VPU_ASYNC_STATS g_asyncStats;
+@@ -459,6 +462,7 @@
+ 		ASYNC_RECORD_PATH3 = 4, //GIF DMA (PATH3) data: to the GIF after the VIF1 work before it
+ 		ASYNC_RECORD_REF = 8,   //vif_zero_copy: the data stays in EE RAM, the record holds its address
+ 		ASYNC_RECORD_CHECK = 16, //g_refCheck (host test): a copy that also holds its EE RAM source address
++		ASYNC_RECORD_TAKEN = 32, //worker: PATH3 data already sent to the GIF past a stalled VIF1 packet
+ 	};
+ 	struct ASYNC_RECORD
+ 	{
+@@ -529,6 +533,8 @@
+ 	bool m_asyncInProgress = false; //worker only
+ 	bool m_asyncCurrentInRing = false; //worker only: the record in progress
+ 	uint32 m_asyncCurrentEnd = 0;      //worker only: ring position after it
++	uint32 m_asyncPassScan = 0;        //worker only: ring records before it were looked at for PATH3 data (VIF1 stalled)
++	void PassPath3PastStall();         //worker
+ 	ASYNC_PACKET m_asyncCurrent;       //worker only: an overflow record in progress
+ 	std::atomic<bool> m_stopWorker = false;
+ 	std::mutex m_kickMutex;
+diff --git a/Source/ee/Vpu.cpp b/Source/ee/Vpu.cpp
+--- a/Source/ee/Vpu.cpp
++++ b/Source/ee/Vpu.cpp
+@@ -295,7 +295,12 @@
+ 	bool worked = false;
+ 	while(!m_stopWorker)
+ 	{
+-		if(m_asyncStalled.load(std::memory_order_acquire)) return worked;
++		if(m_asyncStalled.load(std::memory_order_acquire))
++		{
++			//GIF DMA data queued since the stall
++			if(g_path3PastStall && m_asyncInProgress) PassPath3PastStall();
++			return worked;
++		}
+ 		if(!m_asyncInProgress)
+ 		{
+ 			uint32 read = m_asyncRead.load(std::memory_order_relaxed);
+@@ -307,6 +312,12 @@
+ 					m_asyncRead.store(read + record->size, std::memory_order_release);
+ 					continue;
+ 				}
++				if(record->flags & ASYNC_RECORD_TAKEN)
++				{
++					//Sent to the GIF during a stall
++					m_asyncRead.store(read + sizeof(ASYNC_RECORD) + ((record->size + 15) & ~15u), std::memory_order_release);
++					continue;
++				}
+ 				if(record->flags & ASYNC_RECORD_PATH3)
+ 				{
+ 					TakePath3Record(reinterpret_cast<const uint8*>(record + 1), record->size);
+@@ -402,6 +413,8 @@
+ 			if(g_asyncWhileRunning && (m_vuState == VU_STATE_RUNNING) && m_workPending.load(std::memory_order_acquire)) return worked;
+ 			//VIF1 stalls (interrupt, or a stopped program): the EE resumes it
+ 			g_asyncStats.stalls.fetch_add(1, std::memory_order_relaxed);
++			//Before the EE sees the stall: GIF DMA data queued behind the packet is with the GIF
++			if(g_path3PastStall) PassPath3PastStall();
+ 			m_asyncStalled.store(true, std::memory_order_release);
+ 			return worked;
+ 		}
+@@ -415,6 +428,53 @@
+ 	return worked;
+ }
+ 
++//Worker, the packet in progress stalled (VIF1 interrupt, a stopped program): GIF DMA transfers
++//queued after it go to the GIF now. On the hardware the GIF DMA channel runs while VIF1 is stopped;
++//a game may resume VIF1 only once one has ended (Yakuza: its VIF1 handler writes FBRST.STC only
++//after the GIF DMA end handler has moved a counter: black screen while the data waited here).
++//The GIF DMA data keeps its own order; masking (MSKPATH3) still applies when it is delivered.
++void CVpu::PassPath3PastStall()
++{
++	uint32 write = m_asyncWrite.load(std::memory_order_acquire);
++	uint32 start = m_asyncCurrentInRing ? m_asyncCurrentEnd : m_asyncRead.load(std::memory_order_relaxed);
++	uint32 scan = (static_cast<int32>(m_asyncPassScan - start) > 0) ? m_asyncPassScan : start;
++	while(scan != write)
++	{
++		auto record = reinterpret_cast<ASYNC_RECORD*>(m_asyncRing + (scan & (m_asyncRingSize - 1)));
++		if(record->flags & ASYNC_RECORD_SKIP)
++		{
++			scan += record->size;
++			continue;
++		}
++		bool ref = (record->flags & ASYNC_RECORD_REF) != 0;
++		if((record->flags & (ASYNC_RECORD_PATH3 | ASYNC_RECORD_TAKEN)) == ASYNC_RECORD_PATH3)
++		{
++			TakePath3Record(reinterpret_cast<const uint8*>(record + 1), record->size);
++			record->flags |= ASYNC_RECORD_TAKEN;
++			m_asyncQueued.fetch_sub(1, std::memory_order_acq_rel);
++			g_asyncStats.path3PastStall.fetch_add(1, std::memory_order_relaxed);
++		}
++		scan += sizeof(ASYNC_RECORD) + (ref ? 0 : ((record->size + 15) & ~15u));
++	}
++	m_asyncPassScan = scan;
++	//The overflow queue comes after the whole ring
++	if(!m_asyncOverflow.load(std::memory_order_acquire)) return;
++	std::lock_guard<std::mutex> lock(m_asyncMutex);
++	if(m_asyncWrite.load(std::memory_order_acquire) != scan) return; //ring records published just before: next time
++	for(auto it = m_asyncQueue.begin(); it != m_asyncQueue.end();)
++	{
++		if(!it->path3)
++		{
++			++it;
++			continue;
++		}
++		TakePath3Record(it->data.data(), static_cast<uint32>(it->data.size()));
++		it = m_asyncQueue.erase(it);
++		m_asyncQueued.fetch_sub(1, std::memory_order_acq_rel);
++		g_asyncStats.path3PastStall.fetch_add(1, std::memory_order_relaxed);
++	}
++}
++
+ void CVpu::QueuePath3Data(const uint8* data, uint32 size)
+ {
+ 	EmuProfile::CScope profileScope(EmuProfile::SECTION_VIF_QUEUE);
+@@ -1582,22 +1646,41 @@
+ void CVpu::WaitPath3Delivered()
+ {
+ 	if(!m_path3Outstanding) return;
++	//Called on every idle EE slice (Sonic Riders' menus: ~770 a frame), nearly always with VIF1
++	//stalled (waiting for the EE): that answer comes without the clock, which costs several
++	//microseconds a read on the Vita (two reads a slice were ~18% of the emulation thread)
++	FlushPendingXgKicks();
++	if(!m_path3Outstanding) return;
++	if(m_asyncStalled.load(std::memory_order_acquire))
++	{
++		g_path3WaitExits[1]++;
++		return;
++	}
+ 	EmuProfile::CScope profileScope(EmuProfile::SECTION_VU1_SYNC);
+ 	auto start = std::chrono::steady_clock::now();
++	int exitReason = 0;
+ 	for(uint32 spins = 0;; spins++)
+ 	{
+ 		FlushPendingXgKicks();
+ 		if(!m_path3Outstanding) break;
+-		if(m_asyncStalled.load(std::memory_order_acquire)) break; //VIF1 waits for the EE
++		if(m_asyncStalled.load(std::memory_order_acquire))
++		{
++			exitReason = 1;
++			break; //VIF1 waits for the EE
++		}
+ 		if(IsAsyncQuiet() && IsWorkerIdle())
+ 		{
+ 			//Everything is with the EE thread: the GIF refuses the next kick (a signal or the mask)
+ 			FlushPendingXgKicks();
++			exitReason = 2;
+ 			break;
+ 		}
+ 		if((spins & 63) == 63) std::this_thread::yield();
+ 	}
+-	g_asyncStats.path3IdleWaitUs.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count(), std::memory_order_relaxed);
++	auto waitUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
++	g_asyncStats.path3IdleWaitUs.fetch_add(waitUs, std::memory_order_relaxed);
++	g_path3WaitExits[exitReason]++;
++	g_path3WaitExitUs[exitReason] += waitUs;
+ }
+ 
+ void CVpu::BeginProgramContext(uint32 nAddress)
+diff --git a/Source/ee/Vif.h b/Source/ee/Vif.h
+--- a/Source/ee/Vif.h
++++ b/Source/ee/Vif.h
+@@ -99,6 +99,7 @@
+ 		return m_stream.GetRemainingDmaTransferSize() == 0;
+ 	}
+ 
++	static inline uint64 g_intBits[2] = {}, g_intRaised[2] = {}, g_stcWrites[2] = {}; //diagnostics: VIFcode i-bits, interrupts raised, FBRST.STC writes
+ 	//Asynchronous VIF1, EE thread: follows the VIF commands as they are queued (byte counts, the
+ 	//DBF bit, interrupt bits). vif_dbf_predict: a VIF1_STAT read answers from it instead of waiting
+ 	//for the worker (1; 2: waits anyway and counts mismatches). vif_zero_copy uses it to send by
+diff --git a/Source/ee/Vif.cpp b/Source/ee/Vif.cpp
+--- a/Source/ee/Vif.cpp
++++ b/Source/ee/Vif.cpp
+@@ -405,6 +405,7 @@
+ 			}
+ 			if(value & FBRST_STC)
+ 			{
++				g_stcWrites[m_number]++;
+ 				m_STAT.nVSS = 0;
+ 				m_STAT.nVFS = 0;
+ 				m_STAT.nVIS = 0;
+@@ -444,6 +445,7 @@
+ 			assert(m_STAT.nINT);
+ 			m_intc.AssertLine(CINTC::INTC_LINE_VIF0 + m_number);
+ 			m_interruptDelayTicks = 0;
++			g_intRaised[m_number]++;
+ 		}
+ 	}
+ }
+@@ -642,6 +644,7 @@
+ 			}
+ 			m_STAT.nINT = 1;
+ 			m_interruptDelayTicks = 0x1000;
++			g_intBits[m_number]++;
+ 		}
+ 
+ 		switch(m_CODE.nCMD)
+diff --git a/Source/PS2VM.h b/Source/PS2VM.h
+--- a/Source/PS2VM.h
++++ b/Source/PS2VM.h
+@@ -189,6 +189,7 @@
+ 
+ public:
+ 	//Set before the VM starts (Vita: iop_thread). g_iopThreadInit runs first on that thread.
++	static inline uint64 g_eeSlices = 0, g_eeIdleSlices = 0; //UpdateEe passes, and those ending with the EE idle (diagnostics)
+ 	static inline bool g_parallelIop = false;
+ 	static inline std::function<void()> g_iopThreadInit;
+ 	//Credit (in IOP slices) that wakes the parked IOP thread, and at which the EE thread waits for it
+diff --git a/Source/PS2VM.cpp b/Source/PS2VM.cpp
+--- a/Source/PS2VM.cpp
++++ b/Source/PS2VM.cpp
+@@ -759,8 +759,10 @@
+ 		bool hleIdle = CPS2OS::g_hleIdleRequest;
+ 		CPS2OS::g_hleIdleRequest = false;
+ 		if(hleIdle) EmuProfile::g_idleTriggers[EmuProfile::IDLE_HLE_POLL].fetch_add(1, std::memory_order_relaxed);
++		g_eeSlices++;
+ 		if(hleIdle || m_ee->IsCpuIdle())
+ 		{
++			g_eeIdleSlices++;
+ 			m_ee->WaitVu1WhileIdle();
+ 			m_cpuUtilisation.eeIdleTicks += (m_eeExecutionTicks - executed);
+ 			executed = m_eeExecutionTicks;
+diff --git a/Source/ee/EeBasicBlock.h b/Source/ee/EeBasicBlock.h
+--- a/Source/ee/EeBasicBlock.h
++++ b/Source/ee/EeBasicBlock.h
+@@ -12,6 +12,10 @@
+ 	void SetIsIdleLoopBlock();
+ 	//The idle loop pattern (a self loop polling memory) in [begin, end]
+ 	static bool IsIdleLoopRange(CMIPS&, uint32 begin, uint32 end);
++	//A polling loop over several blocks (a timeout counter allowed) in [begin, end]: idle too
++	static bool IsPollLoopRange(CMIPS&, uint32 begin, uint32 end);
++	static inline bool g_pollLoopIdle = true;
++	static inline uint32 g_pollLoopBlocks = 0; //blocks compiled as the end of one
+ 
+ protected:
+ 	void CompileProlog(CMipsJitter*) override;
+@@ -29,6 +33,7 @@
+ 	Jitter::CJitter::ROUNDINGMODE m_fpRoundingMode = DEFAULT_FP_ROUNDING_MODE;
+ 
+ 	bool m_isIdleLoopBlock = false;
++	mutable bool m_pollLoop = false;
+ };
+ 
+ //Tier 2: consecutive blocks of a function compiled as one unit. Each part is
+diff --git a/Source/ee/EeBasicBlock.cpp b/Source/ee/EeBasicBlock.cpp
+--- a/Source/ee/EeBasicBlock.cpp
++++ b/Source/ee/EeBasicBlock.cpp
+@@ -3,6 +3,8 @@
+ #include "MA_MIPSIV.h"
+ #include "MipsJitter.h"
+ #include "MIPS.h"
++#include <algorithm>
++#include <iterator>
+ 
+ void CEeBasicBlock::SetFpRoundingMode(Jitter::CJitter::ROUNDINGMODE fpRoundingMode)
+ {
+@@ -35,6 +37,7 @@
+ 		jitter->PushCst(MIPS_EXCEPTION_IDLE);
+ 		jitter->PullRel(offsetof(CMIPS, m_State.nHasException));
+ 		m_exitNoException = false; //the exit must see MIPS_EXCEPTION_IDLE
++		if(m_pollLoop) g_pollLoopBlocks++;
+ 	}
+ 
+ 	CBasicBlock::CompileEpilog(jitter, loopsOnItself);
+@@ -76,6 +79,7 @@
+ 	//Check that the branch target is ourself
+ 	uint32 branchTarget = m_context.m_pArch->GetInstructionEffectiveAddress(&m_context, endInstructionAddress, endInstruction);
+ 	if(branchTarget == MIPS_INVALID_PC) return false;
++	if(branchTarget < m_begin) return (m_pollLoop = IsPollLoopRange(m_context, branchTarget, m_end));
+ 	if(branchTarget != m_begin) return false;
+ 
+ 	uint32 compareRs = 0;
+@@ -175,6 +179,264 @@
+ 	return true;
+ }
+ 
++//A polling loop over several blocks: [begin, end] (end: the delay slot of the branch back to begin)
++//holds no stores, calls or system calls, reads memory (a hardware register, a flag in RAM) and
++//leaves on what it reads. A counter may bound it (a timeout: sceGsSyncPath's waits on the GIF and
++//VIF1 DMA channels, Sonic Riders' menus spent 60% of their EE time there). Its block ending the
++//loop is treated as idle like the one-block pattern: the rest of the slice goes by, so a counter
++//advances once a slice (a timeout comes later; a count compared with nothing is not accepted:
++//a loop measuring time by counting would count wrong).
++bool CEeBasicBlock::IsPollLoopRange(CMIPS& context, uint32 begin, uint32 end)
++{
++	if(!g_pollLoopIdle) return false;
++	if((end <= begin) || ((end - begin) > 0x80)) return false;
++	const uint32 count = ((end - begin) / 4) + 1;
++
++	enum STATE : uint8
++	{
++		S_INV,    //from outside the loop or constants
++		S_CTR,    //the counter, or a copy
++		S_CMPCTR, //a comparison with the counter
++		S_LOADED, //depends on memory read in the loop
++		S_OTHER,
++	};
++	enum KIND : uint8
++	{
++		K_NOP,
++		K_ALU,  //rd/rt = f(uses)
++		K_COPY, //rd = use (a register copy or an increment)
++		K_CMP,
++		K_LOAD,
++		K_LUI,
++		K_BRANCH,
++	};
++	struct INSN
++	{
++		KIND kind = K_NOP;
++		uint8 def = 0;
++		uint8 use[2] = {0, 0};
++		uint32 target = 0;
++		bool counterStep = false;
++	};
++	INSN insns[33];
++	uint32 counterDefs = 0;
++	uint32 otherDefs = 0;
++	bool hasLoad = false;
++	for(uint32 i = 0; i < count; i++)
++	{
++		uint32 address = begin + (i * 4);
++		uint32 opcode = context.m_pMemoryMap->GetInstruction(address);
++		auto& insn = insns[i];
++		uint32 op = opcode >> 26;
++		uint32 rs = (opcode >> 21) & 0x1F;
++		uint32 rt = (opcode >> 16) & 0x1F;
++		uint32 rd = (opcode >> 11) & 0x1F;
++		auto branchType = context.m_pArch->IsInstructionBranch(&context, address, opcode);
++		if(branchType != MIPS_BRANCH_NONE)
++		{
++			if(branchType != MIPS_BRANCH_NORMAL) return false;
++			//Branches only with a delay slot that is not one, the last one back to the start
++			if(i + 1 >= count) return false;
++			bool last = (i + 2 == count);
++			insn.kind = K_BRANCH;
++			switch(op)
++			{
++			case 0x04: //beq
++			case 0x05: //bne
++				insn.use[0] = rs;
++				insn.use[1] = rt;
++				break;
++			case 0x06: //blez
++			case 0x07: //bgtz
++				insn.use[0] = rs;
++				break;
++			case 0x01: //bltz, bgez
++				if((rt != 0x00) && (rt != 0x01)) return false;
++				insn.use[0] = rs;
++				break;
++			case 0x02: //j
++				if(!last) return false;
++				break;
++			default:
++				return false;
++			}
++			insn.target = context.m_pArch->GetInstructionEffectiveAddress(&context, address, opcode);
++			if(last)
++			{
++				if(insn.target != begin) return false;
++			}
++			else if((insn.target >= begin) && (insn.target <= end + 4))
++			{
++				return false; //branches inside the loop: not this simple pattern
++			}
++			continue;
++		}
++		if(opcode == 0) continue;
++		switch(op)
++		{
++		case 0x00:
++			switch(opcode & 0x3F)
++			{
++			case 0x00: //sll
++			case 0x02: //srl
++			case 0x03: //sra
++			case 0x3C: //dsll32
++			case 0x3E: //dsrl32
++				insn.kind = K_ALU;
++				insn.use[0] = rt;
++				insn.def = rd;
++				break;
++			case 0x21: //addu
++			case 0x25: //or
++			case 0x2D: //daddu
++				insn.kind = ((rs == 0) || (rt == 0)) ? K_COPY : K_ALU;
++				insn.use[0] = (rs == 0) ? rt : rs;
++				insn.use[1] = ((rs == 0) || (rt == 0)) ? 0 : rt;
++				insn.def = rd;
++				break;
++			case 0x23: //subu
++			case 0x24: //and
++			case 0x26: //xor
++			case 0x27: //nor
++				insn.kind = K_ALU;
++				insn.use[0] = rs;
++				insn.use[1] = rt;
++				insn.def = rd;
++				break;
++			case 0x2A: //slt
++			case 0x2B: //sltu
++				insn.kind = K_CMP;
++				insn.use[0] = rs;
++				insn.use[1] = rt;
++				insn.def = rd;
++				break;
++			default:
++				return false;
++			}
++			break;
++		case 0x09: //addiu
++			insn.kind = K_COPY;
++			insn.use[0] = rs;
++			insn.def = rt;
++			insn.counterStep = (rs == rt) && ((opcode & 0xFFFF) != 0);
++			break;
++		case 0x0A: //slti
++		case 0x0B: //sltiu
++			insn.kind = K_CMP;
++			insn.use[0] = rs;
++			insn.def = rt;
++			break;
++		case 0x0C: //andi
++		case 0x0D: //ori
++		case 0x0E: //xori
++			insn.kind = K_ALU;
++			insn.use[0] = rs;
++			insn.def = rt;
++			break;
++		case 0x0F: //lui
++			insn.kind = K_LUI;
++			insn.def = rt;
++			break;
++		case 0x1E: //lq
++		case 0x20: //lb
++		case 0x21: //lh
++		case 0x23: //lw
++		case 0x24: //lbu
++		case 0x25: //lhu
++		case 0x27: //lwu
++		case 0x37: //ld
++			insn.kind = K_LOAD;
++			insn.use[0] = rs;
++			insn.def = rt;
++			hasLoad = true;
++			break;
++		default:
++			return false;
++		}
++		if(insn.def == 0) continue;
++		if(insn.counterStep)
++			counterDefs |= (1u << insn.def);
++		else
++			otherDefs |= (1u << insn.def);
++	}
++	if(!hasLoad) return false;
++	//A counter is only ever stepped
++	if(counterDefs & otherDefs) return false;
++	const uint32 definedRegs = counterDefs | otherDefs;
++
++	//The registers' states through an iteration, from those at the end of the one before
++	STATE initial[32] = {};
++	for(uint32 reg = 0; reg < 32; reg++) initial[reg] = (counterDefs & (1u << reg)) ? S_CTR : S_INV;
++	bool pollCondition = false;
++	bool boundCondition = false;
++	for(uint32 pass = 0; pass < 3; pass++)
++	{
++		STATE state[32];
++		std::copy(std::begin(initial), std::end(initial), std::begin(state));
++		uint32 defined = 0;
++		uint32 carried = 0; //used before defined: from the iteration before
++		pollCondition = false;
++		boundCondition = false;
++		for(uint32 i = 0; i < count; i++)
++		{
++			const auto& insn = insns[i];
++			if(insn.kind == K_NOP) continue;
++			for(auto use : insn.use)
++			{
++				if((use != 0) && !(defined & (1u << use))) carried |= (1u << use);
++			}
++			STATE a = state[insn.use[0]];
++			STATE b = state[insn.use[1]];
++			auto any = [&](STATE s) { return (a == s) || (b == s); };
++			if(insn.kind == K_BRANCH)
++			{
++				if(any(S_LOADED)) pollCondition = true;
++				if(any(S_CTR) || any(S_CMPCTR)) boundCondition = true;
++				continue;
++			}
++			STATE result = S_OTHER;
++			switch(insn.kind)
++			{
++			case K_LOAD:
++				result = S_LOADED;
++				break;
++			case K_LUI:
++				result = S_INV;
++				break;
++			case K_COPY:
++				result = (a == S_CMPCTR) ? S_OTHER : a;
++				break;
++			case K_CMP:
++				result = any(S_LOADED) ? S_LOADED : any(S_CTR) ? S_CMPCTR : ((a == S_INV) && (b == S_INV)) ? S_INV : S_OTHER;
++				break;
++			default:
++				result = any(S_LOADED) ? S_LOADED : ((a == S_INV) && (b == S_INV)) ? S_INV : S_OTHER;
++				break;
++			}
++			if(insn.counterStep) result = S_CTR;
++			if(insn.def != 0)
++			{
++				state[insn.def] = result;
++				defined |= (1u << insn.def);
++			}
++		}
++		//Values carried from one iteration to the next: the counter, or what does not change
++		bool stable = true;
++		for(uint32 reg = 1; reg < 32; reg++)
++		{
++			if(!(definedRegs & (1u << reg))) continue;
++			if((carried & (1u << reg)) && (state[reg] != S_INV) && (state[reg] != S_CTR)) return false;
++			if(state[reg] != initial[reg]) stable = false;
++			initial[reg] = state[reg];
++		}
++		if(stable) break;
++		if(pass == 2) return false;
++	}
++	if(!pollCondition) return false;
++	if(counterDefs && !boundCondition) return false;
++	return true;
++}
++
+ bool CEeBasicBlock::IsIdleLoopRange(CMIPS& context, uint32 begin, uint32 end)
+ {
+ 	CEeBasicBlock block(context, begin, end, BLOCK_CATEGORY_PS2_EE);
+diff --git a/Source/ee/Ee_IdleEvaluator.h b/Source/ee/Ee_IdleEvaluator.h
+--- a/Source/ee/Ee_IdleEvaluator.h
++++ b/Source/ee/Ee_IdleEvaluator.h
+@@ -18,6 +18,8 @@
+ 			EVENT_SIGNALSEMA,
+ 			EVENT_ROTATETHREADREADYQUEUE,
+ 			EVENT_CHANGETHREAD,
++			EVENT_POLLSEMA_FAIL,  //arg0: the semaphore, arg1: the return address
++			EVENT_POLLSEMA_TAKEN,
+ 		};
+ 
+ 		void NotifyEvent(EVENT, uint32, uint32 = 0);
+@@ -29,6 +31,9 @@
+ 		//(Shrek 2: two threads, one at times alone, 35000 calls a frame with a timer interrupt
+ 		//every 350 of them, which kept the other strategies' counts from their limits; on)
+ 		static inline bool g_yieldLoops = true;
++		//Poll loops: PollSema failing on the same semaphore from the same place 100 times in a row
++		//(Sonic Riders' menus: 280000 calls a second; on)
++		static inline bool g_pollSemaLoops = true;
+ 
+ 	private:
+ 		//For Shadow of the Colossus
+@@ -81,5 +86,17 @@
+ 			uint32 m_periodCount = 0; //of them since the last interrupt
+ 			bool m_isIdle = false;
+ 		} m_yieldLoop;
++
++		//g_pollSemaLoops: nothing else between the polls (an interrupt, a thread switch, a signal)
++		struct STRATEGY_POLLSEMA
++		{
++			void Reset();
++			void NotifyEvent(EVENT, uint32, uint32);
++
++			uint32 m_sema = ~0U;
++			uint32 m_returnAddress = ~0U;
++			uint32 m_count = 0;
++			bool m_isIdle = false;
++		} m_pollSema;
+ 	};
+ }
+diff --git a/Source/ee/Ee_IdleEvaluator.cpp b/Source/ee/Ee_IdleEvaluator.cpp
+--- a/Source/ee/Ee_IdleEvaluator.cpp
++++ b/Source/ee/Ee_IdleEvaluator.cpp
+@@ -8,6 +8,7 @@
+ 	m_selfThreadRotate.Reset();
+ 	m_threadRotateBounce.Reset();
+ 	m_yieldLoop.Reset();
++	m_pollSema.Reset();
+ }
+ 
+ bool CIdleEvaluator::IsIdle() const
+@@ -15,7 +16,8 @@
+ 	return m_semaChecker.m_isIdle ||
+ 	       m_selfThreadRotate.m_isIdle ||
+ 	       m_threadRotateBounce.m_isIdle ||
+-	       m_yieldLoop.m_isIdle;
++	       m_yieldLoop.m_isIdle ||
++	       m_pollSema.m_isIdle;
+ }
+ 
+ void CIdleEvaluator::NotifyEvent(EVENT eventType, uint32 arg0, uint32 arg1)
+@@ -24,6 +26,7 @@
+ 	m_selfThreadRotate.NotifyEvent(eventType, arg0, arg1);
+ 	m_threadRotateBounce.NotifyEvent(eventType, arg0, arg1);
+ 	m_yieldLoop.NotifyEvent(eventType, arg0, arg1);
++	m_pollSema.NotifyEvent(eventType, arg0, arg1);
+ }
+ 
+ void CIdleEvaluator::STRATEGY_SEMACHECKER::Reset()
+@@ -224,3 +227,33 @@
+ 		break;
+ 	}
+ }
++
++void CIdleEvaluator::STRATEGY_POLLSEMA::Reset()
++{
++	m_sema = ~0U;
++	m_returnAddress = ~0U;
++	m_count = 0;
++	m_isIdle = false;
++}
++
++void CIdleEvaluator::STRATEGY_POLLSEMA::NotifyEvent(EVENT eventType, uint32 arg0, uint32 arg1)
++{
++	if(eventType == EVENT_POLLSEMA_FAIL)
++	{
++		if(!g_pollSemaLoops) return;
++		if((arg0 == m_sema) && (arg1 == m_returnAddress))
++		{
++			m_count++;
++			if(m_count >= 100) m_isIdle = true;
++			return;
++		}
++		Reset();
++		m_sema = arg0;
++		m_returnAddress = arg1;
++		m_count = 1;
++		return;
++	}
++	//Anything else that could change what the poll sees
++	if(eventType == EVENT_ROTATETHREADREADYQUEUE) return; //(a yield to no one; a switch comes as EVENT_CHANGETHREAD)
++	Reset();
++}
+diff --git a/Source/ee/PS2OS.cpp b/Source/ee/PS2OS.cpp
+--- a/Source/ee/PS2OS.cpp
++++ b/Source/ee/PS2OS.cpp
+@@ -3056,13 +3056,17 @@
+ 		return;
+ 	}
+ 
++	//PollSema (not iPollSema, in an interrupt handler): a thread polling in a loop is idle
++	bool fromThread = (m_ee.m_State.nGPR[3].nV[0] == 0x45);
+ 	if(sema->count == 0)
+ 	{
+ 		m_ee.m_State.nGPR[SC_RETURN].nD0 = -1;
++		if(fromThread) m_idleEvaluator.NotifyEvent(Ee::CIdleEvaluator::EVENT_POLLSEMA_FAIL, id, m_ee.m_State.nGPR[CMIPS::RA].nV[0]);
+ 		return;
+ 	}
+ 
+ 	sema->count--;
++	if(fromThread) m_idleEvaluator.NotifyEvent(Ee::CIdleEvaluator::EVENT_POLLSEMA_TAKEN, id);
+ 
+ 	m_ee.m_State.nGPR[SC_RETURN].nD0 = id;
+ }
