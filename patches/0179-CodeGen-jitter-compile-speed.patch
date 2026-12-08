@@ -1,0 +1,207 @@
+diff --git a/include/Jitter.h b/include/Jitter.h
+--- a/include/Jitter.h
++++ b/include/Jitter.h
+@@ -11,6 +11,7 @@
+ #include <vector>
+ #include <stack>
+ #include <cstdint>
++#include <cassert>
+ #include "ArrayStack.h"
+ #include "Stream.h"
+ #include "Jitter_SymbolTable.h"
+@@ -392,10 +393,12 @@ namespace Jitter
+ 		bool FoldConstant12832Operation(STATEMENT&);
+ 
+ 		BASIC_BLOCK ConcatBlocks(const BasicBlockList&);
++		BASIC_BLOCK SpliceBlocks(BasicBlockList&);
+ 		bool MergeBlocks();
+ 		bool PruneBlocks();
+ 		void HarmonizeBlocks();
+ 		void MergeBasicBlocks(BASIC_BLOCK&, const BASIC_BLOCK&);
++		void MoveBasicBlock(BASIC_BLOCK&, BASIC_BLOCK&);
+ 
+ 		void StartBlock(uint32);
+ 
+@@ -456,7 +459,17 @@ namespace Jitter
+ 		static AllocationRangeArray ComputeAllocationRanges(const BASIC_BLOCK&);
+ 		void ComputeLivenessForRange(const BASIC_BLOCK&, const AllocationRange&, SymbolRegAllocInfo&) const;
+ 		//Live intervals (statement indices) held by each register (pool type, index)
+-		typedef std::map<std::pair<SYM_TYPE, unsigned int>, std::vector<std::pair<unsigned int, unsigned int>>> RegisterOccupancy;
++		//Intervals held by each register (GPR and MD pools), indexed by (pool type, register)
++		struct RegisterOccupancy
++		{
++			typedef std::vector<std::pair<unsigned int, unsigned int>> Intervals;
++			Intervals& operator[](const std::pair<SYM_TYPE, unsigned int>& key)
++			{
++				assert(((key.first == SYM_REGISTER) || (key.first == SYM_REGISTER128)) && (key.second < 32));
++				return pools[(key.first == SYM_REGISTER128) ? 1 : 0][key.second];
++			}
++			Intervals pools[2][32];
++		};
+ 		void MarkAliasedSymbols(const BASIC_BLOCK&, const AllocationRange&, SymbolRegAllocInfo&, bool = true) const;
+ 		//Statements to insert before the statement at an index (may be the list's size)
+ 		typedef std::multimap<unsigned int, STATEMENT> InsertionMap;
+diff --git a/src/Jitter_Optimize.cpp b/src/Jitter_Optimize.cpp
+--- a/src/Jitter_Optimize.cpp
++++ b/src/Jitter_Optimize.cpp
+@@ -238,7 +238,37 @@ void CJitter::Compile()
+ 	uint64 allocatedUs = nowUs();
+ 	g_compileStats.allocateUs.fetch_add(allocatedUs - optimizedUs, std::memory_order_relaxed);
+ 
+-	auto result = ConcatBlocks(m_basicBlocks);
++	//The blocks' statements are moved into one list (SpliceBlocks): they keep their own
++	//blocks' symbols, which hold what code generation reads (registers, stack locations),
++	//instead of being copied with every operand made again in a new symbol table
++	//(ConcatBlocks, ~7% of compile time). JITTER_VERIFY_SPLICE: both, compared.
++	static const bool verifySplice = (getenv("JITTER_VERIFY_SPLICE") != nullptr);
++	BASIC_BLOCK copied;
++	if(verifySplice) copied = ConcatBlocks(m_basicBlocks);
++	auto result = SpliceBlocks(m_basicBlocks);
++	if(verifySplice)
++	{
++		static uint64 compared = 0, differing = 0;
++		bool differs = (copied.statements.size() != result.statements.size());
++		auto sameRef = [](const SymbolRefPtr& a, const SymbolRefPtr& b) {
++			if(!a || !b) return !a && !b;
++			auto sa = a->GetSymbol();
++			auto sb = b->GetSymbol();
++			return (sa->m_type == sb->m_type) && (sa->m_valueLow == sb->m_valueLow) &&
++			       (sa->m_valueHigh == sb->m_valueHigh) && (sa->m_stackLocation == sb->m_stackLocation);
++		};
++		for(auto ca = copied.statements.begin(), ra = result.statements.begin();
++		    !differs && (ca != copied.statements.end()); ++ca, ++ra)
++		{
++			if((ca->op != ra->op) || (ca->jmpBlock != ra->jmpBlock) || (ca->jmpCondition != ra->jmpCondition) ||
++			   !sameRef(ca->dst, ra->dst) || !sameRef(ca->src1, ra->src1) || !sameRef(ca->src2, ra->src2) || !sameRef(ca->src3, ra->src3))
++				differs = true;
++		}
++		compared++;
++		if(differs) differing++;
++		if(differs || ((compared % 5000) == 0))
++			fprintf(stderr, "splice verify: %llu compiles, %llu differ\n", (unsigned long long)compared, (unsigned long long)differing);
++	}
+ 
+ #ifdef DUMP_STATEMENTS
+ 	DumpStatementList(result.statements);
+@@ -967,6 +997,39 @@ void CJitter::MergeBasicBlocks(BASIC_BLOCK& dstBlock, const BASIC_BLOCK& srcBloc
+ 	dstBlock.optimized = false;
+ }
+ 
++//MergeBasicBlocks for a block about to be deleted: its statements are moved, not copied
++//(the operands still get the destination's symbols)
++void CJitter::MoveBasicBlock(BASIC_BLOCK& dstBlock, BASIC_BLOCK& srcBlock)
++{
++	auto& dstSymbolTable = dstBlock.symbolTable;
++	for(auto& statement : srcBlock.statements)
++	{
++		statement.VisitOperands(
++		    [&dstSymbolTable](SymbolRefPtr& symbolRef, bool) {
++			    auto symbol = symbolRef->GetSymbol();
++			    symbolRef = MakeSymbolRefPtr(dstSymbolTable.MakeSymbol(symbol));
++		    });
++	}
++	dstBlock.statements.splice(dstBlock.statements.end(), srcBlock.statements);
++	dstBlock.optimized = false;
++}
++
++//ConcatBlocks without copies: the statements move (the blocks are left empty, their symbol
++//tables still own the symbols the statements refer to until the next Begin)
++CJitter::BASIC_BLOCK CJitter::SpliceBlocks(BasicBlockList& blocks)
++{
++	BASIC_BLOCK result;
++	for(auto& basicBlock : blocks)
++	{
++		STATEMENT labelStatement;
++		labelStatement.op = OP_LABEL;
++		labelStatement.jmpBlock = basicBlock.id;
++		result.statements.push_back(labelStatement);
++		result.statements.splice(result.statements.end(), basicBlock.statements);
++	}
++	return result;
++}
++
+ CJitter::BASIC_BLOCK CJitter::ConcatBlocks(const BasicBlockList& blocks)
+ {
+ 	BASIC_BLOCK result;
+@@ -1152,7 +1215,7 @@ bool CJitter::MergeBlocks()
+ 			}
+ 
+ 			//Blocks can be merged
+-			MergeBasicBlocks(basicBlock, nextBlock);
++			MoveBasicBlock(basicBlock, nextBlock);
+ 
+ 			m_basicBlocks.erase(nextBlockIterator);
+ 
+diff --git a/src/Jitter_RegAlloc.cpp b/src/Jitter_RegAlloc.cpp
+--- a/src/Jitter_RegAlloc.cpp
++++ b/src/Jitter_RegAlloc.cpp
+@@ -1,6 +1,7 @@
+ #include "Jitter.h"
+ #include <iostream>
+ #include <set>
++#include <algorithm>
+ 
+ #ifdef _DEBUG
+ //#define DUMP_STATEMENTS
+@@ -421,7 +422,8 @@ void CJitter::AssociateSymbolsToRegisters(SymbolRegAllocInfo& symbolRegAllocs, c
+ 	    };
+ 
+ 	//Sort symbols by usage count
+-	std::list<SymbolRegAllocInfo::value_type*> sortedSymbols;
++	std::vector<SymbolRegAllocInfo::value_type*> sortedSymbols;
++	sortedSymbols.reserve(symbolRegAllocs.size());
+ 	for(auto& symbolRegAllocPair : symbolRegAllocs)
+ 	{
+ 		const auto& symbol(symbolRegAllocPair.first);
+@@ -433,7 +435,8 @@ void CJitter::AssociateSymbolsToRegisters(SymbolRegAllocInfo& symbolRegAllocs, c
+ 		if((symbol->m_type == SYM_RELATIVE128) && m_splitRelative128.count(symbol->m_valueLow)) continue;
+ 		sortedSymbols.push_back(&symbolRegAllocPair);
+ 	}
+-	sortedSymbols.sort(
++	//Stable like the list sort it replaces (the order is total anyway: symbols are unique)
++	std::stable_sort(sortedSymbols.begin(), sortedSymbols.end(),
+ 	    [](SymbolRegAllocInfo::value_type* symbolRegAllocPair1, SymbolRegAllocInfo::value_type* symbolRegAllocPair2) {
+ 		    const auto& symbol1(symbolRegAllocPair1->first);
+ 		    const auto& symbol2(symbolRegAllocPair2->first);
+@@ -550,7 +553,7 @@ void CJitter::ComputeLivenessForRange(const BASIC_BLOCK& basicBlock, const Alloc
+ 		const auto& statement(statementInfo.statement);
+ 		unsigned int statementIdx(statementInfo.index);
+ 		if(statementIdx < allocRange.first) continue;
+-		if(statementIdx > allocRange.second) continue;
++		if(statementIdx > allocRange.second) break; //indices only grow
+ 
+ 		statement.VisitDestination(
+ 		    [&](const SymbolRefPtr& symbolRef, bool) {
+@@ -617,6 +620,15 @@ void CJitter::MarkAliasedSymbols(const BASIC_BLOCK& basicBlock, const Allocation
+ 		}
+ 	}
+ 
++	//Only relative symbols can alias (CSymbol::Aliases): the others are never tested
++	//(the same result, without testing every symbol against every operand)
++	std::vector<SymbolRegAllocInfo::value_type*> relatives;
++	relatives.reserve(symbolRegAllocs.size());
++	for(auto& symbolRegAlloc : symbolRegAllocs)
++	{
++		if(symbolRegAlloc.first->IsRelative()) relatives.push_back(&symbolRegAlloc);
++	}
++
+ 	for(const auto& statementInfo : ConstIndexedStatementList(basicBlock.statements))
+ 	{
+ 		auto& statement(statementInfo.statement);
+@@ -629,8 +641,15 @@ void CJitter::MarkAliasedSymbols(const BASIC_BLOCK& basicBlock, const Allocation
+ 			auto& symbolRegAlloc = symbolRegAllocs[statement.src1->GetSymbol()];
+ 			symbolRegAlloc.aliased = true;
+ 		}
+-		for(auto& symbolRegAlloc : symbolRegAllocs)
++		bool hasRelative = false;
++		statement.VisitOperands(
++		    [&](const SymbolRefPtr& symbolRef, bool) {
++			    if(symbolRef->GetSymbol()->IsRelative()) hasRelative = true;
++		    });
++		if(!hasRelative) continue;
++		for(auto* relative : relatives)
+ 		{
++			auto& symbolRegAlloc = *relative;
+ 			if(symbolRegAlloc.second.aliased) continue;
+ 			auto testedSymbol = symbolRegAlloc.first;
+ 			statement.VisitOperands(
