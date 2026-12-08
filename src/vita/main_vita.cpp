@@ -681,6 +681,7 @@ namespace
 		else if(key == "native_int") CPS2OS::g_nativeIntDispatch = value != 0; //EE interrupt dispatch in C++ instead of BIOS code
 		else if(key == "syscall_trace") CPS2OS::g_syscallTrace = static_cast<uint32>(value); //the first N EE kernel calls in log.txt (CPS2OS::g_syscallTrace)
 		else if(key == "sema_group_idle") Ee::CIdleEvaluator::g_semaphoreGroups = value != 0; //idle loops of up to 4 semaphores in turn too (on)
+		else if(key == "idle_across_irq") Ee::CIdleEvaluator::g_acrossInterrupts = value != 0; //rotation idle counts kept across interrupts that wake no thread (on)
 		else if(key == "yield_idle") Ee::CIdleEvaluator::g_yieldLoops = value != 0; //idle detection of yield loops (RotateThreadReadyQueue; on)
 		else if(key == "syscall_cycles") Ee::CSubSystem::g_syscallCycles = static_cast<int>(value); //EE cycles charged per real PS2 kernel call (200; 0 = none, as before)
 		else if(key == "iop_hle_cycles") Iop::CSubSystem::g_hleCallCycles = static_cast<int>(value); //IOP cycles charged per call into the emulated IOP BIOS or modules (0 = none)

@@ -1,0 +1,269 @@
+diff --git a/Source/ee/Ee_IdleEvaluator.cpp b/Source/ee/Ee_IdleEvaluator.cpp
+--- a/Source/ee/Ee_IdleEvaluator.cpp
++++ b/Source/ee/Ee_IdleEvaluator.cpp
+@@ -95,6 +95,8 @@ void CIdleEvaluator::STRATEGY_SELFTHREADROTATE::Reset()
+ {
+ 	m_threadId = -1;
+ 	m_selfRotateThreadCount = 0;
++	m_sinceInterrupt = ~0U;
++	m_interruptPending = false;
+ 	m_isIdle = false;
+ }
+ 
+@@ -103,11 +105,14 @@ void CIdleEvaluator::STRATEGY_SELFTHREADROTATE::NotifyEvent(EVENT eventType, uin
+ 	switch(eventType)
+ 	{
+ 	case EVENT_ROTATETHREADREADYQUEUE:
++		m_interruptPending = false;
++		if(m_sinceInterrupt != ~0U) m_sinceInterrupt++;
+ 		if(arg0 == arg1)
+ 		{
+ 			m_selfRotateThreadCount++;
+ 			m_threadId = arg0;
+-			if(m_selfRotateThreadCount > 500)
++			//(after an interrupt: round the loop once first)
++			if((m_selfRotateThreadCount > 500) && (m_sinceInterrupt >= 2))
+ 			{
+ 				m_isIdle = true;
+ 			}
+@@ -127,8 +132,24 @@ void CIdleEvaluator::STRATEGY_SELFTHREADROTATE::NotifyEvent(EVENT eventType, uin
+ 		}
+ 		break;
+ 	case EVENT_INTERRUPT:
+-		m_selfRotateThreadCount = 0;
+ 		m_isIdle = false;
++		if(g_acrossInterrupts)
++		{
++			m_sinceInterrupt = 0;
++			m_interruptPending = true;
++		}
++		else
++		{
++			m_selfRotateThreadCount = 0;
++		}
++		break;
++	case EVENT_THREAD_WOKEN:
++		if(m_interruptPending)
++		{
++			m_selfRotateThreadCount = 0;
++			m_sinceInterrupt = ~0U;
++			m_interruptPending = false;
++		}
+ 		break;
+ 	default:
+ 		break;
+@@ -140,6 +161,8 @@ void CIdleEvaluator::STRATEGY_THREADROTATEBOUNCE::Reset()
+ 	m_threadPairFirst = -1;
+ 	m_threadPairSecond = -1;
+ 	m_bounceCount = 0;
++	m_sinceInterrupt = ~0U;
++	m_interruptPending = false;
+ 	m_isIdle = false;
+ }
+ 
+@@ -149,6 +172,8 @@ void CIdleEvaluator::STRATEGY_THREADROTATEBOUNCE::NotifyEvent(EVENT eventType, u
+ 	{
+ 	case EVENT_ROTATETHREADREADYQUEUE:
+ 	{
++		m_interruptPending = false;
++		if(m_sinceInterrupt != ~0U) m_sinceInterrupt++;
+ 		bool hasFirstThread = (arg0 == m_threadPairFirst) || (arg1 == m_threadPairFirst);
+ 		bool hasSecondThread = (arg0 == m_threadPairSecond) || (arg1 == m_threadPairSecond);
+ 		if(hasFirstThread && hasSecondThread)
+@@ -170,12 +195,29 @@ void CIdleEvaluator::STRATEGY_THREADROTATEBOUNCE::NotifyEvent(EVENT eventType, u
+ 		}
+ 		break;
+ 	case EVENT_INTERRUPT:
+-		m_bounceCount = 0;
++		if(g_acrossInterrupts)
++		{
++			m_sinceInterrupt = 0;
++			m_interruptPending = true;
++		}
++		else
++		{
++			m_bounceCount = 0;
++		}
++		break;
++	case EVENT_THREAD_WOKEN:
++		if(m_interruptPending)
++		{
++			m_bounceCount = 0;
++			m_sinceInterrupt = ~0U;
++			m_interruptPending = false;
++		}
+ 		break;
+ 	default:
+ 		break;
+ 	}
+-	m_isIdle = (m_bounceCount > 1000);
++	//(after an interrupt: both threads round the loop first)
++	m_isIdle = (m_bounceCount > 1000) && (m_sinceInterrupt >= 3);
+ }
+ 
+ void CIdleEvaluator::STRATEGY_YIELDLOOP::Reset()
+@@ -184,6 +226,8 @@ void CIdleEvaluator::STRATEGY_YIELDLOOP::Reset()
+ 	m_nextSlot = 0;
+ 	m_count = 0;
+ 	m_periodCount = 0;
++	m_sinceInterrupt = ~0U;
++	m_interruptPending = false;
+ 	m_isIdle = false;
+ }
+ 
+@@ -211,17 +255,36 @@ void CIdleEvaluator::STRATEGY_YIELDLOOP::NotifyEvent(EVENT eventType, uint32 arg
+ 			m_count = 0;
+ 			m_periodCount = 0;
+ 		}
++		m_interruptPending = false;
++		if(m_sinceInterrupt != ~0U) m_sinceInterrupt++;
+ 		m_count++;
+ 		m_periodCount++;
+-		m_isIdle = (m_count >= 1000) && (m_periodCount >= 100) && IsMember(arg1);
++		//(after an interrupt: every member rounds the loop first)
++		m_isIdle = (m_count >= 1000) && (m_periodCount >= 100) && IsMember(arg1) && (m_sinceInterrupt >= 2 * m_threads.size());
+ 		break;
+ 	case EVENT_CHANGETHREAD:
+ 		//Another thread's turn: it is not idle (the members may go on after it)
+ 		if(!IsMember(arg0)) m_isIdle = false;
+ 		break;
+ 	case EVENT_INTERRUPT:
+-		m_periodCount = 0;
+ 		m_isIdle = false;
++		if(g_acrossInterrupts)
++		{
++			m_sinceInterrupt = 0;
++			m_interruptPending = true;
++		}
++		else
++		{
++			m_periodCount = 0;
++		}
++		break;
++	case EVENT_THREAD_WOKEN:
++		if(m_interruptPending)
++		{
++			m_periodCount = 0;
++			m_sinceInterrupt = ~0U;
++			m_interruptPending = false;
++		}
+ 		break;
+ 	default:
+ 		break;
+@@ -255,5 +318,6 @@ void CIdleEvaluator::STRATEGY_POLLSEMA::NotifyEvent(EVENT eventType, uint32 arg0
+ 	}
+ 	//Anything else that could change what the poll sees
+ 	if(eventType == EVENT_ROTATETHREADREADYQUEUE) return; //(a yield to no one; a switch comes as EVENT_CHANGETHREAD)
++	if(eventType == EVENT_THREAD_WOKEN) return;          //(as before it existed: a wake comes with its signal or switch)
+ 	Reset();
+ }
+diff --git a/Source/ee/Ee_IdleEvaluator.h b/Source/ee/Ee_IdleEvaluator.h
+--- a/Source/ee/Ee_IdleEvaluator.h
++++ b/Source/ee/Ee_IdleEvaluator.h
+@@ -20,6 +20,7 @@ namespace Ee
+ 			EVENT_CHANGETHREAD,
+ 			EVENT_POLLSEMA_FAIL,  //arg0: the semaphore, arg1: the return address
+ 			EVENT_POLLSEMA_TAKEN,
++			EVENT_THREAD_WOKEN, //a thread became ready (or changed priority)
+ 		};
+ 
+ 		void NotifyEvent(EVENT, uint32, uint32 = 0);
+@@ -34,6 +35,10 @@ namespace Ee
+ 		//Poll loops: PollSema failing on the same semaphore from the same place 100 times in a row
+ 		//(Sonic Riders' menus: 280000 calls a second; on)
+ 		static inline bool g_pollSemaLoops = true;
++		//The rotation strategies keep their counts across interrupts that wake no thread
++		//(a timer tick that changes nothing): idle again once the loop went round after it
++		//(it has looked at memory the handler may have written)
++		static inline bool g_acrossInterrupts = true;
+ 
+ 	private:
+ 		//For Shadow of the Colossus
+@@ -56,6 +61,8 @@ namespace Ee
+ 
+ 			uint32 m_threadId = -1;
+ 			uint32 m_selfRotateThreadCount = 0;
++			uint32 m_sinceInterrupt = ~0U;
++			bool m_interruptPending = false;
+ 			bool m_isIdle = false;
+ 		} m_selfThreadRotate;
+ 
+@@ -68,6 +75,8 @@ namespace Ee
+ 			uint32 m_threadPairFirst = -1;
+ 			uint32 m_threadPairSecond = -1;
+ 			uint32 m_bounceCount = 0;
++			uint32 m_sinceInterrupt = ~0U;
++			bool m_interruptPending = false;
+ 			bool m_isIdle = false;
+ 		} m_threadRotateBounce;
+ 
+@@ -83,7 +92,9 @@ namespace Ee
+ 			std::array<uint32, 4> m_threads = {~0U, ~0U, ~0U, ~0U};
+ 			uint32 m_nextSlot = 0;
+ 			uint32 m_count = 0;       //rotations by the members in a row
+-			uint32 m_periodCount = 0; //of them since the last interrupt
++			uint32 m_periodCount = 0; //of them since the last interrupt (that woke a thread)
++			uint32 m_sinceInterrupt = ~0U;
++			bool m_interruptPending = false;
+ 			bool m_isIdle = false;
+ 		} m_yieldLoop;
+ 
+diff --git a/Source/ee/PS2OS.cpp b/Source/ee/PS2OS.cpp
+--- a/Source/ee/PS2OS.cpp
++++ b/Source/ee/PS2OS.cpp
+@@ -1505,6 +1505,7 @@ void CPS2OS::SemaReleaseSingleThread(uint32 semaId, bool cancelled)
+ 	case THREAD_WAITING:
+ 		thread->status = THREAD_RUNNING;
+ 		LinkThread(threadId);
++		m_idleEvaluator.NotifyEvent(Ee::CIdleEvaluator::EVENT_THREAD_WOKEN, threadId);
+ 		break;
+ 	case THREAD_SUSPENDED_WAITING:
+ 		thread->status = THREAD_SUSPENDED;
+@@ -1689,6 +1690,7 @@ void CPS2OS::ResumeThread(uint32 threadId)
+ 
+ 	thread->status = THREAD_RUNNING;
+ 	LinkThread(threadId);
++	m_idleEvaluator.NotifyEvent(Ee::CIdleEvaluator::EVENT_THREAD_WOKEN, threadId);
+ }
+ 
+ void CPS2OS::UpdateTLBEnabledState()
+@@ -2320,6 +2322,7 @@ void CPS2OS::sc_StartThread()
+ 	m_ee.m_State.nGPR[SC_RETURN].nD0 = static_cast<int32>(id);
+ 
+ 	LinkThread(id);
++	m_idleEvaluator.NotifyEvent(Ee::CIdleEvaluator::EVENT_THREAD_WOKEN, id);
+ 	ThreadShakeAndBake();
+ }
+ 
+@@ -2428,6 +2431,7 @@ void CPS2OS::sc_ChangeThreadPriority()
+ 	{
+ 		UnlinkThread(id);
+ 		LinkThread(id);
++		m_idleEvaluator.NotifyEvent(Ee::CIdleEvaluator::EVENT_THREAD_WOKEN, id);
+ 	}
+ 
+ 	if(!isInt)
+@@ -2492,6 +2496,7 @@ void CPS2OS::sc_ReleaseWaitThread()
+ 	thread->wakeUpCount = 0;
+ 	thread->status = THREAD_RUNNING;
+ 	LinkThread(id);
++	m_idleEvaluator.NotifyEvent(Ee::CIdleEvaluator::EVENT_THREAD_WOKEN, id);
+ 
+ 	m_ee.m_State.nGPR[SC_RETURN].nD0 = static_cast<int32>(id);
+ 
+@@ -2650,6 +2655,7 @@ void CPS2OS::sc_WakeupThread()
+ 		case THREAD_SLEEPING:
+ 			thread->status = THREAD_RUNNING;
+ 			LinkThread(id);
++			m_idleEvaluator.NotifyEvent(Ee::CIdleEvaluator::EVENT_THREAD_WOKEN, id);
+ 			break;
+ 		case THREAD_SUSPENDED_SLEEPING:
+ 			thread->status = THREAD_SUSPENDED;
+@@ -2780,6 +2786,7 @@ void CPS2OS::sc_ResumeThread()
+ 	case THREAD_SUSPENDED:
+ 		thread->status = THREAD_RUNNING;
+ 		LinkThread(id);
++		m_idleEvaluator.NotifyEvent(Ee::CIdleEvaluator::EVENT_THREAD_WOKEN, id);
+ 		break;
+ 	case THREAD_SUSPENDED_WAITING:
+ 		thread->status = THREAD_WAITING;

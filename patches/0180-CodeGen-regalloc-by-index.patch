@@ -1,0 +1,127 @@
+diff --git a/include/Jitter.h b/include/Jitter.h
+--- a/include/Jitter.h
++++ b/include/Jitter.h
+@@ -457,6 +457,7 @@ namespace Jitter
+ 
+ 	private:
+ 		static AllocationRangeArray ComputeAllocationRanges(const BASIC_BLOCK&);
++		std::vector<STATEMENT*> m_allocStatements;
+ 		void ComputeLivenessForRange(const BASIC_BLOCK&, const AllocationRange&, SymbolRegAllocInfo&) const;
+ 		//Live intervals (statement indices) held by each register (pool type, index)
+ 		//Intervals held by each register (GPR and MD pools), indexed by (pool type, register)
+diff --git a/src/Jitter_RegAlloc.cpp b/src/Jitter_RegAlloc.cpp
+--- a/src/Jitter_RegAlloc.cpp
++++ b/src/Jitter_RegAlloc.cpp
+@@ -179,6 +179,16 @@ void CJitter::AllocateRegisters(BASIC_BLOCK& basicBlock)
+ 
+ 	//Keep in mind that a temporary can remain live across a OP_CALL.
+ 
++	//Statements by index: ranges are visited without walking the list from its start
++	//(the list is not changed until the loads and spills are inserted below)
++	//An empty block has nothing to allocate (its one range would end at index -1)
++	if(basicBlock.statements.empty()) return;
++	m_allocStatements.clear();
++	for(auto& statement : basicBlock.statements)
++	{
++		m_allocStatements.push_back(&statement);
++	}
++
+ 	auto allocRanges = ComputeAllocationRanges(basicBlock);
+ 	for(const auto& allocRange : allocRanges)
+ 	{
+@@ -245,12 +255,9 @@ void CJitter::CommitRegisterAllocation(BASIC_BLOCK& basicBlock, const Allocation
+ 	auto& symbolTable = basicBlock.symbolTable;
+ 
+ 	//Replace all references to symbols by references to allocated registers
+-	for(const auto& statementInfo : IndexedStatementList(basicBlock.statements))
++	for(unsigned int statementIdx = allocRange.first; statementIdx <= allocRange.second; statementIdx++)
+ 	{
+-		auto& statement(statementInfo.statement);
+-		const auto& statementIdx(statementInfo.index);
+-		if(statementIdx < allocRange.first) continue;
+-		if(statementIdx > allocRange.second) break;
++		auto& statement = *m_allocStatements[statementIdx];
+ 
+ 		statement.VisitOperands(
+ 		    [&](SymbolRefPtr& symbolRef, bool) {
+@@ -303,12 +310,9 @@ void CJitter::AllocateGuestMemoryUnsafeSymbols(BASIC_BLOCK& basicBlock, const Al
+ {
+ 	//Sub ranges: statements between guest memory ops (the op ends its sub range)
+ 	std::vector<unsigned int> guestOpIndices;
+-	for(const auto& statementInfo : ConstIndexedStatementList(basicBlock.statements))
++	for(unsigned int statementIdx = allocRange.first; statementIdx <= allocRange.second; statementIdx++)
+ 	{
+-		const auto& statement(statementInfo.statement);
+-		const auto& statementIdx(statementInfo.index);
+-		if(statementIdx < allocRange.first) continue;
+-		if(statementIdx > allocRange.second) break;
++		auto& statement = *m_allocStatements[statementIdx];
+ 		if((statement.op == OP_GUESTLOAD) || (statement.op == OP_GUESTSTORE))
+ 		{
+ 			guestOpIndices.push_back(statementIdx);
+@@ -333,17 +337,14 @@ void CJitter::AllocateGuestMemoryUnsafeSymbols(BASIC_BLOCK& basicBlock, const Al
+ 
+ 		//Only unsafe symbols, not used by the guest memory op ending the sub range
+ 		//(they are loaded after the previous op and saved before the next one)
+-		for(const auto& statementInfo : ConstIndexedStatementList(basicBlock.statements))
++		const auto& lastStatement = *m_allocStatements[subRange.second];
++		if((lastStatement.op == OP_GUESTLOAD) || (lastStatement.op == OP_GUESTSTORE))
+ 		{
+-			const auto& statement(statementInfo.statement);
+-			if(statementInfo.index != subRange.second) continue;
+-			if((statement.op != OP_GUESTLOAD) && (statement.op != OP_GUESTSTORE)) break;
+-			statement.VisitOperands(
++			lastStatement.VisitOperands(
+ 			    [&](const SymbolRefPtr& symbolRef, bool) {
+ 				    auto symbolIterator = symbolRegAllocs.find(symbolRef->GetSymbol());
+ 				    if(symbolIterator != std::end(symbolRegAllocs)) symbolIterator->second.aliased = true;
+ 			    });
+-			break;
+ 		}
+ 		for(auto& symbolRegAllocPair : symbolRegAllocs)
+ 		{
+@@ -548,12 +549,9 @@ CJitter::AllocationRangeArray CJitter::ComputeAllocationRanges(const BASIC_BLOCK
+ 
+ void CJitter::ComputeLivenessForRange(const BASIC_BLOCK& basicBlock, const AllocationRange& allocRange, SymbolRegAllocInfo& symbolRegAllocs) const
+ {
+-	for(const auto& statementInfo : ConstIndexedStatementList(basicBlock.statements))
++	for(unsigned int statementIdx = allocRange.first; statementIdx <= allocRange.second; statementIdx++)
+ 	{
+-		const auto& statement(statementInfo.statement);
+-		unsigned int statementIdx(statementInfo.index);
+-		if(statementIdx < allocRange.first) continue;
+-		if(statementIdx > allocRange.second) break; //indices only grow
++		auto& statement = *m_allocStatements[statementIdx];
+ 
+ 		statement.VisitDestination(
+ 		    [&](const SymbolRefPtr& symbolRef, bool) {
+@@ -594,12 +592,9 @@ void CJitter::ComputeLivenessForRange(const BASIC_BLOCK& basicBlock, const Alloc
+ void CJitter::MarkAliasedSymbols(const BASIC_BLOCK& basicBlock, const AllocationRange& allocRange, SymbolRegAllocInfo& symbolRegAllocs, bool checkGuestMemoryOps) const
+ {
+ 	bool hasGuestMemoryOp = false;
+-	for(const auto& statementInfo : ConstIndexedStatementList(basicBlock.statements))
++	for(unsigned int statementIdx = allocRange.first; statementIdx <= allocRange.second; statementIdx++)
+ 	{
+-		auto& statement(statementInfo.statement);
+-		const auto& statementIdx(statementInfo.index);
+-		if(statementIdx < allocRange.first) continue;
+-		if(statementIdx > allocRange.second) break;
++		auto& statement = *m_allocStatements[statementIdx];
+ 		if(checkGuestMemoryOps && ((statement.op == OP_GUESTLOAD) || (statement.op == OP_GUESTSTORE)))
+ 		{
+ 			hasGuestMemoryOp = true;
+@@ -629,12 +624,9 @@ void CJitter::MarkAliasedSymbols(const BASIC_BLOCK& basicBlock, const Allocation
+ 		if(symbolRegAlloc.first->IsRelative()) relatives.push_back(&symbolRegAlloc);
+ 	}
+ 
+-	for(const auto& statementInfo : ConstIndexedStatementList(basicBlock.statements))
++	for(unsigned int statementIdx = allocRange.first; statementIdx <= allocRange.second; statementIdx++)
+ 	{
+-		auto& statement(statementInfo.statement);
+-		const auto& statementIdx(statementInfo.index);
+-		if(statementIdx < allocRange.first) continue;
+-		if(statementIdx > allocRange.second) break;
++		auto& statement = *m_allocStatements[statementIdx];
+ 		if(statement.op == OP_PARAM_RET)
+ 		{
+ 			//This symbol will end up being written to by the callee, thus will be aliased

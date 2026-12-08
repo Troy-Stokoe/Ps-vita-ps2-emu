@@ -446,6 +446,7 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--syscall-trace") && (i + 1 < argc)) CPS2OS::g_syscallTrace = std::atoi(argv[++i]); //the first N EE kernel calls to stderr
 		else if(!std::strcmp(argv[i], "--no-write-protect")) CEeExecutor::g_writeProtect = false; //EE code pages without page protection, as on the Vita (CEeExecutor::InvalidateCodePages)
 		else if(!std::strcmp(argv[i], "--one-sema-idle")) Ee::CIdleEvaluator::g_semaphoreGroups = false; //idle loops of one semaphore only (Ee::CIdleEvaluator::g_semaphoreGroups)
+		else if(!std::strcmp(argv[i], "--no-idle-across-irq")) Ee::CIdleEvaluator::g_acrossInterrupts = false; //rotation idle counts reset at every interrupt (Ee::CIdleEvaluator::g_acrossInterrupts)
 		else if(!std::strcmp(argv[i], "--no-yield-idle")) Ee::CIdleEvaluator::g_yieldLoops = false; //no idle detection of yield loops (Ee::CIdleEvaluator::g_yieldLoops)
 		else if(!std::strcmp(argv[i], "--no-pollsema-idle")) Ee::CIdleEvaluator::g_pollSemaLoops = false; //no idle detection of PollSema loops
 		else if(!std::strcmp(argv[i], "--no-branch-flag-exits")) CBasicBlock::EnableBranchFlagExits(false); //blocks ending in a conditional branch exit through nDelayedJumpAddr (the old exits)
