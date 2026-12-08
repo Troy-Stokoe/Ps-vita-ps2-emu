@@ -249,6 +249,11 @@ verify against the JIT, off by default).
   scan, 150 frames: **19.77 -> 19.34 ARM instructions per VU cycle** (-2.2%), 0 mismatches in
   38,897 runs; st cycleQuota 0.16 -> 0.09, st pipeTime 0.12 -> 0.08. 600 frames: 19.59 ->
   19.16 with the flag scan, 20.96 -> 20.33 without it (-3.0%), 0 mismatches in 615,986 runs each.
+- **Vita, 8 Dec 2026, at 500 MHz (PSVshell profile), `re4_skin=0`, flag scan and sink jumps
+  together:** `vuaot=2` on two boots 161,114 and 167,998 runs compared, 0 mismatches. A/B
+  (`vuaot=1`, 120 s, three pairs, off first): game frames 499/452/429 off, 487/427/426 on; VU1
+  thread busy 53.2/58.3/62.0% against 49.6/58.8/57.2%. No gain (the emulation thread is the
+  limit); both stay off.
 - Tried and dropped: copying the delay slot chain after a join for the way that stored a
   known branch target, so the reload of nDelayedJumpAddr and its branch fold. Every chain that
   passed the other checks (2,551 in 150 frames of builds) defines values used after it, so a copy needs phis at
