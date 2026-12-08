@@ -284,6 +284,8 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--iop-thread")) CPS2VM::g_parallelIop = true; //the IOP on its own thread
 		else if(!std::strcmp(argv[i], "--no-stay-in-slice")) Iop::CSubSystem::g_stayInSlice = false;
 		else if(!std::strcmp(argv[i], "--no-ee-stay-in-slice")) Ee::CSubSystem::g_stayInSlice = false;
+		else if(!std::strcmp(argv[i], "--syscall-cycles") && (i + 1 < argc)) Ee::CSubSystem::g_syscallCycles = std::atoi(argv[++i]); //EE cycles charged per real PS2 kernel call
+		else if(!std::strcmp(argv[i], "--iop-hle-cycles") && (i + 1 < argc)) Iop::CSubSystem::g_hleCallCycles = std::atoi(argv[++i]); //IOP cycles charged per emulated IOP BIOS/module call
 		else if(!std::strcmp(argv[i], "--regions")) CEmuSession::SetRegions(true);
 		else if(!std::strcmp(argv[i], "--tier2") || !std::strcmp(argv[i], "--tier2-interpret"))
 		{
@@ -460,6 +462,7 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--no-vu1-async-while-running")) CVpu::g_asyncWhileRunning = false; //queued VIF1 data waits for a running program to end
 		else if(!std::strcmp(argv[i], "--no-path3-past-stall")) CVpu::g_path3PastStall = false; //GIF DMA data queued behind a stalled VIF1 packet waits for it
 		else if(!std::strcmp(argv[i], "--no-poll-loop-idle")) CEeBasicBlock::g_pollLoopIdle = false; //polling loops over several blocks (timeouts) are not idle
+		else if(!std::strcmp(argv[i], "--no-poll-loop-calls")) CEeBasicBlock::g_pollLoopCalls = false; //polling loops calling constant-returning functions are not idle
 		else if(!std::strcmp(argv[i], "--vu1-async-no-p3sync")) CVpu::g_asyncPath3Sync = false; //PATH3 does not wait for queued VIF1 work
 		else if(!std::strcmp(argv[i], "--vu1-async-no-p3queue")) CVpu::g_asyncPath3Queue = false; //PATH3 waits for queued VIF1 work instead of queueing after it
 #ifdef VITAPS2_HAS_GL

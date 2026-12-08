@@ -1,0 +1,219 @@
+diff --git a/Source/ee/EeBasicBlock.cpp b/Source/ee/EeBasicBlock.cpp
+index 63f9ac8..ae01967 100644
+--- a/Source/ee/EeBasicBlock.cpp
++++ b/Source/ee/EeBasicBlock.cpp
+@@ -186,6 +186,55 @@ bool CEeBasicBlock::IsCodeIdleLoopBlock() const
+ //loop is treated as idle like the one-block pattern: the rest of the slice goes by, so a counter
+ //advances once a slice (a timeout comes later; a count compared with nothing is not accepted:
+ //a loop measuring time by counting would count wrong).
++//A function that only sets v0/v1 to constants and returns (jr ra), as an empty callback or hook
++//returning 0: a poll loop calling it is still a poll loop (g_pollLoopCalls; Namco Museum's menus
++//spent 53% of their EE time in such a loop). The registers it sets go in returnDefs.
++static bool IsConstantLeafFunction(CMIPS& context, uint32 address, uint32& returnDefs)
++{
++	returnDefs = 0;
++	bool returning = false;
++	for(uint32 i = 0; i < 8; i++, address += 4)
++	{
++		uint32 opcode = context.m_pMemoryMap->GetInstruction(address);
++		if(returning)
++		{
++			//The delay slot of jr ra
++		}
++		else if(opcode == 0x03E00008) //jr ra
++		{
++			returning = true;
++			continue;
++		}
++		if(opcode != 0)
++		{
++			uint32 op = opcode >> 26;
++			uint32 rs = (opcode >> 21) & 0x1F;
++			uint32 rt = (opcode >> 16) & 0x1F;
++			uint32 rd = (opcode >> 11) & 0x1F;
++			uint32 def = 0;
++			if(op == 0x00)
++			{
++				uint32 function = opcode & 0x3F;
++				//move from zero: or, addu, daddu with both sources $zero
++				if(((function == 0x25) || (function == 0x21) || (function == 0x2D)) && (rs == 0) && (rt == 0) && (((opcode >> 6) & 0x1F) == 0))
++					def = rd;
++				else
++					return false;
++			}
++			else if(((op == 0x09) || (op == 0x0D) || (op == 0x19)) && (rs == 0)) //addiu, ori, daddiu from $zero
++				def = rt;
++			else if((op == 0x0F) && (rs == 0)) //lui
++				def = rt;
++			else
++				return false;
++			if((def != 2) && (def != 3)) return false; //v0, v1 only
++			returnDefs |= (1u << def);
++		}
++		if(returning) return true;
++	}
++	return false;
++}
++
+ bool CEeBasicBlock::IsPollLoopRange(CMIPS& context, uint32 begin, uint32 end)
+ {
+ 	if(!g_pollLoopIdle) return false;
+@@ -217,6 +266,7 @@ bool CEeBasicBlock::IsPollLoopRange(CMIPS& context, uint32 begin, uint32 end)
+ 		uint8 use[2] = {0, 0};
+ 		uint32 target = 0;
+ 		bool counterStep = false;
++		uint32 postConstDefs = 0; //a delay slot of a call: what the called function sets (constants)
+ 	};
+ 	INSN insns[33];
+ 	uint32 counterDefs = 0;
+@@ -257,6 +307,19 @@ bool CEeBasicBlock::IsPollLoopRange(CMIPS& context, uint32 begin, uint32 end)
+ 			case 0x02: //j
+ 				if(!last) return false;
+ 				break;
++			case 0x03: //jal: a call to a function that only returns a constant
++			{
++				if(last || !g_pollLoopCalls) return false;
++				uint32 callTarget = context.m_pArch->GetInstructionEffectiveAddress(&context, address, opcode);
++				if((callTarget >= begin) && (callTarget <= end + 4)) return false;
++				uint32 returnDefs = 0;
++				if(!IsConstantLeafFunction(context, callTarget, returnDefs)) return false;
++				insn.kind = K_LUI; //ra: the same return address each time
++				insn.def = 31;
++				otherDefs |= (1u << 31) | returnDefs;
++				insns[i + 1].postConstDefs = returnDefs;
++				continue;
++			}
+ 			default:
+ 				return false;
+ 			}
+@@ -380,7 +443,19 @@ bool CEeBasicBlock::IsPollLoopRange(CMIPS& context, uint32 begin, uint32 end)
+ 		for(uint32 i = 0; i < count; i++)
+ 		{
+ 			const auto& insn = insns[i];
+-			if(insn.kind == K_NOP) continue;
++			auto applyCallDefs = [&]() {
++				for(uint32 reg = 2; reg <= 3; reg++)
++				{
++					if(!(insn.postConstDefs & (1u << reg))) continue;
++					state[reg] = S_INV;
++					defined |= (1u << reg);
++				}
++			};
++			if(insn.kind == K_NOP)
++			{
++				applyCallDefs();
++				continue;
++			}
+ 			for(auto use : insn.use)
+ 			{
+ 				if((use != 0) && !(defined & (1u << use))) carried |= (1u << use);
+@@ -419,6 +494,7 @@ bool CEeBasicBlock::IsPollLoopRange(CMIPS& context, uint32 begin, uint32 end)
+ 				state[insn.def] = result;
+ 				defined |= (1u << insn.def);
+ 			}
++			applyCallDefs();
+ 		}
+ 		//Values carried from one iteration to the next: the counter, or what does not change
+ 		bool stable = true;
+diff --git a/Source/ee/EeBasicBlock.h b/Source/ee/EeBasicBlock.h
+index 8072b1e..22ce610 100644
+--- a/Source/ee/EeBasicBlock.h
++++ b/Source/ee/EeBasicBlock.h
+@@ -15,6 +15,7 @@ public:
+ 	//A polling loop over several blocks (a timeout counter allowed) in [begin, end]: idle too
+ 	static bool IsPollLoopRange(CMIPS&, uint32 begin, uint32 end);
+ 	static inline bool g_pollLoopIdle = true;
++	static inline bool g_pollLoopCalls = true; //poll loops may call functions that only return a constant
+ 	static inline uint32 g_pollLoopBlocks = 0; //blocks compiled as the end of one
+ 
+ protected:
+diff --git a/Source/ee/Ee_SubSystem.cpp b/Source/ee/Ee_SubSystem.cpp
+index 744dfeb..ee14344 100644
+--- a/Source/ee/Ee_SubSystem.cpp
++++ b/Source/ee/Ee_SubSystem.cpp
+@@ -309,6 +309,7 @@ int CSubSystem::ExecuteCpu(int quota)
+ 			EmuProfile::CScope profileScope(EmuProfile::SECTION_EE_KERNEL);
+ 			if(m_EE.m_State.nHasException == MIPS_EXCEPTION_SYSCALL)
+ 			{
++				executed += KernelCallCycles();
+ 				m_os->HandleSyscall();
+ 			}
+ 			else
+@@ -319,6 +320,7 @@ int CSubSystem::ExecuteCpu(int quota)
+ 		}
+ 		if(m_EE.m_State.nHasException || m_EE.m_State.callMsEnabled || m_os->IsIdle() || CPS2OS::g_hleIdleRequest) return executed;
+ 		int remaining = quota - executed;
++		if(remaining <= 0) break; //the kernel call's cycles used up the quota
+ 		executed += (remaining - m_EE.m_executor->Execute(remaining));
+ 	}
+ 	if(m_EE.m_State.nHasException)
+@@ -327,6 +329,7 @@ int CSubSystem::ExecuteCpu(int quota)
+ 		switch(m_EE.m_State.nHasException)
+ 		{
+ 		case MIPS_EXCEPTION_SYSCALL:
++			executed += KernelCallCycles();
+ 			m_os->HandleSyscall();
+ 			break;
+ 		case MIPS_EXCEPTION_TLB:
+@@ -369,6 +372,20 @@ int CSubSystem::ExecuteCpu(int quota)
+ 	return executed;
+ }
+ 
++//g_syscallCycles: EE cycles a PS2 kernel call takes (exception entry, dispatch, the call, ERET).
++//The kernel is emulated in C++, so its calls took no emulated time at all: a game looping on
++//kernel calls (yield, semaphore polls) made hundreds of thousands of them per vblank, each
++//costing host time, and emulated time hardly moved (Silent Hill 2's movie: 515k calls/s,
++//1 vblank/s). Only real kernel calls count (number below 128, i-versions negative); the
++//emulator's own HLE calls (0x666.., 0x800.., 0xA00..) take none.
++int CSubSystem::KernelCallCycles() const
++{
++	if(g_syscallCycles <= 0) return 0;
++	uint32 func = m_EE.m_State.nGPR[CMIPS::V1].nV[0];
++	uint32 number = (func & 0x80000000) ? (0 - func) : func;
++	return (number < 128) ? g_syscallCycles : 0;
++}
++
+ bool CSubSystem::IsCpuIdle() const
+ {
+ 	return m_os->IsIdle() || m_isIdle;
+diff --git a/Source/ee/Ee_SubSystem.h b/Source/ee/Ee_SubSystem.h
+index 2337f3f..255fc4d 100644
+--- a/Source/ee/Ee_SubSystem.h
++++ b/Source/ee/Ee_SubSystem.h
+@@ -34,6 +34,10 @@ namespace Ee
+ 		//ExecuteCpu handles kernel calls and interrupt checks and goes on with its quota
+ 		//instead of returning after each one (on by default)
+ 		static inline bool g_stayInSlice = true;
++		//EE cycles charged for each real PS2 kernel call (0: none, as upstream; a real call takes
++		//more: exception entry, dispatch, ERET, and a thread switch saves 128-bit registers)
++		static inline int g_syscallCycles = 200;
++		int KernelCallCycles() const;
+ 		//Threaded VU1: wait (up to 20 ms) for the worker to finish what is queued at each
+ 		//vblank start (off by default). Off: the EE goes on preparing the next frame while
+ 		//VU1 works; games that wait for their drawing do it through VIF1 status or GS
+diff --git a/Source/iop/Iop_SubSystem.cpp b/Source/iop/Iop_SubSystem.cpp
+index 64879f4..1a7013c 100644
+--- a/Source/iop/Iop_SubSystem.cpp
++++ b/Source/iop/Iop_SubSystem.cpp
+@@ -553,6 +553,8 @@ int CSubSystem::ExecuteCpu(int quota)
+ 			switch(m_cpu.m_State.nHasException)
+ 			{
+ 			case MIPS_EXCEPTION_SYSCALL:
++				//The BIOS and modules are emulated in C++: their calls took no IOP time (g_hleCallCycles)
++				executed += g_hleCallCycles;
+ 				m_bios->HandleException();
+ 				assert(m_cpu.m_State.nHasException == MIPS_EXCEPTION_NONE);
+ 				break;
+diff --git a/Source/iop/Iop_SubSystem.h b/Source/iop/Iop_SubSystem.h
+index 52f3fd0..5e26691 100644
+--- a/Source/iop/Iop_SubSystem.h
++++ b/Source/iop/Iop_SubSystem.h
+@@ -33,6 +33,8 @@ namespace Iop
+ 		//ExecuteCpu handles kernel calls and interrupt checks and goes on with its quota
+ 		//instead of returning after each one (on by default)
+ 		static inline bool g_stayInSlice = true;
++		//IOP cycles charged for each call into the emulated BIOS or a module (0: none, as before)
++		static inline int g_hleCallCycles = 0;
+ 		void CountTicks(int);
+ 		//Profiling (CIopBios::g_callCounting): calls of CountTicks and microseconds in
+ 		//its parts: 0 root counters, 1 speed, 2 BIOS (modules), 3 DMA resume, 4 SPU2 IRQ line

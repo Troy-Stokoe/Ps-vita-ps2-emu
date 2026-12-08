@@ -682,6 +682,8 @@ namespace
 		else if(key == "syscall_trace") CPS2OS::g_syscallTrace = static_cast<uint32>(value); //the first N EE kernel calls in log.txt (CPS2OS::g_syscallTrace)
 		else if(key == "sema_group_idle") Ee::CIdleEvaluator::g_semaphoreGroups = value != 0; //idle loops of up to 4 semaphores in turn too (on)
 		else if(key == "yield_idle") Ee::CIdleEvaluator::g_yieldLoops = value != 0; //idle detection of yield loops (RotateThreadReadyQueue; on)
+		else if(key == "syscall_cycles") Ee::CSubSystem::g_syscallCycles = static_cast<int>(value); //EE cycles charged per real PS2 kernel call (200; 0 = none, as before)
+		else if(key == "iop_hle_cycles") Iop::CSubSystem::g_hleCallCycles = static_cast<int>(value); //IOP cycles charged per call into the emulated IOP BIOS or modules (0 = none)
 		else if(key == "pollsema_idle") Ee::CIdleEvaluator::g_pollSemaLoops = value != 0; //idle detection of PollSema loops (on)
 		else if(key == "split_cold") Jitter::CCodeGen_AArch32::SetSplitCold(value != 0); //hot/cold split: code after a block's last chained exit (out-of-cycles path, epilog, slow paths) goes to the top of the JIT pool (ARM code only)
 		else if(key == "thumb") Jitter::CCodeGen_AArch32::SetThumb(value != 0); //JIT code in Thumb-2 (CCodeGen_AArch32::SetThumb)
@@ -807,6 +809,7 @@ namespace
 		else if(key == "vu1_async_while_running") CVpu::g_asyncWhileRunning = value != 0; //the worker takes queued VIF1 data between a long program's slices (on)
 		else if(key == "path3_past_stall") CVpu::g_path3PastStall = value != 0; //GIF DMA data queued behind a stalled VIF1 packet goes to the GIF (on)
 		else if(key == "poll_loop_idle") CEeBasicBlock::g_pollLoopIdle = value != 0; //polling loops over several blocks (a timeout counter allowed) are idle (on)
+		else if(key == "poll_loop_calls") CEeBasicBlock::g_pollLoopCalls = value != 0; //polling loops may call functions that only return a constant (on)
 		else if(key == "vu1_async_path3_sync") CVpu::g_asyncPath3Sync = value != 0; //PATH3 waits for queued VIF1 work (on)
 		else if(key == "vu1_async_path3_queue") CVpu::g_asyncPath3Queue = value != 0; //PATH3 data queued after VIF1 work instead of waiting for it (on)
 		else if(key == "re4_vu1_hle") Re4Vu1Hle::Enable(value != 0); //RE4: world vertex program without VU1
