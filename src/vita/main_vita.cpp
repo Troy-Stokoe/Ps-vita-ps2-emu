@@ -32,6 +32,7 @@
 #include <string>
 #include <vector>
 
+#include <psp2/kernel/modulemgr.h>
 #include <psp2/ctrl.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
@@ -586,6 +587,94 @@ namespace
 	// (src/vita/clockprobe) checks that those words are inside ScePower's data and that the
 	// first holds the clock the system reports; otherwise the app stays at 444. The clock guard
 	// (above) watches temperature and battery after that. Log: ux0:data/VitaPS2/cpu500.txt.
+	// pmu_probe=SECONDS (measuring, vita-test-plan A4): the emulation thread's own ARM performance
+	// counters, once a second with each perf.csv row into ux0:data/VitaPS2/pmu.txt, for that many
+	// seconds. The Vita keeps the counters per thread and retail firmware has no ScePerf for user
+	// programs, so a kernel module (src/vita/pmuprobe) offers a system call that programs and reads
+	// the caller's counters; vitaps2_pmubridge.suprx hands the app its address. The emulation thread
+	// starts them and reads them each frame. Counters: cycles; Cortex-A9 events 0x60
+	// instruction-side stall cycles, 0x61 data-side stall cycles, 0x62 main TLB miss stall cycles,
+	// 0x68 instructions renamed, 0x03 L1 data refills, 0x01 L1 instruction refills.
+	uint32_t g_pmuProbeSeconds = 0;
+	uint32_t (*g_pmuCall)(uint32_t) = nullptr; //emulation thread only
+	uint64_t g_pmuDeadlineUs = 0;
+	std::atomic<uint64_t> g_pmuTotals[7] = {};
+
+	void StartPmuProbe() //on the emulation thread
+	{
+		static bool done = false;
+		if(done || !g_pmuProbeSeconds) return;
+		done = true;
+		std::FILE* file = std::fopen("ux0:data/VitaPS2/pmu.txt", "w");
+		if(!file) return;
+		char titleId[16] = "VTPS20000";
+		sceAppMgrAppParamGetString(0, 12 /* title ID */, titleId, sizeof(titleId));
+		char dir[48];
+		std::snprintf(dir, sizeof(dir), "ux0:app/%s", titleId);
+		char path[80];
+		SceIoStat stat;
+		std::snprintf(path, sizeof(path), "%s/vitaps2_pmuprobe.skprx", dir);
+		if(sceIoGetstat(path, &stat) < 0) std::snprintf(dir, sizeof(dir), "ux0:data/VitaPS2"); //an eboot pushed alone
+		std::snprintf(path, sizeof(path), "%s/vitaps2_pmuprobe.skprx", dir);
+		int kernel = taiLoadStartKernelModule(path, 0, nullptr, 0);
+		uint32_t (*call)(uint32_t) = nullptr;
+		void* destination = &call;
+		std::snprintf(path, sizeof(path), "%s/vitaps2_pmubridge.suprx", dir);
+		int status = 0;
+		int bridge = sceKernelLoadStartModule(path, sizeof(destination), &destination, 0, nullptr, &status);
+		std::fprintf(file, "pmu module %08X, bridge %08X, call %s\n", static_cast<unsigned int>(kernel), static_cast<unsigned int>(bridge), call ? "found" : "missing");
+		if(call)
+		{
+			uint32_t pmcr = call(0);
+			std::fprintf(file, "pmcr was %08X, counters %u, cycle counter now %u\n", static_cast<unsigned int>(pmcr), static_cast<unsigned int>((pmcr >> 11) & 31),
+			             static_cast<unsigned int>(call(1)));
+			g_pmuDeadlineUs = sceKernelGetProcessTimeWide() + static_cast<uint64_t>(g_pmuProbeSeconds) * 1000000;
+			g_pmuCall = call;
+		}
+		std::fprintf(file, "second cycles i_stall d_stall tlb_stall instructions l1d_refill l1i_refill\n");
+		std::fclose(file);
+	}
+
+	void ReadPmu() //each frame, on the emulation thread
+	{
+		static uint32_t last[7] = {};
+		static bool started = false;
+		if(!g_pmuCall) return;
+		if(sceKernelGetProcessTimeWide() > g_pmuDeadlineUs)
+		{
+			g_pmuCall(8);
+			g_pmuCall = nullptr;
+			return;
+		}
+		uint32_t now[7];
+		for(uint32_t i = 0; i < 7; i++) now[i] = g_pmuCall(i + 1);
+		uint32_t delta[7];
+		for(int i = 0; i < 7; i++) delta[i] = now[i] - last[i];
+		//a frame whose stall counts exceed its cycles saw the counters reset (seen on loads): skipped
+		bool sane = (delta[1] <= delta[0]) && (delta[2] <= delta[0]) && (delta[3] <= delta[0]) && (delta[4] <= 2 * delta[0]);
+		if(started && sane)
+			for(int i = 0; i < 7; i++) g_pmuTotals[i].fetch_add(delta[i], std::memory_order_relaxed);
+		started = true;
+		for(int i = 0; i < 7; i++) last[i] = now[i];
+	}
+
+	void SamplePmu() //once a second, with the perf.csv row
+	{
+		static uint64_t last[7] = {};
+		static uint32_t second = 0;
+		if(!g_pmuProbeSeconds || (second >= g_pmuProbeSeconds)) return;
+		uint64_t now[7];
+		for(int i = 0; i < 7; i++) now[i] = g_pmuTotals[i].load(std::memory_order_relaxed);
+		if(std::FILE* file = std::fopen("ux0:data/VitaPS2/pmu.txt", "a"))
+		{
+			std::fprintf(file, "%u", ++second);
+			for(int i = 0; i < 7; i++) std::fprintf(file, " %llu", static_cast<unsigned long long>(now[i] - last[i]));
+			std::fprintf(file, "\n");
+			std::fclose(file);
+		}
+		for(int i = 0; i < 7; i++) last[i] = now[i];
+	}
+
 	int g_cpuMhz = 0;
 
 	void ApplyCpuClock()
@@ -697,6 +786,7 @@ namespace
 		else if(key == "iop_thread") settings.iopThread = value != 0;
 		else if(key == "iop_core") settings.iopCore = value;
 		else if(key == "iop_priority") settings.iopPriority = value;
+		else if(key == "pmu_probe") g_pmuProbeSeconds = value; //seconds of the emulation thread's performance counters into pmu.txt (measuring, StartPmuProbe)
 		else if(key == "cpu_mhz") g_cpuMhz = static_cast<int>(value); //500: ask for 500 MHz (needs PSVshell; checked first, ApplyCpuClock), 0 leaves 444
 		else if(key == "clock_guard_c") g_clockGuardC = static_cast<int>(value); //above 444 MHz: back to 444 (or exit) at this battery temperature or low battery (42; 0 off)
 		else if(key == "spu_core") settings.spuCore = value;
@@ -1465,7 +1555,11 @@ namespace
 		// Third core: VU1 (the audio thread there is light)
 		// Cores: 0 = EE/IOP (the bottleneck, alone), 1 = UI/GPU, 2 = VU1 +
 		// SPU2 audio mixing + audio output.
-		config.emuThreadInit = []() { sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x10000 /* SCE_KERNEL_CPU_MASK_USER_0 */); };
+		config.emuThreadInit = []() {
+			sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x10000 /* SCE_KERNEL_CPU_MASK_USER_0 */);
+			StartPmuProbe();
+		};
+		config.frameHook = [](uint64_t, uint64_t) { ReadPmu(); };
 		config.vu1ThreadInit = []() { sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x40000 /* SCE_KERNEL_CPU_MASK_USER_2 */); };
 		// vu_split: the VU1 programs on their own thread (core 3), VIF1 stays on the worker
 		CVpu::g_programThreadInit = [splitCoreMask = VitaCores::Mask(settings.splitCore)]() {
@@ -2351,6 +2445,7 @@ namespace
 						}
 						std::fprintf(perfFile, "\n");
 						std::fflush(perfFile);
+						SamplePmu();
 						// Every 5 s: live big blocks by caller, with the heap's use (bigalloc.txt)
 						static uint32_t bigTicks = 0;
 						if(FastNewTracking() && ((bigTicks++ % 5) == 0))

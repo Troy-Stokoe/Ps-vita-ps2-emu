@@ -104,6 +104,19 @@ target_compile_definitions(vitaps2_clockprobe PRIVATE __VITA_KERNEL__)
 target_link_libraries(vitaps2_clockprobe taihenForKernel_stub taihenModuleUtils_stub SceIofilemgrForDriver_stub gcc)
 set_target_properties(vitaps2_clockprobe PROPERTIES LINK_FLAGS "-nostdlib")
 vita_create_self(vitaps2_clockprobe.skprx vitaps2_clockprobe CONFIG ${CMAKE_CURRENT_SOURCE_DIR}/src/vita/clockprobe/clockprobe.yml)
+# Measuring only (pmu_probe=SECONDS): the emulation thread's performance counters through a system
+# call (src/vita/pmuprobe/pmuprobe.c) that the app reaches through vitaps2_pmubridge.suprx
+add_executable(vitaps2_pmuprobe src/vita/pmuprobe/pmuprobe.c)
+target_compile_definitions(vitaps2_pmuprobe PRIVATE __VITA_KERNEL__)
+target_link_libraries(vitaps2_pmuprobe SceThreadmgrForDriver_stub gcc)
+set_target_properties(vitaps2_pmuprobe PROPERTIES LINK_FLAGS "-nostdlib")
+vita_create_self(vitaps2_pmuprobe.skprx vitaps2_pmuprobe CONFIG ${CMAKE_CURRENT_SOURCE_DIR}/src/vita/pmuprobe/pmuprobe.yml)
+vita_create_stubs(vitaps2_pmuprobe_stubs vitaps2_pmuprobe ${CMAKE_CURRENT_SOURCE_DIR}/src/vita/pmuprobe/pmuprobe.yml KERNEL)
+add_executable(vitaps2_pmubridge src/vita/pmuprobe/pmubridge.c)
+add_dependencies(vitaps2_pmubridge vitaps2_pmuprobe_stubs)
+target_link_libraries(vitaps2_pmubridge ${CMAKE_CURRENT_BINARY_DIR}/libvitaps2_pmuprobe_stub.a gcc)
+set_target_properties(vitaps2_pmubridge PROPERTIES LINK_FLAGS "-nostdlib")
+vita_create_self(vitaps2_pmubridge.suprx vitaps2_pmubridge CONFIG ${CMAKE_CURRENT_SOURCE_DIR}/src/vita/pmuprobe/pmubridge.yml)
 vita_create_vpk(${VITA_APP_NAME}.vpk ${VITA_TITLEID} eboot.bin
 	VERSION ${VITA_VERSION}
 	NAME ${VITA_APP_TITLE}
@@ -116,6 +129,8 @@ vita_create_vpk(${VITA_APP_NAME}.vpk ${VITA_TITLEID} eboot.bin
 	FILE assets/game_profiles.ini game_profiles.ini
 	FILE ${CMAKE_CURRENT_BINARY_DIR}/vitaps2_core3.skprx vitaps2_core3.skprx
 	FILE ${CMAKE_CURRENT_BINARY_DIR}/vitaps2_clockprobe.skprx vitaps2_clockprobe.skprx
+	FILE ${CMAKE_CURRENT_BINARY_DIR}/vitaps2_pmuprobe.skprx vitaps2_pmuprobe.skprx
+	FILE ${CMAKE_CURRENT_BINARY_DIR}/vitaps2_pmubridge.suprx vitaps2_pmubridge.suprx
 	FILE assets/brand/wordmark.a8 brand/wordmark.a8
 	FILE assets/brand/digit.a8 brand/digit.a8
 	FILE assets/brand/glow.a8 brand/glow.a8
