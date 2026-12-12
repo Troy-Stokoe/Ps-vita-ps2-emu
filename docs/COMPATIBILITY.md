@@ -203,6 +203,14 @@ Still open: Yakuza draws nothing on the Vita (the "first picture" is a black fra
   and VIF1 DMA channels) are compiled as idle like the one-block idle loop. Only loops that read
   memory, store nothing, leave on what they read and compare any counter with a bound qualify.
   `poll_loop_idle=0` / `--no-poll-loop-idle`. No change measured on the PC (RE4, Shrek 2, Sonic).
+  **Off by default since 2026-12-12** (`poll_loop_idle=1` / `--poll-loop-idle` turn it on): on the
+  Vita it took Resident Evil 4's gameplay from about 4 to 0.5 game fps. Emulated time ran about
+  2.5 times faster (27 against 11 VM fps) while the game drew almost nothing, with three times the
+  IOP dispatches; turning it off brought back 3.9 game fps from the same state. The setting is
+  decided when a block is compiled, and the JIT cache did not record it, so `poll_loop_idle=0`
+  tried on a warm cache changed nothing. The cache fingerprint now includes `poll_loop_idle` and
+  `poll_loop_calls`. Found by bisecting on the Vita: 85ab85e and 18fc9df about 4 game fps,
+  31855ad (this change) and later about 0.5.
 - **WaitPath3Delivered** (each idle EE slice) answers without reading the clock when VIF1 is
   stalled or nothing is outstanding; the clock costs several microseconds a read on the Vita.
 

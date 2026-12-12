@@ -809,7 +809,7 @@ namespace
 		else if(key == "vu_short_minmax") VUShared::g_shortComparable = value != 0; //MINI/MAX compare keys with one constant (same results; on since 28 Nov: SH2 VU1 366 to 351 ms)
 		else if(key == "vu1_async_while_running") CVpu::g_asyncWhileRunning = value != 0; //the worker takes queued VIF1 data between a long program's slices (on)
 		else if(key == "path3_past_stall") CVpu::g_path3PastStall = value != 0; //GIF DMA data queued behind a stalled VIF1 packet goes to the GIF (on)
-		else if(key == "poll_loop_idle") CEeBasicBlock::g_pollLoopIdle = value != 0; //polling loops over several blocks (a timeout counter allowed) are idle (on)
+		else if(key == "poll_loop_idle") CEeBasicBlock::g_pollLoopIdle = value != 0; //polling loops over several blocks (a timeout counter allowed) are idle (off: RE4 on the Vita 0.5 vs 3.9 game fps)
 		else if(key == "poll_loop_calls") CEeBasicBlock::g_pollLoopCalls = value != 0; //polling loops may call functions that only return a constant (on)
 		else if(key == "vu1_async_path3_sync") CVpu::g_asyncPath3Sync = value != 0; //PATH3 waits for queued VIF1 work (on)
 		else if(key == "vu1_async_path3_queue") CVpu::g_asyncPath3Queue = value != 0; //PATH3 data queued after VIF1 work instead of waiting for it (on)
@@ -2763,6 +2763,10 @@ static std::string GlDrawCostTest()
 int main()
 {
 	sceIoMkdir(DATA_PATH, 0777);
+	// Polling loops with a timeout counter are not idle by default (poll_loop_idle=1 turns it on): the
+	// skipped slice time likely runs the counter out sooner in real time than the device it waits for answers
+	// (Resident Evil 4: 0.5 against 3.9 game fps from the same state, 2026-12-12).
+	CEeBasicBlock::g_pollLoopIdle = false;
 	// Everything printed (ours and Play!'s) goes to a log file for bug reports.
 	if(std::freopen(LOG_PATH, "w", stdout)) setvbuf(stdout, nullptr, _IOLBF, 0);
 	if(std::freopen(LOG_PATH, "a", stderr)) setvbuf(stderr, nullptr, _IONBF, 0);

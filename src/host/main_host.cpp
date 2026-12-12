@@ -222,6 +222,9 @@ namespace
 
 int main(int argc, char** argv)
 {
+	// Polling loops with a timeout counter are not idle by default (--poll-loop-idle turns it on; see
+	// main_vita.cpp: Resident Evil 4 on the Vita 0.5 against 3.9 game fps).
+	CEeBasicBlock::g_pollLoopIdle = false;
 	if(argc < 2)
 	{
 		std::fprintf(stderr, "usage: %s <game.elf|game.iso> [--frames N] [--timeout SECONDS] [--out frame.ppm]\n", argv[0]);
@@ -462,7 +465,8 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--no-vu1-async")) CVpu::g_asyncVif1 = false;
 		else if(!std::strcmp(argv[i], "--no-vu1-async-while-running")) CVpu::g_asyncWhileRunning = false; //queued VIF1 data waits for a running program to end
 		else if(!std::strcmp(argv[i], "--no-path3-past-stall")) CVpu::g_path3PastStall = false; //GIF DMA data queued behind a stalled VIF1 packet waits for it
-		else if(!std::strcmp(argv[i], "--no-poll-loop-idle")) CEeBasicBlock::g_pollLoopIdle = false; //polling loops over several blocks (timeouts) are not idle
+		else if(!std::strcmp(argv[i], "--no-poll-loop-idle")) CEeBasicBlock::g_pollLoopIdle = false; //polling loops over several blocks (timeouts) are not idle (the default)
+		else if(!std::strcmp(argv[i], "--poll-loop-idle")) CEeBasicBlock::g_pollLoopIdle = true; //polling loops over several blocks (timeouts) are idle
 		else if(!std::strcmp(argv[i], "--no-poll-loop-calls")) CEeBasicBlock::g_pollLoopCalls = false; //polling loops calling constant-returning functions are not idle
 		else if(!std::strcmp(argv[i], "--vu1-async-no-p3sync")) CVpu::g_asyncPath3Sync = false; //PATH3 does not wait for queued VIF1 work
 		else if(!std::strcmp(argv[i], "--vu1-async-no-p3queue")) CVpu::g_asyncPath3Queue = false; //PATH3 waits for queued VIF1 work instead of queueing after it
