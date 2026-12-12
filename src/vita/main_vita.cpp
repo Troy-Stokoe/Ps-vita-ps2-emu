@@ -596,7 +596,14 @@ namespace
 	// instruction-side stall cycles, 0x61 data-side stall cycles, 0x62 main TLB miss stall cycles,
 	// 0x68 instructions renamed, 0x03 L1 data refills, 0x01 L1 instruction refills.
 	uint32_t g_pmuProbeSeconds = 0;
-	uint32_t (*g_pmuCall)(uint32_t) = nullptr; //emulation thread only
+	// pmu_events=1: the six event counters count instead 0x10 mispredicted branches, 0x12 predictable
+	// branches, 0x66 cycles the issue stage dispatches nothing, 0x67 cycles it is empty, 0x68
+	// instructions renamed, 0x72 load/store instructions
+	uint32_t g_pmuEventSet = 0;
+	// pmu_sections=1: the same counters also charged to the emulation thread's profiler sections
+	// (EmuProfile::g_pmuBySection), written to ux0:data/VitaPS2/pmu_sections.txt every 10 seconds
+	bool g_pmuSectionsWanted = false;
+	uint32_t (*g_pmuCall)(uint32_t, void*) = nullptr; //emulation thread only
 	uint64_t g_pmuDeadlineUs = 0;
 	std::atomic<uint64_t> g_pmuTotals[7] = {};
 
@@ -617,7 +624,7 @@ namespace
 		if(sceIoGetstat(path, &stat) < 0) std::snprintf(dir, sizeof(dir), "ux0:data/VitaPS2"); //an eboot pushed alone
 		std::snprintf(path, sizeof(path), "%s/vitaps2_pmuprobe.skprx", dir);
 		int kernel = taiLoadStartKernelModule(path, 0, nullptr, 0);
-		uint32_t (*call)(uint32_t) = nullptr;
+		uint32_t (*call)(uint32_t, void*) = nullptr;
 		void* destination = &call;
 		std::snprintf(path, sizeof(path), "%s/vitaps2_pmubridge.suprx", dir);
 		int status = 0;
@@ -625,13 +632,38 @@ namespace
 		std::fprintf(file, "pmu module %08X, bridge %08X, call %s\n", static_cast<unsigned int>(kernel), static_cast<unsigned int>(bridge), call ? "found" : "missing");
 		if(call)
 		{
-			uint32_t pmcr = call(0);
+			uint32_t pmcr = call(0, nullptr);
+			if(g_pmuEventSet == 1)
+			{
+				static const uint32_t events[6] = {0x10, 0x12, 0x66, 0x67, 0x68, 0x72};
+				for(uint32_t i = 0; i < 6; i++) call(0x1000 | (i << 8) | events[i], nullptr);
+			}
 			std::fprintf(file, "pmcr was %08X, counters %u, cycle counter now %u\n", static_cast<unsigned int>(pmcr), static_cast<unsigned int>((pmcr >> 11) & 31),
-			             static_cast<unsigned int>(call(1)));
+			             static_cast<unsigned int>(call(1, nullptr)));
+			if(g_pmuSectionsWanted)
+			{
+				static uint32_t (*s_call)(uint32_t, void*) = nullptr;
+				s_call = call;
+				EmuProfile::g_pmuRead = [](uint32* counters) { s_call(12, counters); };
+				//the reading's own cost: the smallest of 64 back-to-back pairs, per counter
+				for(auto& cost : EmuProfile::g_pmuReadCost) cost = ~0U;
+				for(int pair = 0; pair < 64; pair++)
+				{
+					uint32 a[7], b[7];
+					EmuProfile::g_pmuRead(a);
+					EmuProfile::g_pmuRead(b);
+					for(int i = 0; i < 7; i++) EmuProfile::g_pmuReadCost[i] = std::min(EmuProfile::g_pmuReadCost[i], b[i] - a[i]);
+				}
+				std::fprintf(file, "reading cost:");
+				for(int i = 0; i < 7; i++) std::fprintf(file, " %u", static_cast<unsigned int>(EmuProfile::g_pmuReadCost[i]));
+				std::fprintf(file, "\n");
+				EmuProfile::g_pmuSections = true;
+			}
 			g_pmuDeadlineUs = sceKernelGetProcessTimeWide() + static_cast<uint64_t>(g_pmuProbeSeconds) * 1000000;
 			g_pmuCall = call;
 		}
-		std::fprintf(file, "second cycles i_stall d_stall tlb_stall instructions l1d_refill l1i_refill\n");
+		std::fprintf(file, (g_pmuEventSet == 1) ? "second cycles mispredicts branches no_dispatch issue_empty instructions loadstores\n" :
+		                                         "second cycles i_stall d_stall tlb_stall instructions l1d_refill l1i_refill\n");
 		std::fclose(file);
 	}
 
@@ -642,12 +674,13 @@ namespace
 		if(!g_pmuCall) return;
 		if(sceKernelGetProcessTimeWide() > g_pmuDeadlineUs)
 		{
-			g_pmuCall(8);
+			EmuProfile::g_pmuSections = false;
+			g_pmuCall(8, nullptr);
 			g_pmuCall = nullptr;
 			return;
 		}
 		uint32_t now[7];
-		for(uint32_t i = 0; i < 7; i++) now[i] = g_pmuCall(i + 1);
+		for(uint32_t i = 0; i < 7; i++) now[i] = g_pmuCall(i + 1, nullptr);
 		uint32_t delta[7];
 		for(int i = 0; i < 7; i++) delta[i] = now[i] - last[i];
 		//a frame whose stall counts exceed its cycles saw the counters reset (seen on loads): skipped
@@ -673,6 +706,23 @@ namespace
 			std::fclose(file);
 		}
 		for(int i = 0; i < 7; i++) last[i] = now[i];
+		if(g_pmuSectionsWanted && (second % 10 == 0))
+			if(std::FILE* file = std::fopen("ux0:data/VitaPS2/pmu_sections.txt", "w"))
+			{
+				std::fprintf(file, "after %u s, %llu section changes, one in %u measured\n", second, static_cast<unsigned long long>(EmuProfile::g_pmuSectionSwitches),
+				             static_cast<unsigned int>(EmuProfile::g_pmuSectionEvery));
+				std::fprintf(file, (g_pmuEventSet == 1) ? "section intervals cycles mispredicts branches no_dispatch issue_empty instructions loadstores\n" :
+				                                         "section intervals cycles i_stall d_stall tlb_stall instructions l1d_refill l1i_refill\n");
+				for(unsigned int section = 0; section < EmuProfile::SECTION_COUNT; section++)
+				{
+					const auto& row = EmuProfile::g_pmuBySection[section];
+					if(row[0] == 0) continue;
+					std::fprintf(file, "%s %llu", EmuProfile::GetSectionName(section), static_cast<unsigned long long>(EmuProfile::g_pmuSectionIntervals[section]));
+					for(unsigned int k = 0; k <= EmuProfile::PMU_SECTION_EVENTS; k++) std::fprintf(file, " %llu", static_cast<unsigned long long>(row[k]));
+					std::fprintf(file, "\n");
+				}
+				std::fclose(file);
+			}
 	}
 
 	int g_cpuMhz = 0;
@@ -786,6 +836,8 @@ namespace
 		else if(key == "iop_thread") settings.iopThread = value != 0;
 		else if(key == "iop_core") settings.iopCore = value;
 		else if(key == "iop_priority") settings.iopPriority = value;
+		else if(key == "pmu_sections") g_pmuSectionsWanted = value != 0; //pmu_probe's counters by profiler section too
+		else if(key == "pmu_events") g_pmuEventSet = value; //which counters pmu_probe reads (0 stalls, 1 branches and issue)
 		else if(key == "pmu_probe") g_pmuProbeSeconds = value; //seconds of the emulation thread's performance counters into pmu.txt (measuring, StartPmuProbe)
 		else if(key == "cpu_mhz") g_cpuMhz = static_cast<int>(value); //500: ask for 500 MHz (needs PSVshell; checked first, ApplyCpuClock), 0 leaves 444
 		else if(key == "clock_guard_c") g_clockGuardC = static_cast<int>(value); //above 444 MHz: back to 444 (or exit) at this battery temperature or low battery (42; 0 off)

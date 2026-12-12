@@ -1,0 +1,79 @@
+diff --git a/Source/EmuProfile.h b/Source/EmuProfile.h
+--- a/Source/EmuProfile.h
++++ b/Source/EmuProfile.h
+@@ -198,6 +198,62 @@ namespace EmuProfile
+ 	inline std::atomic<uint32> g_unpackValues[16];
+ 	inline std::atomic<uint32> g_unpackMasked, g_unpackMode, g_unpackCycle;
+ 
++	//Performance counters by section (measuring, Vita pmu_sections): one interval between two section
++	//changes of the emulation thread in g_pmuSectionEvery is measured (the counters read through
++	//g_pmuRead, a system call on the Vita: the user mode can't select them) and charged, less the
++	//reading's own cost (g_pmuReadCost, measured at the start), to its section. Sampled so that the
++	//readings cost about 1%.
++	constexpr unsigned int PMU_SECTION_EVENTS = 6;
++	inline bool g_pmuSections = false;
++	inline uint64 g_pmuBySection[SECTION_COUNT][PMU_SECTION_EVENTS + 1] = {};
++	inline uint64 g_pmuSectionIntervals[SECTION_COUNT] = {};
++	inline uint64 g_pmuSectionSwitches = 0;
++	inline uint32 g_pmuSectionEvery = 16;
++	inline uint32 g_pmuReadCost[PMU_SECTION_EVENTS + 1] = {};
++	inline void (*g_pmuRead)(uint32* counters) = nullptr;
++	inline void PmuSectionChange(unsigned int leaving, unsigned int entering)
++	{
++#if defined(__vita__)
++		static uint32 start[PMU_SECTION_EVENTS + 1];
++		static bool open = false;
++		static unsigned int openSection = 0;
++		static uint32 count = 0;
++		if(CurrentThreadKey() != g_eeThreadKey) return;
++		g_pmuSectionSwitches++;
++		if(open)
++		{
++			uint32 now[PMU_SECTION_EVENTS + 1];
++			g_pmuRead(now);
++			open = false;
++			if((leaving == openSection) && (leaving < SECTION_COUNT))
++			{
++				for(unsigned int i = 0; i <= PMU_SECTION_EVENTS; i++)
++				{
++					uint32 delta = now[i] - start[i];
++					g_pmuBySection[leaving][i] += (delta > g_pmuReadCost[i]) ? (delta - g_pmuReadCost[i]) : 0;
++				}
++				g_pmuSectionIntervals[leaving]++;
++			}
++		}
++		static uint32 next = 1;
++		if(++count >= next)
++		{
++			//a random stride of 1 to 2 * g_pmuSectionEvery - 1 changes: a fixed one meets the same change of a
++			//repeating pattern (the EE slice loop) every time
++			static uint32 random = 0x12345678;
++			random = random * 1664525 + 1013904223;
++			count = 0;
++			next = 1 + ((random >> 16) % (2 * g_pmuSectionEvery - 1));
++			openSection = entering;
++			open = true;
++			g_pmuRead(start);
++		}
++#else
++		(void)leaving;
++		(void)entering;
++#endif
++	}
++
+ 	class CScope
+ 	{
+ 	public:
+@@ -205,10 +261,12 @@ namespace EmuProfile
+ 		    : m_target(CurrentSection())
+ 		    , m_previous(m_target.load(std::memory_order_relaxed))
+ 		{
++			if(g_pmuSections) PmuSectionChange(m_previous, section);
+ 			m_target.store(section, std::memory_order_relaxed);
+ 		}
+ 		~CScope()
+ 		{
++			if(g_pmuSections) PmuSectionChange(m_target.load(std::memory_order_relaxed), m_previous);
+ 			m_target.store(m_previous, std::memory_order_relaxed);
+ 		}
+ 		CScope(const CScope&) = delete;

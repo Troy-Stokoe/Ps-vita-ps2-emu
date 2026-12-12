@@ -7,7 +7,7 @@
 #include <psp2/kernel/modulemgr.h>
 #include <stdint.h>
 
-uint32_t vitaps2PmuCall(uint32_t op);
+uint32_t vitaps2PmuCall(uint32_t op, void *user);
 
 void _start() __attribute__((weak, alias("module_start")));
 int module_start(SceSize args, void *argp)

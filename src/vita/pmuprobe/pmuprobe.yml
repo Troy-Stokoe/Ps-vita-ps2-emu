@@ -1,4 +1,4 @@
-vitaps2_pmuprobe:
+vitaps2_pmuprobe4:
   attributes: 0
   version:
     major: 1
@@ -7,7 +7,7 @@ vitaps2_pmuprobe:
     start: module_start
     stop: module_stop
   libraries:
-    vitaps2_pmuprobe:
+    vitaps2_pmuprobe4:
       syscall: true
       functions:
         - vitaps2PmuCall
