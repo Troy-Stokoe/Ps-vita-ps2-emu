@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include "GsMemory.h"
 #include "GsSurface.h"
@@ -548,6 +549,18 @@ void CGSH_Hardware::MarkNewFrame()
 {
 	FlushBatch();
 	m_frameNumber++;
+#ifndef __vita__
+	if(!g_targetListFile && std::getenv("VITAPS2_TARGET_LIST")) g_targetListFile = stderr;
+#endif
+	if(g_targetListFile && ((m_frameNumber % 120) == 0))
+	{
+		//diagnostics: the live render targets (address/width psm size, rows valid and drawn, frames since use)
+		std::fprintf(g_targetListFile, "targets f%u: %u live, %u pooled\n", m_frameNumber, static_cast<unsigned>(m_targets.size()), static_cast<unsigned>(m_targetPool.size()));
+		for(const auto& t : m_targets)
+			std::fprintf(g_targetListFile, "  %06X/%u psm%02X %ux%u valid %u drawn %u idle %u%s\n", t->fbp, t->fbw, t->psm, t->width, t->height,
+			             t->validRows, t->drawnRows, m_frameNumber - t->lastUseFrame, t->depthUsed ? " depth" : "");
+		std::fflush(g_targetListFile);
+	}
 	if(g_targetPoolLru)
 	{
 		//target_pool_lru: pooled targets not reused for a while give their memory back
@@ -905,7 +918,38 @@ CGSH_Hardware::TARGET* CGSH_Hardware::FindTarget(uint32 fbp, uint32 fbw, uint32 
 		m_targets.push_back(std::move(old));
 	}
 	if(!partial.empty() || !front.empty()) m_stateApplied = false;
+	RemoveDuplicateTargets();
 	return created;
+}
+
+void CGSH_Hardware::RemoveDuplicateTargets()
+{
+	// One target per address and layout: FindTarget only ever finds the first, so an older one at
+	// the same place is never used again, and the overlap removal only sees valid rows, so one
+	// whose rows all went back to GS memory (textures written over it) was never deleted either.
+	// Resident Evil 4 on the Vita: a 512x256 target at 0x390000 (made there anew, or moved there
+	// when the front of a taller one was trimmed) every ~60 frames, until the GPU memory ran out.
+	// The newest (last in the list) stays; an older one with GPU-only pixels goes back first.
+	for(size_t i = m_targets.size(); i-- > 0;)
+	{
+		const TARGET& newer = *m_targets[i];
+		for(size_t j = 0; j < i;)
+		{
+			TARGET& old = *m_targets[j];
+			if((old.fbp == newer.fbp) && (old.fbw == newer.fbw) && (PsmClass(old.psm) == PsmClass(newer.psm)))
+			{
+				if(old.gpuDirty) DownloadTarget(old);
+				DeleteTarget(old);
+				m_targets.erase(m_targets.begin() + j);
+				m_stats.replacedTargets++;
+				i--;
+			}
+			else
+			{
+				j++;
+			}
+		}
+	}
 }
 
 void CGSH_Hardware::TrimTargetFront(TARGET& target, uint32 rows)

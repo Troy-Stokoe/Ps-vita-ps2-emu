@@ -116,6 +116,7 @@ public:
 		uint32 pointsDrawn = 0;        //points drawn as points
 		uint32 relayouts = 0;
 		uint32 partialRelayouts = 0;  //old targets the new one started inside, copied on the GPU and shrunk (W1)
+		uint32 replacedTargets = 0;   //targets left at the address of a new one (same layout, too small) and deleted
 		uint32 alphaClutPasses = 0;    //alpha index textures converted on the GPU          //targets copied into a new layout on the GPU
 		uint32 contentTextureHits = 0; //textures found by content (see BindTexture)
 		uint32 redundantStateChanges = 0; //state rewrites that did not break batching //state changes with a blend GL cannot express
@@ -395,6 +396,7 @@ public:
 	//1024-wide targets from its menus in the pool for good while the 256x512/256x384 targets it
 	//uses every frame were created and deleted twice a game frame)
 	static inline bool g_targetPoolLru = true;
+	static inline std::FILE* g_targetListFile = nullptr; //live render targets every 120 frames (host env VITAPS2_TARGET_LIST, Vita target_list=1)
 	//host --readback-liveness: GS memory blocks (256 bytes) filled by read-backs, and whether anything
 	//reads them before a later read-back replaces them (what a deferred read-back could skip)
 	static inline bool g_readbackLiveness = false;
@@ -845,6 +847,7 @@ private:
 	// W1: drops the first rows (whole page rows): the target starts after them
 	void TrimTargetFront(TARGET&, uint32 rows);
 	void RemoveTargetsOverlapping(const TARGET* except, uint32 start, uint32 size);
+	void RemoveDuplicateTargets();
 	void EnsureValidRows(TARGET&, uint32 rows);
 	// Rows a transfer rewrote in another layout: uploaded when used (stale range).
 	void MarkRowsStale(TARGET&, uint32 rowBegin, uint32 rowEnd);
