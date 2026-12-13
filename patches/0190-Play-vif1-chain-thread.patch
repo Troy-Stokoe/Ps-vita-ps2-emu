@@ -1,0 +1,409 @@
+diff --git a/Source/ee/Dmac_Channel.h b/Source/ee/Dmac_Channel.h
+--- a/Source/ee/Dmac_Channel.h
++++ b/Source/ee/Dmac_Channel.h
+@@ -102,12 +102,19 @@
+ 
+ 		void ExecuteSourceChainTransfer(bool);
+ 		void ClearSTR();
++		void SignalEnd();
+ 	public:
+ 		//vif_zero_copy: channel 1's end (STR cleared to the EE, D_STAT bit) waits until VIF1 took its data
+ 		std::function<bool(bool)> m_endReady;
+ 		bool m_endHeld = false;
+ 		bool ReleaseHeldEnd(bool wait);
+ 		static inline uint64 g_endHolds = 0, g_endWaits = 0;
++		//vif1_chain_thread: a source chain walked by CDMAC's chain thread. ClearSTR there keeps the end (m_offEnd) for the
++		//EE: its D_STAT bit and CP condition are set when the EE joins the walk (CDMAC::JoinChain)
++		bool m_offWalk = false;
++		bool m_offEnd = false;
++		static inline thread_local bool t_chainThread = false; //set on CDMAC's chain thread
++		void FinishOffloadedEnd();
+ 
+ 	private:
+ 
+diff --git a/Source/ee/Dmac_Channel.cpp b/Source/ee/Dmac_Channel.cpp
+--- a/Source/ee/Dmac_Channel.cpp
++++ b/Source/ee/Dmac_Channel.cpp
+@@ -33,6 +33,8 @@
+ 
+ void CChannel::Reset()
+ {
++	m_offWalk = false;
++	m_offEnd = false;
+ 	m_endHeld = false;
+ 	memset(&m_CHCR, 0, sizeof(CHCR));
+ 	m_nMADR = 0;
+@@ -114,6 +116,8 @@
+ 			m_nSCCTRL |= SCCTRL_INITXFER;
+ 		}
+ 		m_nSCCTRL &= ~SCCTRL_RETTOP;
++		//vif1_chain_thread: the walk runs on the chain thread while the EE runs on
++		if((m_number == CDMAC::CHANNEL_ID_VIF1) && m_dmac.OffloadChain()) return;
+ 		Execute();
+ 	}
+ }
+@@ -598,7 +602,23 @@
+ void CChannel::ClearSTR()
+ {
+ 	m_CHCR.nSTR = ~m_CHCR.nSTR;
++	if(m_offWalk)
++	{
++		m_offEnd = true;
++		return;
++	}
++	SignalEnd();
++}
+ 
++void CChannel::FinishOffloadedEnd()
++{
++	if(!m_offEnd) return;
++	m_offEnd = false;
++	SignalEnd();
++}
++
++void CChannel::SignalEnd()
++{
+ 	if(m_endReady && !m_endReady(false))
+ 	{
+ 		//Held only while the EE cannot see it: no interrupt for it, no BC0F condition on it
+diff --git a/Source/ee/DMAC.h b/Source/ee/DMAC.h
+--- a/Source/ee/DMAC.h
++++ b/Source/ee/DMAC.h
+@@ -4,6 +4,11 @@
+ #include "zip/ZipArchiveWriter.h"
+ #include "zip/ZipArchiveReader.h"
+ #include "Dmac_Channel.h"
++#include <atomic>
++#include <condition_variable>
++#include <functional>
++#include <mutex>
++#include <thread>
+ 
+ class CMIPS;
+ 
+@@ -108,7 +113,7 @@
+ 	};
+ 
+ 	CDMAC(uint8*, uint8*, uint8*, uint8*, CMIPS&);
+-	virtual ~CDMAC() = default;
++	virtual ~CDMAC();
+ 
+ 	void Reset();
+ 
+@@ -116,6 +121,21 @@
+ 	//VIF1's channel: called after each pass (vif_publish_batch)
+ 	void SetVif1ExecutedHandler(const std::function<void()>& handler) { m_D1.m_executed = handler; }
+ 	void SetVif1EndReadyHandler(const std::function<bool(bool)>& handler) { m_D1.m_endReady = handler; }
++	//vif1_chain_thread: VIF1 source chains are walked on a thread of their own (asynchronous VIF1 only). The EE runs on
++	//and joins the walk (JoinChain) before it touches DMAC, VIF, GIF, GS or VU1 state, when the walk is done (at a
++	//tick count) or after g_chainBudget EE cycles. Until then the transfer is in progress to the EE (no end yet)
++	static inline bool g_chainThread = false;
++	static inline int32 g_chainBudget = 6000000;
++	static inline std::function<void()> g_chainThreadInit; //Vita: core and priority
++	static inline std::atomic<uint64> g_chainsOffloaded{0}, g_chainJoinWaits{0}, g_chainJoinWaitUs{0}, g_chainForced{0}, g_chainWalkUs{0};
++	std::function<bool()> m_chainAllowed;
++	bool OffloadChain();
++	void JoinChain(uint32 reason = 0);
++	//EE waits by what joined: 0 other, 1 VIF1 registers, 2 VIF1 DMA registers, 3 GIF and GIF DMA, 4 GS, 5 other DMAC, 6 VU1, 7 other IO
++	static inline std::atomic<uint64> g_chainWaitReasons[8];
++	bool IsChainActive() const { return m_chainActive; }
++	bool ChainBusy() const { return m_chainActive && (m_chainState.load() != 2); }
++	void CountChainTicks(int ticks);
+ 	bool IsVif1Mfifo() const { return m_D_CTRL.mfd == 2; }
+ 
+ 	uint32 GetRegister(uint32);
+@@ -233,4 +253,14 @@
+ 
+ 	Dmac::DmaReceiveHandler m_receiveDma5;
+ 	Dmac::DmaReceiveHandler m_receiveDma6;
++	void ChainThreadProc();
++	void StopChainThread();
++	std::thread m_chainThreadHandle;
++	std::mutex m_chainMutex;
++	std::condition_variable m_chainCondition;
++	std::atomic<uint32> m_chainState{0}; //0 idle, 1 walk posted, 2 walk done
++	bool m_chainStop = false;
++	bool m_chainActive = false;
++	int64 m_chainTicks = 0;
++
+ };
+diff --git a/Source/ee/DMAC.cpp b/Source/ee/DMAC.cpp
+--- a/Source/ee/DMAC.cpp
++++ b/Source/ee/DMAC.cpp
+@@ -1,5 +1,6 @@
+ #include <cstring>
+ #include <stdio.h>
++#include <chrono>
+ #include "DMAC.h"
+ #include "../Ps2Const.h"
+ #include "Log.h"
+@@ -91,6 +92,7 @@
+ 
+ void CDMAC::Reset()
+ {
++	JoinChain();
+ 	m_D_CTRL <<= 0;
+ 	m_D_STAT = 0;
+ 	m_D_ENABLE = 0;
+@@ -1001,6 +1003,7 @@
+ 
+ void CDMAC::LoadState(Framework::CZipArchiveReader& archive)
+ {
++	JoinChain();
+ 	CRegisterStateFile registerFile(*archive.BeginReadFile(STATE_REGS_XML));
+ 	m_D_CTRL <<= registerFile.GetRegister32(STATE_REGS_CTRL);
+ 	m_D_STAT = registerFile.GetRegister32(STATE_REGS_STAT);
+@@ -1033,6 +1036,7 @@
+ 
+ void CDMAC::SaveState(Framework::CZipArchiveWriter& archive)
+ {
++	JoinChain();
+ 	if(m_D1.m_endHeld) m_D1.ReleaseHeldEnd(true);
+ 	auto registerFile = std::make_unique<CRegisterStateFile>(STATE_REGS_XML);
+ 	registerFile->SetRegister32(STATE_REGS_CTRL, m_D_CTRL);
+@@ -1235,3 +1239,104 @@
+ 
+ #undef LOG_SET
+ }
++
++CDMAC::~CDMAC()
++{
++	StopChainThread();
++}
++
++bool CDMAC::OffloadChain()
++{
++	if(!g_chainThread || m_chainActive) return false;
++	//Source chains from memory only: not MFIFO (its ring is refilled while the channel runs), not a stall drain
++	//channel (D_STADR moves with other channels), not while channels are held (CPND)
++	if((m_D1.m_CHCR.nMOD != 1) && (m_D1.m_CHCR.nMOD != 3)) return false;
++	if(m_D1.m_CHCR.nDIR != Dmac::CChannel::CHCR_DIR_FROM) return false;
++	if(m_D_ENABLE & ENABLE_CPND) return false;
++	if(m_D_CTRL.mfd == 2) return false;
++	if(m_D_CTRL.std == D_CTRL_STD_VIF1) return false;
++	if(m_D1.m_endHeld) return false;
++	if(!m_chainAllowed || !m_chainAllowed()) return false;
++	if(!m_chainThreadHandle.joinable())
++	{
++		m_chainStop = false;
++		m_chainThreadHandle = std::thread([this]() {
++			if(g_chainThreadInit) g_chainThreadInit();
++			Dmac::CChannel::t_chainThread = true;
++			ChainThreadProc();
++		});
++	}
++	m_chainActive = true;
++	m_chainTicks = 0;
++	m_D1.m_offWalk = true;
++	{
++		std::lock_guard<std::mutex> lock(m_chainMutex);
++		m_chainState.store(1, std::memory_order_release);
++	}
++	m_chainCondition.notify_one();
++	g_chainsOffloaded.fetch_add(1, std::memory_order_relaxed);
++	return true;
++}
++
++void CDMAC::ChainThreadProc()
++{
++	while(true)
++	{
++		{
++			std::unique_lock<std::mutex> lock(m_chainMutex);
++			m_chainCondition.wait(lock, [this]() { return m_chainStop || (m_chainState.load(std::memory_order_acquire) == 1); });
++			if(m_chainStop) break;
++		}
++		auto start = std::chrono::steady_clock::now();
++		m_D1.Execute();
++		g_chainWalkUs.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count(), std::memory_order_relaxed);
++		m_chainState.store(2, std::memory_order_release);
++	}
++}
++
++void CDMAC::StopChainThread()
++{
++	if(!m_chainThreadHandle.joinable()) return;
++	JoinChain();
++	{
++		std::lock_guard<std::mutex> lock(m_chainMutex);
++		m_chainStop = true;
++	}
++	m_chainCondition.notify_one();
++	m_chainThreadHandle.join();
++}
++
++void CDMAC::JoinChain(uint32 reason)
++{
++	if(!m_chainActive) return;
++	if(m_chainState.load(std::memory_order_acquire) != 2)
++	{
++		auto start = std::chrono::steady_clock::now();
++		for(uint32 spins = 1; m_chainState.load(std::memory_order_acquire) != 2; spins++)
++		{
++			if((spins & 63) == 0) std::this_thread::yield();
++		}
++		g_chainJoinWaits.fetch_add(1, std::memory_order_relaxed);
++		g_chainWaitReasons[reason & 7].fetch_add(1, std::memory_order_relaxed);
++		g_chainJoinWaitUs.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count(), std::memory_order_relaxed);
++	}
++	m_chainState.store(0, std::memory_order_relaxed);
++	m_chainActive = false;
++	m_D1.m_offWalk = false;
++	m_D1.FinishOffloadedEnd();
++}
++
++void CDMAC::CountChainTicks(int ticks)
++{
++	if(!m_chainActive) return;
++	m_chainTicks += ticks;
++	if(m_chainState.load(std::memory_order_acquire) == 2)
++	{
++		JoinChain();
++	}
++	else if(m_chainTicks >= g_chainBudget)
++	{
++		g_chainForced.fetch_add(1, std::memory_order_relaxed);
++		JoinChain();
++	}
++}
+diff --git a/Source/ee/Ee_SubSystem.h b/Source/ee/Ee_SubSystem.h
+--- a/Source/ee/Ee_SubSystem.h
++++ b/Source/ee/Ee_SubSystem.h
+@@ -106,6 +106,24 @@
+ 
+ 		void SetupEePageTable();
+ 
++		//vif1_chain_thread: the EE joins the chain walk before IO that may touch DMAC, VIF, GIF or GS state
++		void JoinChainFor(uint32 address)
++		{
++			if(!m_dmac.IsChainActive()) return;
++			if(address < 0x10003000) return;                           //timers, IPU
++			if((address >= 0x1000B000) && (address < 0x1000E000)) return; //DMA channels 3 to 9 (IPU, SIF, SPR)
++			if((address == 0x1000E010) || (address == 0x1000E020)) return; //D_STAT, D_PCR: the walk leaves them alone (channel 1's end comes at the join)
++			if((address >= 0x1000F000) && (address < 0x1000F020)) return; //INTC
++			if((address >= 0x1000F200) && (address < 0x1000F300)) return; //SIF
++			uint32 reason = 7;
++			if((address >= 0x10003C00) && (address < 0x10004000)) reason = 1;
++			else if((address >= 0x10005000) && (address < 0x10006000)) reason = 1;
++			else if((address >= 0x10009000) && (address < 0x1000A000)) reason = 2;
++			else if(((address >= 0x10003000) && (address < 0x10003800)) || ((address >= 0x10006000) && (address < 0x10007000)) || ((address >= 0x1000A000) && (address < 0x1000B000))) reason = 3;
++			else if(address >= 0x12000000) reason = 4;
++			else if(((address >= 0x1000E000) && (address < 0x1000F000)) || ((address >= 0x1000F500) && (address < 0x1000F600))) reason = 5;
++			m_dmac.JoinChain(reason);
++		}
+ 		uint32 IOPortReadHandler(uint32);
+ 		uint32 IOPortReadHandlerImpl(uint32);
+ 		static bool IsWaitStatusRegister(uint32);
+diff --git a/Source/ee/Ee_SubSystem.cpp b/Source/ee/Ee_SubSystem.cpp
+--- a/Source/ee/Ee_SubSystem.cpp
++++ b/Source/ee/Ee_SubSystem.cpp
+@@ -166,6 +166,7 @@
+ 		if(CVpu::g_vifZeroCopy && CVpu::g_refHold) ready = m_vpu1->RefsConsumed(wait) && ready;
+ 		return ready;
+ 	});
++	m_dmac.m_chainAllowed = [this]() { return m_vpu1->IsAsync(); };
+ 	m_dmac.SetVif1ExecutedHandler([this]() { if(CVpu::g_publishBatch > 1) m_vpu1->PublishPending(); });
+ 	m_dmac.SetChannelTransferFunction(CDMAC::CHANNEL_ID_GIF,
+ 	                                  [this](uint32 address, uint32 qwc, uint32 direction, bool tagIncluded) {
+@@ -404,6 +405,9 @@
+ void CSubSystem::CountTicks(int ticks)
+ {
+ 	EmuProfile::CScope profileScope(EmuProfile::SECTION_EE_TICKS);
++	m_dmac.CountChainTicks(ticks);
++	//vif1_chain_thread: VIF1 and GIF DMA (both queue VIF1 work) wait while the chain thread walks a chain
++	bool chainActive = m_dmac.IsChainActive();
+ 	if(m_vpu0->IsVuReady() || (m_vpu0->IsVuRunning() && !m_vpu0->GetVif().IsWaitingForProgramEnd()))
+ 	{
+ 		m_dmac.ResumeDMA0();
+@@ -417,17 +421,17 @@
+ 		//in 900 vblanks with the thread, 393 without.
+ 		m_vpu1->Sync(2);
+ 	}
+-	if(vif1Async || m_vpu1->IsVuReady() || (m_vpu1->IsVuRunning() && !m_vpu1->GetVif().IsWaitingForProgramEnd()))
++	if(!chainActive && (vif1Async || m_vpu1->IsVuReady() || (m_vpu1->IsVuRunning() && !m_vpu1->GetVif().IsWaitingForProgramEnd())))
+ 	{
+ 		m_dmac.ResumeDMA1();
+ 	}
+-	m_dmac.ResumeDMA2();
++	if(!chainActive) m_dmac.ResumeDMA2();
+ 	m_dmac.ResumeDMA8();
+ 	m_dmac.ResumeDMA9();
+ 	m_gif.CountTicks(ticks);
+ 	m_ipu.CountTicks(ticks);
+ 	m_vpu0->GetVif().CountTicks(ticks);
+-	m_vpu1->GetVif().CountTicks(ticks);
++	if(!chainActive) m_vpu1->GetVif().CountTicks(ticks);
+ 	ExecuteIpu();
+ 	if(!m_EE.m_State.nHasException)
+ 	{
+@@ -458,6 +462,7 @@
+ void CSubSystem::NotifyVBlankStart()
+ {
+ 	CVpu::g_reuseVBlank++;
++	if(g_vblankVu1Sync) m_dmac.JoinChain(); //vif1_chain_thread: the wait for VU1 below covers the walk
+ 	//Frames are complete when displayed: give a threaded VU1 some time to
+ 	//finish. Not indefinitely: a program can run until VIF1 (driven by the
+ 	//EE) delivers more data, which would deadlock.
+@@ -618,6 +623,8 @@
+ 
+ uint32 CSubSystem::IOPortReadHandler(uint32 nAddress)
+ {
++	//GS reads (CSR polls) don't wait: the GS gets queued VIF1 data later anyway (asynchronous VIF1)
++	if(nAddress < 0x12000000) JoinChainFor(nAddress);
+ 	bool frontLock = IoNeedsFrontLock(nAddress);
+ 	if(frontLock) GsFrontLock::Lock();
+ 	uint32 result = IOPortReadHandlerImpl(nAddress);
+@@ -772,6 +779,7 @@
+ 
+ uint32 CSubSystem::IOPortWriteHandler(uint32 nAddress, uint32 nData)
+ {
++	JoinChainFor(nAddress);
+ 	bool frontLock = IoNeedsFrontLock(nAddress);
+ 	if(frontLock) GsFrontLock::Lock();
+ 	uint32 result = IOPortWriteHandlerImpl(nAddress, nData);
+@@ -949,6 +957,7 @@
+ 
+ uint32 CSubSystem::Vu1MicroMemWriteHandler(uint32 address, uint32 value)
+ {
++	m_dmac.JoinChain(6);
+ 	GsFrontLock::CScope frontLock;
+ 	m_vpu1->Sync(4);
+ 	uint32 baseAddress = (address - PS2::MICROMEM1ADDR) & ~0x03;
+@@ -1013,6 +1022,7 @@
+ 
+ uint32 CSubSystem::HandleVu1AreaRead(uint32 offset)
+ {
++	m_dmac.JoinChain(6);
+ 	//Games may poll VU1 registers while a program runs (allowed on
+ 	//hardware): don't wait for a threaded VU1 indefinitely.
+ 	m_vpu1->SyncFor(50);
+@@ -1037,6 +1047,7 @@
+ 
+ void CSubSystem::HandleVu1AreaWrite(uint32 offset, uint32 value)
+ {
++	m_dmac.JoinChain(6);
+ 	//Games may poll VU1 registers while a program runs (allowed on
+ 	//hardware): don't wait for a threaded VU1 indefinitely.
+ 	m_vpu1->SyncFor(50);
+@@ -1163,6 +1174,7 @@
+ 
+ void CSubSystem::WaitVu1WhileIdle()
+ {
++	if(m_dmac.IsChainActive()) return; //vif1_chain_thread: GIF DMA waits for the walk
+ 	//The EE waits (a DMA, an interrupt) with GIF DMA data queued behind VU1 work: emulated time stays
+ 	//while VU1 gets there, as when the transfer waited for that work (vu1_async_path3_queue)
+ 	if(!m_vpu1->IsAsync()) return;
+diff --git a/Source/ee/Vif1.cpp b/Source/ee/Vif1.cpp
+--- a/Source/ee/Vif1.cpp
++++ b/Source/ee/Vif1.cpp
+@@ -130,8 +130,9 @@
+ 		if(CVpu::g_vifZeroCopy && ScanAllowsRef() && m_vpu.RefAllowed() && (source >= m_ram) && (source + size <= m_ram + PS2::EE_RAM_SIZE))
+ 			m_vpu.QueueVifRef(source, size, tagIncluded);
+ 		//vif_copier: EE main RAM data copied by the copier thread; the DMA's end takes what is left
++		//(not on the vif1_chain_thread: it copies its data itself, beside the copier on its core)
+ 		//(CVpu::CopiesDone). Not MFIFO (its ring is refilled while the channel runs)
+-		else if(CVpu::g_vifCopier && m_vpu.RefAllowed() && (source >= m_ram) && (source + size <= m_ram + PS2::EE_RAM_SIZE))
++		else if(CVpu::g_vifCopier && !Dmac::CChannel::t_chainThread && m_vpu.RefAllowed() && (source >= m_ram) && (source + size <= m_ram + PS2::EE_RAM_SIZE))
+ 			m_vpu.QueueVifCopy(source, size, tagIncluded);
+ 		else
+ 			m_vpu.QueueVifData(source, size, tagIncluded);

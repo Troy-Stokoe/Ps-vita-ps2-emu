@@ -28,6 +28,7 @@
 // Exit code is 0 when at least one frame was presented.
 
 #include "ee/Dmac_Channel.h"
+#include "ee/DMAC.h"
 #include "ee/COP_VU.h"
 #include "ee/EeExecutor.h"
 #include "ee/EeBasicBlock.h"
@@ -473,6 +474,8 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--vif-zero-copy")) CVpu::g_vifZeroCopy = true; //VIF1 DMA data from EE RAM read in place by the VU1 thread
 		else if(!std::strcmp(argv[i], "--relay-thread")) CVpu::g_relayThread = true; //VU1 output to the GIF on a relay thread while EE code runs
 		else if(!std::strcmp(argv[i], "--vif-copier")) CVpu::g_vifCopier = true; //VIF1 DMA data from EE RAM copied into the ring by a copier thread
+		else if(!std::strcmp(argv[i], "--vif1-chain-thread")) CDMAC::g_chainThread = true; //vif1_chain_thread=1
+		else if(!std::strcmp(argv[i], "--vif1-chain-budget") && (i + 1 < argc)) CDMAC::g_chainBudget = std::atoi(argv[++i]); //vif1_chain_budget
 		else if(!std::strcmp(argv[i], "--vif-dbf-predict") && (i + 1 < argc)) CVif::g_vifDbfPredict = std::atoi(argv[++i]); //VIF1_STAT from the queued commands (1), or checked against the waited value (2)
 		else if(!std::strcmp(argv[i], "--vu1-async")) CVpu::g_asyncVif1 = true;               //VIF1 work on the VU1 thread (with --mtvu; the default)
 		else if(!std::strcmp(argv[i], "--no-vu1-async")) CVpu::g_asyncVif1 = false;
@@ -906,6 +909,7 @@ int main(int argc, char** argv)
 		if(CVpu::g_asyncVif1)
 		{
 			auto& a = CVpu::g_asyncStats;
+			std::printf("VIF1 chain thread: %llu chains, %.0f ms walking; EE waits %llu (%.0f ms), budget joins %llu; waits by VIF1 %llu, VIF1 DMA %llu, GIF %llu, GS %llu, DMAC %llu, VU1 %llu, IO %llu, other %llu\n", (unsigned long long)CDMAC::g_chainsOffloaded.load(), CDMAC::g_chainWalkUs.load() / 1000.0, (unsigned long long)CDMAC::g_chainJoinWaits.load(), CDMAC::g_chainJoinWaitUs.load() / 1000.0, (unsigned long long)CDMAC::g_chainForced.load(), (unsigned long long)CDMAC::g_chainWaitReasons[1].load(), (unsigned long long)CDMAC::g_chainWaitReasons[2].load(), (unsigned long long)CDMAC::g_chainWaitReasons[3].load(), (unsigned long long)CDMAC::g_chainWaitReasons[4].load(), (unsigned long long)CDMAC::g_chainWaitReasons[5].load(), (unsigned long long)CDMAC::g_chainWaitReasons[6].load(), (unsigned long long)CDMAC::g_chainWaitReasons[7].load(), (unsigned long long)CDMAC::g_chainWaitReasons[0].load());
 			std::printf("async VIF1: %llu packets, %.1f MB, %llu stalls, %llu quiet waits (%.0f ms), %llu PATH3 syncs\n", (unsigned long long)a.packets.load(),
 			            a.bytes.load() / 1048576.0, (unsigned long long)a.stalls.load(), (unsigned long long)a.quietWaits.load(), a.quietWaitUs.load() / 1000.0, (unsigned long long)a.path3Syncs.load());
 			for(int d = 0; d < 2; d++)

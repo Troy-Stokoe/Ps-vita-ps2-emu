@@ -889,3 +889,58 @@ emulation thread waits for it ~1% of the time, so a cheaper VU1 does not raise t
 So an offloaded walk would overlap only the EE's idle time. If the idle EE waits for the chain's
 end, emulated time passes and the game risks a fourth vblank per frame (it takes 3: vm 19.7 fps
 against 6.6 game fps). Holding this end before (vif_zero_copy, 5 Dec) cost 4.9 -> 3.3 fps.
+
+## 13 Dec 2026: the VIF1 chain on a thread of its own (vif1_chain_thread, patch 0190): correct, but slower on the Vita
+
+RE4 sends one VIF1 source chain per game frame, and the emulation thread walks it inside the D1_CHCR write. That's about
+29 ms per chain, roughly 15% of core 0. The question was whether the walk could run on another core while the EE runs on.
+
+**Test first: can the game take a late chain end?** A test build reported the end (STR, the D_STAT bit) this many EE
+cycles after the walk. On the Vita, RE4 kept its 3 vblanks per game frame with no frame loss at every delay:
+
+| Delay (EE cycles) | ~ms emulated | Game frames / 120 s | vblanks per frame |
+|---|---|---|---|
+| 0 | 0 | 566, 629 | 2.99, 2.96 |
+| 1,000,000 | 3 | 635 | 2.94 |
+| 3,000,000 | 10 | 633 | 2.96 |
+| 6,000,000 | 20 | 627 | 2.95 |
+
+(The first test build froze the game. That was a bug in the test, not a limit of the game: a countdown that went below
+zero read as "no end pending" and dropped the end.)
+
+**The offload (vif1_chain_thread=1, off by default).** When the EE starts a VIF1 source chain (from memory, not MFIFO,
+not a stall drain channel, asynchronous VIF1 only), the walk runs on its own thread. Its end is kept until the EE
+joins the walk, which happens:
+- at a tick count once the walk is done, or after vif1_chain_budget EE cycles (6,000,000);
+- before IO that can touch DMAC, VIF, GIF or GS state. Timers, IPU, DMA channels 3-9, D_STAT, D_PCR, INTC, SIF and GS
+  reads don't wait. The walk never writes D_STAT, and GS reads see queued data late anyway;
+- before VU1 memory and register access, save/load and reset.
+
+Meanwhile VIF1 and GIF DMA resumes wait. On the chain thread, VIF1 data is copied into the ring directly, not through
+the VIF1 copier.
+
+**PC check (RE4 save state, 400 vblanks; Silent Hill 2 boot, 1,500 vblanks):** the same game frames (144 vs 143-144).
+Screenshots are pixel-identical at every checkpoint (RE4 4/4, Silent Hill 2 5/5, about 3,900 chains offloaded). The EE
+waited for the walk on 2 of 150 chains.
+
+**Vita (RE4, 120 s, after a warm run):**
+
+| Setup | Game frames, chain thread off | Game frames, chain thread on |
+|---|---|---|
+| Chain thread on core 3 (copier on) | 616, 623 | 536, 500 |
+| Chain thread on core 2 / core 1 | 619 | 375 / 417 |
+| Core 3, data copied by the chain thread | 552, 619 | 491, 483 |
+| Copier off; copier off with chain priority 170 | 628 | 509; 476 |
+
+On the Vita a walk takes 85-110 ms on cores 1-3, against 29 ms on core 0, because those cores are full:
+- core 1: UI/GPU;
+- core 2: the VU1 worker;
+- core 3: relay, SPU2 mixer and copier, which reads 100% busy either way. With the chain thread on core 3 the
+  copier did 0.3M of its usual 1.95M jobs, and the VU1 worker took up the copies.
+
+The EE then reaches a GS register write (the frame's display setup) before the walk ends and waits for it, on 500 of
+about 520 chains.
+
+**Kept off.** The offload is correct, but it moves work to cores that have no room. Revisit it once another change (the
+IOP on its own core, a cheaper VIF1 feed) leaves a core with real spare time. vu1sync.txt reports "VIF1 chain thread:"
+with chains, walk time, EE waits and what the EE waited for.

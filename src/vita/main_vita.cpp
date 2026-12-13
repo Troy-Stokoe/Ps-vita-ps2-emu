@@ -15,6 +15,7 @@
 // needs libshacccg.suprx (ur0:data/libshacccg.suprx or ur0:data/external/).
 
 #include "ee/Dmac_Channel.h"
+#include "ee/DMAC.h"
 #include "ee/COP_VU.h"
 #include <algorithm>
 #include <malloc.h>
@@ -519,6 +520,8 @@ namespace
 		uint32_t relayCore = 3;       //relay_thread: the VU1 relay thread's core (core 3 when available, else 2 beside the VU1 worker; 13 Dec, RE4 on a quiet Vita: 633/640 game frames per 120 s against 592/596 on core 2, +7%)
 		uint32_t relayPriority = 165; //its priority
 		uint32_t copierPriority = 165; //below the SPU2 mixer
+		uint32_t chainCore = 3;       //vif1_chain_thread: the VIF1 chain thread's core (core 3 when available, Cores.h)
+		uint32_t chainPriority = 160; //its priority (above the copier: the EE may wait for it)
 		uint32_t mpegCopyCore = 2;  //core of the movie copy thread (movie_async_copy; 3: core 3 when available, Cores.h)
 		uint32_t mpegCopyPriority = 191; //its priority (the lowest)
 		bool eeStayInSlice = true; //EE kernel calls handled without leaving the time slice
@@ -855,6 +858,8 @@ namespace
 		else if(key == "relay_budget") CVpu::g_relayBudget = std::max<uint32_t>(2, value); //kicks a relay turn holds the GS front end for (8)
 		else if(key == "relay_spin_us") CVpu::g_relaySpinUs = std::max<uint32_t>(20, value); //the relay thread's sleep between turns (100 us)
 		else if(key == "vif_copier_priority") settings.copierPriority = value;
+		else if(key == "vif1_chain_core") settings.chainCore = value;
+		else if(key == "vif1_chain_priority") settings.chainPriority = value;
 		else if(key == "mpeg_copy_core") settings.mpegCopyCore = value;
 		else if(key == "mpeg_copy_priority") settings.mpegCopyPriority = value;
 		else if(key == "iop_batch") CPS2VM::g_iopBatchSlices = std::max(1, static_cast<int>(value));
@@ -1010,6 +1015,8 @@ namespace
 		else if(key == "vif_ref_hold") CVpu::g_refHold = value != 0; //off only to measure: zero copy's DMA end does not wait for the worker
 		else if(key == "vif_zero_copy") CVpu::g_vifZeroCopy = value != 0; //VIF1 DMA data from EE RAM read in place by the VU1 thread (off)
 		else if(key == "vif_copier") CVpu::g_vifCopier = value != 0; //VIF1 DMA data from EE RAM copied into the ring by a thread on core 3 (on)
+		else if(key == "vif1_chain_thread") CDMAC::g_chainThread = value != 0; //VIF1 source chains walked on a thread of their own (asynchronous VIF1)
+		else if(key == "vif1_chain_budget") CDMAC::g_chainBudget = static_cast<int32>(value); //EE cycles the EE runs on before it waits for a walk (6,000,000)
 		else if(key == "vif_copier_min") CVpu::g_copierMin = value; //smaller transfers copied by the EE thread at once (64)
 		else if(key == "vif_copier_spin_us") CVpu::g_copierSpinUs = value; //the copier spins this long for new jobs before it sleeps (2000)
 		else if(key == "vif_dbf_predict") CVif::g_vifDbfPredict = static_cast<int>(value); //VIF1_STAT from the queued commands (1), or checked against the waited value (2) (0)
@@ -1649,6 +1656,11 @@ namespace
 			ThreadProfiler::RegisterCurrentThread("VU1 relay");
 			sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), relayCoreMask);
 			sceKernelChangeThreadPriority(sceKernelGetThreadId(), relayPriority);
+		};
+		CDMAC::g_chainThreadInit = [chainCoreMask = VitaCores::Mask(settings.chainCore), chainPriority = static_cast<int>(settings.chainPriority)]() {
+			ThreadProfiler::RegisterCurrentThread("VIF1 chain");
+			sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), chainCoreMask);
+			sceKernelChangeThreadPriority(sceKernelGetThreadId(), chainPriority);
 		};
 		CVpu::g_copierThreadInit = [copierCoreMask = VitaCores::Mask(settings.copierCore), copierPriority = static_cast<int>(settings.copierPriority)]() {
 			ThreadProfiler::RegisterCurrentThread("VIF1 copier");
@@ -2341,6 +2353,7 @@ namespace
 								             (unsigned long long)CVif::g_dbfPredicted, (unsigned long long)CVif::g_dbfVerified, (unsigned long long)CVif::g_dbfMismatches, CVif::g_dbfLastMismatch[0], CVif::g_dbfLastMismatch[1],
 								             (unsigned long long)CVif::g_dbfUnsafe, (unsigned long long)CVif::g_scanResyncs, (unsigned long long)CVif::g_scanLost,
 								             (unsigned long long)Dmac::CChannel::g_endHolds, (unsigned long long)Dmac::CChannel::g_endWaits, (unsigned long long)CVpu::g_refHoldWaits, (unsigned long long)CVpu::g_refStallReleases, (unsigned long long)CVpu::g_zeroCopyBytes.load());
+								std::fprintf(syncFile, "VIF1 chain thread: %llu chains, %.0f ms walking; EE waits %llu (%.0f ms), budget joins %llu; waits by VIF1 %llu, VIF1 DMA %llu, GIF %llu, GS %llu, DMAC %llu, VU1 %llu, IO %llu, other %llu\n", (unsigned long long)CDMAC::g_chainsOffloaded.load(), CDMAC::g_chainWalkUs.load() / 1000.0, (unsigned long long)CDMAC::g_chainJoinWaits.load(), CDMAC::g_chainJoinWaitUs.load() / 1000.0, (unsigned long long)CDMAC::g_chainForced.load(), (unsigned long long)CDMAC::g_chainWaitReasons[1].load(), (unsigned long long)CDMAC::g_chainWaitReasons[2].load(), (unsigned long long)CDMAC::g_chainWaitReasons[3].load(), (unsigned long long)CDMAC::g_chainWaitReasons[4].load(), (unsigned long long)CDMAC::g_chainWaitReasons[5].load(), (unsigned long long)CDMAC::g_chainWaitReasons[6].load(), (unsigned long long)CDMAC::g_chainWaitReasons[7].load(), (unsigned long long)CDMAC::g_chainWaitReasons[0].load());
 								std::fprintf(syncFile, "VIF1 copier: %llu jobs (%.1f MB): copier %llu, worker %llu, EE at DMA end %llu, queue full %llu; end waits %llu\n",
 								             (unsigned long long)CVpu::g_copierStats[0].load(), CVpu::g_copierStats[1].load() / 1048576.0, (unsigned long long)CVpu::g_copierStats[2].load(),
 								             (unsigned long long)CVpu::g_copierStats[3].load(), (unsigned long long)CVpu::g_copierStats[4].load(), (unsigned long long)CVpu::g_copierStats[5].load(),
