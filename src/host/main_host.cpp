@@ -286,6 +286,8 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--no-pinned")) CEmuSession::SetPinnedFields(false);
 		else if(!std::strcmp(argv[i], "--no-fast-ram")) CEmuSession::SetFastRam(false);
 		else if(!std::strcmp(argv[i], "--iop-thread")) CPS2VM::g_parallelIop = true; //the IOP on its own thread
+		else if(!std::strcmp(argv[i], "--iop-lag-resume") && (i + 1 < argc)) CPS2VM::g_iopLagResumeSlices = std::atoi(argv[++i]); //IOP thread: lag waits end at this many slices behind (8; 0: wait for all)
+		else if(!std::strcmp(argv[i], "--iop-lag") && (i + 1 < argc)) CPS2VM::g_iopMaxLagSlices = std::max(2, std::atoi(argv[++i])); //IOP thread: most slices it may trail the EE (16)
 		else if(!std::strcmp(argv[i], "--no-stay-in-slice")) Iop::CSubSystem::g_stayInSlice = false;
 		else if(!std::strcmp(argv[i], "--no-ee-stay-in-slice")) Ee::CSubSystem::g_stayInSlice = false;
 		else if(!std::strcmp(argv[i], "--syscall-cycles") && (i + 1 < argc)) Ee::CSubSystem::g_syscallCycles = std::atoi(argv[++i]); //EE cycles charged per real PS2 kernel call

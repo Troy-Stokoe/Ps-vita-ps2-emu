@@ -851,6 +851,7 @@ namespace
 		else if(key == "mpeg_copy_priority") settings.mpegCopyPriority = value;
 		else if(key == "iop_batch") CPS2VM::g_iopBatchSlices = std::max(1, static_cast<int>(value));
 		else if(key == "iop_lag") CPS2VM::g_iopMaxLagSlices = std::max(2, static_cast<int>(value));
+		else if(key == "iop_lag_resume") CPS2VM::g_iopLagResumeSlices = std::max(0, static_cast<int>(value)); //lag waits end at this many slices behind, the IOP thread running (8; 0: wait for all)
 		else if(key == "iop_inline_drain") CPS2VM::g_iopInlineDrain = value != 0;
 		else if(key == "tier2") Tier2::g_settings.mode = (value == 2) ? Tier2::MODE_INTERPRET : (value != 0) ? Tier2::MODE_NATIVE : Tier2::MODE_OFF;
 		else if(key == "tier2_eager") Tier2::g_settings.eager = value != 0;

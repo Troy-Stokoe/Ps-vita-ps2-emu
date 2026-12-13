@@ -1,0 +1,63 @@
+diff --git a/Source/PS2VM.h b/Source/PS2VM.h
+--- a/Source/PS2VM.h
++++ b/Source/PS2VM.h
+@@ -183,6 +183,7 @@
+ 	//The IOP on its own thread (g_parallelIop, ParallelIop.h)
+ 	void IopWorkerProc();
+ 	void GrantIop(int ticks);
++	void WaitIopLag(int64);
+ 	void DrainIop(EmuProfile::SECTION = EmuProfile::SECTION_IOP_DRAIN);
+ 	void StopIopWorker();
+ 	std::thread m_iopWorker;
+@@ -195,6 +196,9 @@
+ 	//Credit (in IOP slices) that wakes the parked IOP thread, and at which the EE thread waits for it
+ 	static inline int g_iopBatchSlices = 4;
+ 	static inline int g_iopMaxLagSlices = 16;
++	//A lag wait ends once the IOP thread is back to this many slices behind, the IOP thread still
++	//running (0, or not below iop_lag: it waits until the IOP has run everything, as a drain)
++	static inline int g_iopLagResumeSlices = 8;
+ 	//Drains find the IOP thread asleep: the EE thread runs the credit left itself
+ 	static inline bool g_iopInlineDrain = true;
+ 	//The IOP thread polls for credit this long before it sleeps (0: sleeps at once)
+diff --git a/Source/PS2VM.cpp b/Source/PS2VM.cpp
+--- a/Source/PS2VM.cpp
++++ b/Source/PS2VM.cpp
+@@ -1351,7 +1351,37 @@
+ 		std::lock_guard<std::mutex> lock(s.mutex);
+ 		s.NotifyAll();
+ 	}
+-	if(credit > g_iopMaxLagSlices * step) DrainIop(EmuProfile::SECTION_IOP_LAG);
++	if(credit > g_iopMaxLagSlices * step)
++	{
++		if((g_iopLagResumeSlices > 0) && (g_iopLagResumeSlices < g_iopMaxLagSlices))
++			WaitIopLag(step);
++		else
++			DrainIop(EmuProfile::SECTION_IOP_LAG);
++	}
++}
++
++//EE thread, the IOP thread too far behind: waits until it is back to g_iopLagResumeSlices behind.
++//A drain would wait for it to run everything and park, so the two threads took turns; or, finding it
++//asleep, run the IOP on this thread. The IOP thread has been woken (GrantIop): spin while it works
++void CPS2VM::WaitIopLag(int64 step)
++{
++	auto& s = ParallelIop::g_state;
++	if(!s.active.load(std::memory_order_acquire)) return;
++	EmuProfile::CScope profileScope(EmuProfile::SECTION_IOP_LAG);
++	uint64 waitStart = ParallelIop::NowUs();
++	int64 target = static_cast<int64>(g_iopLagResumeSlices) * step;
++	while(s.credit.load(std::memory_order_acquire) > target)
++	{
++		if(s.pauseEe.load(std::memory_order_acquire) || s.quit)
++		{
++			//The IOP thread crosses to the EE's side: it needs this thread parked, as a drain does
++			s.lagUs += ParallelIop::NowUs() - waitStart;
++			DrainIop(EmuProfile::SECTION_IOP_LAG);
++			return;
++		}
++	}
++	s.lagUs += ParallelIop::NowUs() - waitStart;
++	s.lagWaits++;
+ }
+ 
+ void CPS2VM::DrainIop(EmuProfile::SECTION section)
