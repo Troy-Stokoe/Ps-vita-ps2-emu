@@ -1,0 +1,487 @@
+diff --git a/Source/EmuProfile.h b/Source/EmuProfile.h
+--- a/Source/EmuProfile.h
++++ b/Source/EmuProfile.h
+@@ -60,12 +60,16 @@
+ 		SECTION_EE_IO_DMA,    //EE I/O: DMA controller registers
+ 		SECTION_EE_IO_GS,     //EE I/O: GS privileged registers
+ 		SECTION_EE_IO_WAIT,   //EE I/O: the wait loop check after a status register read
++		SECTION_GIF_PACKED,   //GIF: PACKED data turned into GS register writes
++		SECTION_GIF_IMAGE,    //GIF: IMAGE data passed to the GS
++		SECTION_GS_WBUF,      //GS handler, EE side: the pass over new register writes and their submission
++		SECTION_GIF_REGLIST,  //GIF: REGLIST data turned into GS register writes
+ 		SECTION_COUNT
+ 	};
+ 
+ 	inline const char* GetSectionName(unsigned int section)
+ 	{
+-		static const char* names[SECTION_COUNT] = {"other", "EE", "VU0", "VU1", "IOP", "SPU", "VIF", "GIF", "IPU", "SIF", "JIT", "GSwait", "idle", "SPUsync", "SPUread", "VIFdirect", "VIFunpack", "EEio", "EEkernel", "EEticks", "IOPio", "IOPkernel", "IOPticks", "IOPcounters", "IOPbios", "IOPdma", "IOPwait", "IOPdrain", "IOPlag", "IOPpark", "VU1relay", "VIFqueue", "VU1native", "VU1kick", "relayDirect", "relayWorld", "VU1hle", "VIFcmd", "VU1jit", "VIFlock", "VIFwake", "VIFcopy", "VIFunlock", "VU1sync", "VU1quiet", "EEioTimer", "EEioIntc", "EEioDma", "EEioGs", "EEioWait"};
++		static const char* names[SECTION_COUNT] = {"other", "EE", "VU0", "VU1", "IOP", "SPU", "VIF", "GIF", "IPU", "SIF", "JIT", "GSwait", "idle", "SPUsync", "SPUread", "VIFdirect", "VIFunpack", "EEio", "EEkernel", "EEticks", "IOPio", "IOPkernel", "IOPticks", "IOPcounters", "IOPbios", "IOPdma", "IOPwait", "IOPdrain", "IOPlag", "IOPpark", "VU1relay", "VIFqueue", "VU1native", "VU1kick", "relayDirect", "relayWorld", "VU1hle", "VIFcmd", "VU1jit", "VIFlock", "VIFwake", "VIFcopy", "VIFunlock", "VU1sync", "VU1quiet", "EEioTimer", "EEioIntc", "EEioDma", "EEioGs", "EEioWait", "GIFpacked", "GIFimage", "GSwbuf", "GIFreglist"};
+ 		return (section < SECTION_COUNT) ? names[section] : "?";
+ 	}
+ 
+diff --git a/Source/ee/Ee_SubSystem.cpp b/Source/ee/Ee_SubSystem.cpp
+--- a/Source/ee/Ee_SubSystem.cpp
++++ b/Source/ee/Ee_SubSystem.cpp
+@@ -1,6 +1,7 @@
+ #include <chrono>
+ #include "Ee_SubSystem.h"
+ #include "../ParallelIop.h"
++#include "GsFrontLock.h"
+ #include "EeExecutor.h"
+ #include "VuExecutor.h"
+ #include "AppConfig.h"
+@@ -290,6 +291,8 @@
+ int CSubSystem::ExecuteCpu(int quota)
+ {
+ 	m_isIdle = false;
++	//relay_thread: this thread holds the GS front end lock except while EE code runs
++	if(GsFrontLock::g_enabled && !GsFrontLock::HeldHere()) GsFrontLock::Lock();
+ 	int executed = 0;
+ 	if(m_EE.m_State.callMsEnabled)
+ 	{
+@@ -302,6 +305,7 @@
+ 	}
+ 	else if(!m_EE.m_State.nHasException)
+ 	{
++		GsFrontLock::CRelease frontRelease;
+ 		executed = (quota - m_EE.m_executor->Execute(quota));
+ 	}
+ 	//Kernel calls and interrupt checks: handled, then the rest of the quota runs here
+@@ -326,6 +330,7 @@
+ 		if(m_EE.m_State.nHasException || m_EE.m_State.callMsEnabled || m_os->IsIdle() || CPS2OS::g_hleIdleRequest) return executed;
+ 		int remaining = quota - executed;
+ 		if(remaining <= 0) break; //the kernel call's cycles used up the quota
++		GsFrontLock::CRelease frontRelease;
+ 		executed += (remaining - m_EE.m_executor->Execute(remaining));
+ 	}
+ 	if(m_EE.m_State.nHasException)
+@@ -602,8 +607,26 @@
+ 	};
+ }
+ 
++//relay_thread: an access from EE code that may reach the DMAC, GIF, VIF or GS takes the front end lock
++static bool IoNeedsFrontLock(uint32 address)
++{
++	if(!GsFrontLock::g_enabled) return false;
++	if(address <= 0x1000183F) return false;                          //timers
++	if((address >= 0x1000F000) && (address < 0x1000F020)) return false; //INTC
++	return true;
++}
++
+ uint32 CSubSystem::IOPortReadHandler(uint32 nAddress)
+ {
++	bool frontLock = IoNeedsFrontLock(nAddress);
++	if(frontLock) GsFrontLock::Lock();
++	uint32 result = IOPortReadHandlerImpl(nAddress);
++	if(frontLock) GsFrontLock::Unlock();
++	return result;
++}
++
++uint32 CSubSystem::IOPortReadHandlerImpl(uint32 nAddress)
++{
+ 	EmuProfile::CScope profileScope(EmuProfile::SECTION_EE_IO);
+ 	IO_TIMER ioTimer;
+ 	if(g_ioCounts) ioTimer.Start(0, nAddress);
+@@ -749,6 +772,15 @@
+ 
+ uint32 CSubSystem::IOPortWriteHandler(uint32 nAddress, uint32 nData)
+ {
++	bool frontLock = IoNeedsFrontLock(nAddress);
++	if(frontLock) GsFrontLock::Lock();
++	uint32 result = IOPortWriteHandlerImpl(nAddress, nData);
++	if(frontLock) GsFrontLock::Unlock();
++	return result;
++}
++
++uint32 CSubSystem::IOPortWriteHandlerImpl(uint32 nAddress, uint32 nData)
++{
+ 	EmuProfile::CScope profileScope(EmuProfile::SECTION_EE_IO);
+ 	IO_TIMER ioTimer;
+ 	if(g_ioCounts) ioTimer.Start(1, nAddress);
+@@ -913,6 +945,7 @@
+ 
+ uint32 CSubSystem::Vu1MicroMemWriteHandler(uint32 address, uint32 value)
+ {
++	GsFrontLock::CScope frontLock;
+ 	m_vpu1->Sync(4);
+ 	uint32 baseAddress = (address - PS2::MICROMEM1ADDR) & ~0x03;
+ 	*reinterpret_cast<uint32*>(m_microMem1 + baseAddress) = value;
+diff --git a/Source/ee/Ee_SubSystem.h b/Source/ee/Ee_SubSystem.h
+--- a/Source/ee/Ee_SubSystem.h
++++ b/Source/ee/Ee_SubSystem.h
+@@ -107,8 +107,10 @@
+ 		void SetupEePageTable();
+ 
+ 		uint32 IOPortReadHandler(uint32);
++		uint32 IOPortReadHandlerImpl(uint32);
+ 		static bool IsWaitStatusRegister(uint32);
+ 		uint32 IOPortWriteHandler(uint32, uint32);
++		uint32 IOPortWriteHandlerImpl(uint32, uint32);
+ 
+ 		uint32 Vu0MicroMemWriteHandler(uint32, uint32);
+ 
+diff --git a/Source/ee/GIF.cpp b/Source/ee/GIF.cpp
+--- a/Source/ee/GIF.cpp
++++ b/Source/ee/GIF.cpp
+@@ -105,6 +105,7 @@
+ 
+ uint32 CGIF::ProcessPacked(const uint8* memory, uint32 address, uint32 end)
+ {
++	EmuProfile::CScope profileScope(EmuProfile::SECTION_GIF_PACKED);
+ 	CGSHandler* gs = m_gs;
+ 	uint32 room = 0;
+ 	CGSHandler::RegisterWrite* out = gs->GetWriteCursor(room);
+@@ -386,6 +387,7 @@
+ 
+ uint32 CGIF::ProcessRegList(const uint8* memory, uint32 address, uint32 end)
+ {
++	EmuProfile::CScope profileScope(EmuProfile::SECTION_GIF_REGLIST);
+ 	uint32 start = address;
+ 
+ 	while((m_loops != 0) && (address < end))
+@@ -420,6 +422,7 @@
+ 
+ uint32 CGIF::ProcessImage(const uint8* memory, uint32 memorySize, uint32 address, uint32 end)
+ {
++	EmuProfile::CScope profileScope(EmuProfile::SECTION_GIF_IMAGE);
+ 	uint16 totalLoops = static_cast<uint16>((end - address) / 0x10);
+ 	totalLoops = std::min<uint16>(totalLoops, m_loops);
+ 
+@@ -541,7 +544,7 @@
+ 	if(
+ 	    (m_activePath == 0) &&
+ 	    (packetMetadata.pathIndex != 3) &&
+-	    (m_fifoIndex != 0) &&
++	    (m_fifoIndex != 0) && ((m_fifoIndex & 0x0F) == 0) &&
+ 	    (m_signalState == SIGNAL_STATE_NONE))
+ 	{
+ 		//We only drain if haven't seen any signal since ProcessSinglePacket might clobber the signal state.
+diff --git a/Source/ee/Vpu.cpp b/Source/ee/Vpu.cpp
+--- a/Source/ee/Vpu.cpp
++++ b/Source/ee/Vpu.cpp
+@@ -8,6 +8,7 @@
+ #include <chrono>
+ #include <cstring>
+ #include "make_unique.h"
++#include "GsFrontLock.h"
+ #include "string_format.h"
+ #include "Log.h"
+ #include "../states/RegisterStateFile.h"
+@@ -60,6 +61,13 @@
+ 	if(m_threaded)
+ 	{
+ 		//The worker runs the microprogram: just forward its results
++		if(m_relay.joinable())
++		{
++			//relay_thread: the relay thread forwards them; events it raised go to the INTC here
++			m_gif.GetGsHandler()->ApplyDeferredEvents();
++			RaisePendingInterrupt();
++			return;
++		}
+ 		FlushPendingXgKicks();
+ 		RaisePendingInterrupt();
+ 		return;
+@@ -125,6 +133,7 @@
+ 	if(threaded == m_threaded) return;
+ 	if(m_threaded)
+ 	{
++		StopRelay();
+ 		//Don't wait for the program to end (it may be waiting for data the
+ 		//EE would deliver): the worker stops between slices and a program
+ 		//still running continues on the EE thread.
+@@ -207,6 +216,95 @@
+ 		    WorkerProc();
+ 	    });
+ 	m_workerId = m_worker.get_id();
++	if(g_relayThread && (m_number == 1))
++	{
++#ifdef __vita__
++		if(m_relaySema < 0) m_relaySema = sceKernelCreateSema("VU1 relay wake", 0, 0, 1, nullptr);
++#endif
++		GsFrontLock::g_enabled = true;
++		m_stopRelay = false;
++		m_relay = std::thread(
++		    [this]() {
++			    if(g_relayThreadInit) g_relayThreadInit();
++			    RelayProc();
++		    });
++	}
++}
++
++void CVpu::StopRelay()
++{
++	if(!m_relay.joinable()) return;
++	m_stopRelay = true;
++	m_relaySleeping.store(true, std::memory_order_seq_cst);
++	WakeRelay();
++	m_relay.join();
++}
++
++void CVpu::WakeRelay()
++{
++	if(!m_relaySleeping.load(std::memory_order_seq_cst)) return;
++#ifdef __vita__
++	if(m_relaySema >= 0) sceKernelSignalSema(m_relaySema, 1);
++#else
++	{
++		std::lock_guard<std::mutex> lock(m_relayMutex);
++	}
++	m_relayCondition.notify_all();
++#endif
++	g_relayStats[3].fetch_add(1, std::memory_order_relaxed);
++}
++
++//relay_thread: VU1's kicks to the GIF while the emulation thread runs EE code. A turn takes the
++//front end lock for a few kicks (g_relayBudget) so the emulation thread, back from EE code, waits
++//little. It never spins: on the Vita a spinning thread starves the threads below it on its core
++//(the VU1 worker, the VIF1 copier), and the emulation thread waits for those. Between turns, with
++//nothing to do or the lock taken, it sleeps g_relaySpinUs (a timed sleep: no system call on the
++//emulation thread's side). Kicks it leaves go to the GIF on the emulation thread where it syncs.
++void CVpu::RelayProc()
++{
++	CGSHandler::t_deferEvents = true;
++	//Its profiler sections are its own (a thread without its own goes into the emulation thread's)
++	static std::atomic<uint8> relaySection = 0;
++	EmuProfile::t_section = &relaySection;
++	while(!m_stopRelay.load(std::memory_order_acquire))
++	{
++		if(m_hasPendingKicks.load(std::memory_order_acquire))
++		{
++			if(GsFrontLock::TryLock())
++			{
++				size_t before = 0;
++				uint32 offsetBefore = m_kickOffset;
++				{
++					std::lock_guard<std::mutex> lock(m_kickMutex);
++					before = m_pendingKicks.size();
++				}
++				m_flushBudget = g_relayBudget;
++				FlushPendingXgKicks();
++				m_flushBudget = 0;
++				size_t after = 0;
++				{
++					std::lock_guard<std::mutex> lock(m_kickMutex);
++					after = m_pendingKicks.size();
++				}
++				bool progress = (after < before) || (m_kickOffset != offsetBefore);
++				GsFrontLock::Unlock();
++				g_relayStats[0].fetch_add(1, std::memory_order_relaxed);
++				if(after < before) g_relayStats[1].fetch_add(before - after, std::memory_order_relaxed);
++				if(progress && m_hasPendingKicks.load(std::memory_order_acquire)) continue;
++			}
++			else
++			{
++				g_relayStats[2].fetch_add(1, std::memory_order_relaxed);
++			}
++		}
++		g_relayStats[3].fetch_add(1, std::memory_order_relaxed);
++#ifdef __vita__
++		sceKernelDelayThread(g_relaySpinUs);
++#else
++		std::this_thread::sleep_for(std::chrono::microseconds(g_relaySpinUs));
++#endif
++	}
++	CGSHandler::t_deferEvents = false;
+ }
+ 
+ void CVpu::WakeWorker()
+@@ -1237,8 +1335,10 @@
+ 	EmuProfile::CScope profileScope(EmuProfile::SECTION_VU1_RELAY);
+ 	CGsPacketMetadata metadata;
+ 	metadata.pathIndex = 1;
++	uint32 budget = m_flushBudget;
+ 	while(true)
+ 	{
++		if((budget != 0) && (budget-- == 1)) return; //relay thread: its turn is over, kicks stay queued
+ 		//Another path in the middle of a packet (VIF1 DIRECT or GIF DMA data split over
+ 		//transfers): the GIF would take PATH1 data as the rest of that packet and stay on
+ 		//PATH1 for good (Resident Evil 4 then hung: VIF1 DIRECT waiting, GIF on PATH1).
+diff --git a/Source/ee/Vpu.h b/Source/ee/Vpu.h
+--- a/Source/ee/Vpu.h
++++ b/Source/ee/Vpu.h
+@@ -217,6 +217,20 @@
+ 	//copies what is left, so a copier waking from a semaphore (~0.5 ms on the Vita) misses short chains
+ 	static inline uint32 g_copierSpinUs = 2000;
+ 	static inline std::function<void()> g_copierThreadInit; //Vita: core and priority
++	//relay_thread: VU1's output (XGKICK packets, VIF1 DIRECT data) goes to the GIF on a relay thread
++	//while the EE runs its code (GsFrontLock), instead of on the emulation thread each slice. The
++	//emulation thread still relays at once where it needs the GIF caught up (syncs, GIF DMA).
++	//On by default on the Vita (12 Dec, RE4 five 120 s passes with the relay on core 2: 1,958 -> 2,189 game
++	//frames, +12%, ahead in every pass; core 3 +10%, behind in two); off on the PC
++#ifdef __vita__
++	static inline bool g_relayThread = true;
++#else
++	static inline bool g_relayThread = false;
++#endif
++	static inline uint32 g_relayBudget = 8;      //kicks a turn of the relay thread holds the lock for
++	static inline uint32 g_relaySpinUs = 100;    //its sleep between turns, in microseconds (it never spins)
++	static inline std::function<void()> g_relayThreadInit; //Vita: core and priority
++	static inline std::atomic<uint64> g_relayStats[4] = {}; //turns, kicks relayed, lock misses, sleeps
+ 	static inline std::atomic<uint64> g_copierStats[6] = {}; //jobs, bytes, done by the copier, by the worker, by the EE at a DMA end, queue full (copied at once)
+ 	static inline std::atomic<uint64> g_copierEndWaits = 0;  //DMA ends that found a job in progress elsewhere
+ 	void QueueVifCopy(const uint8* data, uint32 size, bool tagIncluded);
+@@ -533,7 +547,17 @@
+ 	void TakePath3Record(const uint8* data, uint32 size); //worker
+ 	bool LetPastMaskedPath3();
+ 	bool BringPathForward(uint32 path);
+-	bool m_inKickFlush = false;    //EE thread
++	bool m_inKickFlush = false;    //EE thread (relay_thread: the GS front end lock's holder)
++	uint32 m_flushBudget = 0;      //relay thread: kicks a flush may take (0: all)
++	std::thread m_relay;
++	std::atomic<bool> m_stopRelay = false;
++	std::atomic<bool> m_relaySleeping = false;
++	std::mutex m_relayMutex;
++	std::condition_variable m_relayCondition;
++	int m_relaySema = -1;
++	void RelayProc();
++	void WakeRelay();
++	void StopRelay();
+ 	uint32 m_path3Outstanding = 0; //EE thread: PATH3 records queued and not yet sent to the GIF
+ 	//vif_merge (EE thread): a tag record written to the ring and not yet published
+ 	bool m_asyncHeld = false;
+diff --git a/Source/gs/GSHandler.cpp b/Source/gs/GSHandler.cpp
+--- a/Source/gs/GSHandler.cpp
++++ b/Source/gs/GSHandler.cpp
+@@ -424,6 +424,11 @@
+ 
+ void CGSHandler::NotifyEvent(uint32 eventBit)
+ {
++	if(t_deferEvents)
++	{
++		m_deferredEvents.fetch_or(eventBit, std::memory_order_release);
++		return;
++	}
+ 	uint32 mask = (~m_nIMR >> 8) & 0x1F;
+ 	bool hasPendingInterrupt = (eventBit & mask) != 0;
+ 	if(m_intc && hasPendingInterrupt)
+@@ -737,6 +742,7 @@
+ 
+ void CGSHandler::ProcessWriteBuffer(const CGsPacketMetadata* metadata)
+ {
++	EmuProfile::CScope profileScope(EmuProfile::SECTION_GS_WBUF);
+ 	assert(m_writeBufferProcessIndex <= m_writeBufferSize);
+ 	assert(m_writeBufferSubmitIndex <= m_writeBufferProcessIndex);
+ #ifdef DEBUGGER_INCLUDED
+diff --git a/Source/gs/GSHandler.h b/Source/gs/GSHandler.h
+--- a/Source/gs/GSHandler.h
++++ b/Source/gs/GSHandler.h
+@@ -945,6 +945,16 @@
+ 	uint64 GetBUSDIR() const;
+ 
+ 	void NotifyEvent(uint32);
++	//relay_thread: events (SIGNAL, FINISH) raised on the relay thread wait for the emulation
++	//thread (the interrupt controller is its own): ApplyDeferredEvents raises them
++	static inline thread_local bool t_deferEvents = false;
++	std::atomic<uint32> m_deferredEvents = 0;
++	void ApplyDeferredEvents()
++	{
++		if(m_deferredEvents.load(std::memory_order_relaxed) == 0) return;
++		uint32 events = m_deferredEvents.exchange(0, std::memory_order_acquire);
++		if(events != 0) NotifyEvent(events);
++	}
+ 
+ 	unsigned int GetCrtWidth() const;
+ 	unsigned int GetCrtHeight() const;
+diff --git a/Source/ee/GsFrontLock.h b/Source/ee/GsFrontLock.h
+new file mode 100644
+--- /dev/null
++++ b/Source/ee/GsFrontLock.h
+@@ -0,0 +1,98 @@
++#pragma once
++
++#include <atomic>
++#include <thread>
++
++//relay_thread: the GIF, the EE side of the GS handler and VU1's kick queue belong to whoever holds
++//this lock. The emulation thread holds it, except while it runs EE code (CSubSystem::ExecuteCpu),
++//when the relay thread (CVpu) may take it to send VU1's output to the GIF. EE code reaches that
++//state only through the I/O handlers, which take it for the time of the access.
++//Off (g_enabled false): every call does nothing.
++namespace GsFrontLock
++{
++	inline bool g_enabled = false;
++	inline std::atomic<int> g_flag = 0;
++	inline thread_local int t_depth = 0;
++
++	inline void Lock()
++	{
++		if(!g_enabled) return;
++		if(t_depth++ != 0) return;
++		for(unsigned int spins = 1; g_flag.exchange(1, std::memory_order_acquire) != 0; spins++)
++		{
++			while(g_flag.load(std::memory_order_relaxed) != 0)
++			{
++				if((spins++ & 1023) == 0) std::this_thread::yield();
++			}
++		}
++	}
++
++	//Relay thread: false if not free at once
++	inline bool TryLock()
++	{
++		if(t_depth != 0)
++		{
++			t_depth++;
++			return true;
++		}
++		if(g_flag.exchange(1, std::memory_order_acquire) != 0) return false;
++		t_depth = 1;
++		return true;
++	}
++
++	inline void Unlock()
++	{
++		if(!g_enabled) return;
++		if(--t_depth != 0) return;
++		g_flag.store(0, std::memory_order_release);
++	}
++
++	inline bool HeldHere()
++	{
++		return t_depth != 0;
++	}
++
++	class CScope
++	{
++	public:
++		CScope()
++		{
++			Lock();
++		}
++		~CScope()
++		{
++			Unlock();
++		}
++		CScope(const CScope&) = delete;
++		CScope& operator=(const CScope&) = delete;
++	};
++
++	//Emulation thread, around EE code: lets the lock go (all levels), takes it back after
++	class CRelease
++	{
++	public:
++		CRelease()
++		{
++			if(!g_enabled) return;
++			if(t_depth == 0)
++			{
++				//The first time here: the emulation thread holds the lock from now on
++				Lock();
++			}
++			m_depth = t_depth;
++			t_depth = 0;
++			g_flag.store(0, std::memory_order_release);
++		}
++		~CRelease()
++		{
++			if(!g_enabled) return;
++			Lock();
++			t_depth = m_depth;
++		}
++		CRelease(const CRelease&) = delete;
++		CRelease& operator=(const CRelease&) = delete;
++
++	private:
++		int m_depth = 0;
++	};
++}

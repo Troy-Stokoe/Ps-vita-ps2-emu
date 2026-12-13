@@ -516,6 +516,8 @@ namespace
 		uint32_t spuCore = 3;       //core of the SPU2 mixer: core 3 when available, else 2 (6 Dec, RE4: 5.17/5.22 game fps against 4.95/4.98 on core 2; core 1 3.7)
 		uint32_t spuPriority = 160; //its priority (above the decoder)
 		uint32_t copierCore = 3;      //vif_copier: the VIF1 copier thread's core (core 3 when available, Cores.h)
+		uint32_t relayCore = 2;       //relay_thread: the VU1 relay thread's core (with the VU1 worker, whose output it reads)
+		uint32_t relayPriority = 165; //its priority
 		uint32_t copierPriority = 165; //below the SPU2 mixer
 		uint32_t mpegCopyCore = 2;  //core of the movie copy thread (movie_async_copy; 3: core 3 when available, Cores.h)
 		uint32_t mpegCopyPriority = 191; //its priority (the lowest)
@@ -846,6 +848,11 @@ namespace
 		else if(key == "spu_core") settings.spuCore = value;
 		else if(key == "spu_priority") settings.spuPriority = value;
 		else if(key == "vif_copier_core") settings.copierCore = value;
+		else if(key == "relay_thread") CVpu::g_relayThread = value != 0; //VU1 output to the GIF on a relay thread on core 2 while EE code runs (on)
+		else if(key == "relay_core") settings.relayCore = value;
+		else if(key == "relay_priority") settings.relayPriority = value;
+		else if(key == "relay_budget") CVpu::g_relayBudget = std::max<uint32_t>(2, value); //kicks a relay turn holds the GS front end for (8)
+		else if(key == "relay_spin_us") CVpu::g_relaySpinUs = std::max<uint32_t>(20, value); //the relay thread's sleep between turns (100 us)
 		else if(key == "vif_copier_priority") settings.copierPriority = value;
 		else if(key == "mpeg_copy_core") settings.mpegCopyCore = value;
 		else if(key == "mpeg_copy_priority") settings.mpegCopyPriority = value;
@@ -1635,6 +1642,11 @@ namespace
 		// mixer waited for a whole picture, and the emulation thread for the mixer
 		// (335 ms per second in Resident Evil 4's intro). Mixing is short, and nothing
 		// here is as urgent: it goes first. (Threads start at 191, the lowest.)
+		CVpu::g_relayThreadInit = [relayCoreMask = VitaCores::Mask(settings.relayCore), relayPriority = static_cast<int>(settings.relayPriority)]() {
+			ThreadProfiler::RegisterCurrentThread("VU1 relay");
+			sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), relayCoreMask);
+			sceKernelChangeThreadPriority(sceKernelGetThreadId(), relayPriority);
+		};
 		CVpu::g_copierThreadInit = [copierCoreMask = VitaCores::Mask(settings.copierCore), copierPriority = static_cast<int>(settings.copierPriority)]() {
 			ThreadProfiler::RegisterCurrentThread("VIF1 copier");
 			sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), copierCoreMask);
@@ -2333,6 +2345,9 @@ namespace
 								static const char* sites[5] = {"other", "path3_gif_dma", "vif1_program_end", "cmsar1", "micromem_write"};
 								for(int s = 0; s < 5; s++)
 									std::fprintf(syncFile, "%s %llu ms %llu waits\n", sites[s], static_cast<unsigned long long>(CVpu::g_syncSiteUs[s].load() / 1000), static_cast<unsigned long long>(CVpu::g_syncSiteCount[s].load()));
+								std::fprintf(syncFile, "SPU reads that waited: mixer in a block %llu, writes queued %llu, blocks over the lag %llu; writes applied by the reader %llu""\n", (unsigned long long)CPS2VM::g_spuReadWaitReasons[0], (unsigned long long)CPS2VM::g_spuReadWaitReasons[1], (unsigned long long)CPS2VM::g_spuReadWaitReasons[2], (unsigned long long)CPS2VM::g_spuWritesStolen);
+								std::fprintf(syncFile, "relay thread: %llu turns, %llu kicks, %llu lock misses, %llu sleeps\n", (unsigned long long)CVpu::g_relayStats[0].load(), (unsigned long long)CVpu::g_relayStats[1].load(),
+								             (unsigned long long)CVpu::g_relayStats[2].load(), (unsigned long long)CVpu::g_relayStats[3].load());
 								std::fprintf(syncFile, "path3_queued %llu passes %llu signal_holds %llu inflight_ms %llu backlog_max %llu idle_wait_ms %llu\n", static_cast<unsigned long long>(CVpu::g_asyncStats.path3Queued.load()),
 								             static_cast<unsigned long long>(CVpu::g_asyncStats.path3Passes.load()), static_cast<unsigned long long>(CVpu::g_asyncStats.signalHolds.load()),
 								             static_cast<unsigned long long>(CVpu::g_asyncStats.path3InFlightUs.load() / 1000), static_cast<unsigned long long>(CVpu::g_asyncStats.kickBacklogMax.load()), static_cast<unsigned long long>(CVpu::g_asyncStats.path3IdleWaitUs.load() / 1000));
