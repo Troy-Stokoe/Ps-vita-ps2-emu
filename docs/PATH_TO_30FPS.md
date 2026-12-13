@@ -858,3 +858,34 @@ the general path) the XGKICK relay is large: VU1relay 82-87, VIFlock 52-56.
   JIT cache: 382/375 game frames at 444 -> 414/413 at 500 (+9.2%), battery 29 C throughout. The
   clock guard thread (acts only above 444) drops to 444, then quits the app, at `clock_guard_c`
   (42 C) battery temperature or low battery.
+
+## 13 Dec 2026: quiet-Vita re-measure, and why the VIF1 chain stays on the emulation thread
+
+Since 12 Dec, three gains are on by default: `spu_reader_helps` (+20%), `spu_priority=64` (+5.6%)
+and the VU1 relay on core 3 (+7%). RE4 gameplay is now ~6.5 game fps (120 s runs: 637-657 game
+frames). The drop seen on 12 Dec came from a Vita Lab screen viewer left open on the PC, which kept
+core 3 70-83% busy.
+
+**Shelved settings re-measured on the quiet Vita** (baselines 637-651): native_int 645,
+dispatch_stubs 639, dma_chain_prefetch 648, ring_prefetch 648, vif_source_prefetch 640,
+vif_publish_batch=8 639, ee_hot_layout 639, vif_copier=0 641, vif_copier_min=256 648,
+vif_copier_spin_us=200 644, iop_thread 603/593 off: all noise.
+- Worse: split_cold 601, eerec 623, vif_ring_kb=2048 553, vif_zero_copy 349/399.
+- vif_copier=0 with publish batches of 8/32: 630-638. The copy moves to the emulation thread
+  (+100 ms/s) while queueing and the DMA end get cheaper (-50 ms/s).
+- GXM against GL: 647/648 against 644/641, equal.
+
+**The emulation thread (pmu_sections):** EE code ~35% (IPC 0.56; 21% of its cycles are instruction
+fetch stalls, 11% data stalls), VIF1 feed ~25%, IOP ~14%. The VU1 worker is busy 55-63% and the
+emulation thread waits for it ~1% of the time, so a cheaper VU1 does not raise the frame rate now.
+
+**VIF1 chain on another thread: not built.** A probe (not kept) measured three things:
+- RE4 sends a game frame's VIF1 data as one source chain (about 640 chains per 120 s).
+- The emulation thread walks each chain in a single D1_CHCR write: 29 ms per chain, ~15% of the
+  thread. The chain's end is visible to the EE (D1 interrupt enabled).
+- After the chain, the EE's next access that would have to wait for an offloaded chain came within
+  0.5 ms in 603 of 645 chains: the EE goes idle. Its other next accesses are SIF1 registers.
+
+So an offloaded walk would overlap only the EE's idle time. If the idle EE waits for the chain's
+end, emulated time passes and the game risks a fourth vblank per frame (it takes 3: vm 19.7 fps
+against 6.6 game fps). Holding this end before (vif_zero_copy, 5 Dec) cost 4.9 -> 3.3 fps.
