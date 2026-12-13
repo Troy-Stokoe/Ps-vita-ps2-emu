@@ -668,6 +668,34 @@ namespace
 			uint64_t count = 0, draws = 0, few = 0; //few: scenes of 2 draws or fewer
 		};
 		std::map<uint64_t, BIND_SWITCH> m_bindSwitches; //from width, height -> to width, height
+		//Scene reordering ceiling (profile): each scene of a Present with the texture it draws into and the
+		//textures its draws read; CPU reads and writes of textures go in as entries of their own (pseudo).
+		//At the Present, a scene going back to a target drawn earlier in it could join that earlier scene
+		//when nothing between reads that target or writes what the scene reads
+		struct SCENE_LOG
+		{
+			const void* writes = nullptr;
+			std::vector<const void*> reads;
+			bool pseudo = false;
+		};
+		std::vector<SCENE_LOG> m_sceneLog;
+		std::vector<const void*> m_sceneReads;
+		bool m_sceneLogSkipRead = false;
+		uint64_t m_reorderScenes = 0, m_reorderRevisits = 0, m_reorderFree = 0, m_reorderSame = 0;
+		const void* SceneLogKey(Texture handle)
+		{
+			return handle ? static_cast<const void*>(GetTexture(handle)) : static_cast<const void*>(&m_screenWidth);
+		}
+		void SceneLogPseudo(const void* writes, const void* reads)
+		{
+			if(!m_profileFile) return;
+			SCENE_LOG entry;
+			entry.pseudo = true;
+			entry.writes = writes;
+			if(reads) entry.reads.push_back(reads);
+			m_sceneLog.push_back(std::move(entry));
+		}
+		void AnalyzeSceneLog();
 		enum CALL
 		{
 			CALL_CreateTexture,
@@ -1079,6 +1107,41 @@ namespace
 		}
 	}
 
+	void CGxmDevice::AnalyzeSceneLog()
+	{
+		const auto& log = m_sceneLog;
+		for(size_t j = 0; j < log.size(); j++)
+		{
+			if(log[j].pseudo) continue;
+			m_reorderScenes++;
+			const void* target = log[j].writes;
+			size_t i = SIZE_MAX;
+			for(size_t k = j; k-- > 0;)
+				if(log[k].writes == target)
+				{
+					i = k;
+					break;
+				}
+			if((i == SIZE_MAX) || log[i].pseudo) continue;
+			bool between = false, dependency = false;
+			for(size_t k = i + 1; k < j; k++)
+			{
+				if(!log[k].pseudo) between = true;
+				if(std::find(log[k].reads.begin(), log[k].reads.end(), target) != log[k].reads.end()) dependency = true;
+				if(log[k].writes && (std::find(log[j].reads.begin(), log[j].reads.end(), log[k].writes) != log[j].reads.end())) dependency = true;
+			}
+			if(!between)
+			{
+				m_reorderSame++;
+				continue;
+			}
+			m_reorderRevisits++;
+			if(!dependency) m_reorderFree++;
+		}
+		m_sceneLog.clear();
+		m_sceneReads.clear();
+	}
+
 	void CGxmDevice::WriteProfile()
 	{
 		uint64_t now = NowUs();
@@ -1147,6 +1210,9 @@ namespace
 			             static_cast<double>(entry.draws) / std::max<uint64_t>(entry.count, 1), per(entry.few));
 		}
 		std::fprintf(m_profileFile, "\n");
+		std::fprintf(m_profileFile, "  scene reordering ceiling a frame: scenes %.2f, back to a target drawn earlier in the frame %.2f (no dependency in between %.2f), same target again %.2f\n",
+		             per(m_reorderScenes), per(m_reorderRevisits), per(m_reorderFree), per(m_reorderSame));
+		m_reorderScenes = m_reorderRevisits = m_reorderFree = m_reorderSame = 0;
 		std::memset(m_sceneEnds, 0, sizeof(m_sceneEnds));
 		m_bindSwitches.clear();
 		static const char* callNames[] = {"CreateTexture", "SetTextureImage", "UpdateTexture", "DestroyTexture", "TextureData", "CreateTarget", "DestroyTarget", "BindTarget", "ClearColor", "ClearDepth", "CopyTargetToTexture", "ReadPixels", "SyncTarget", "CreateBuffer", "MapBuffer", "DestroyBuffer", "AllocTransient", "DrawBatch", "Draw", "SetUniform", "Present"};
@@ -1643,6 +1709,7 @@ namespace
 
 	const SceGxmTexture* CGxmDevice::TextureDesc(TEXTURE& texture, const SAMPLER& sampler)
 	{
+		if(m_profileFile && m_sceneOpen && !m_sceneLogSkipRead) m_sceneReads.push_back(&texture);
 		if(!texture.descValid || (texture.descSampler.filter != sampler.filter) || (texture.descSampler.wrapS != sampler.wrapS) ||
 		   (texture.descSampler.wrapT != sampler.wrapT))
 		{
@@ -1734,6 +1801,13 @@ namespace
 	{
 		if(!m_sceneOpen) return;
 		m_sceneEnds[m_endReason]++;
+		if(m_profileFile)
+		{
+			SCENE_LOG entry;
+			entry.writes = SceneLogKey(m_sceneColor);
+			entry.reads.swap(m_sceneReads);
+			m_sceneLog.push_back(std::move(entry));
+		}
 		if(m_profileFile && (m_endReason == END_BIND))
 		{
 			uint64_t key = (static_cast<uint64_t>(m_sceneWidth) << 48) | (static_cast<uint64_t>(m_sceneHeight) << 32) | (m_bindToWidth << 16) | m_bindToHeight;
@@ -1872,6 +1946,7 @@ namespace
 		FlushPendingDepthClear();
 		//The screen's scene ends here (an empty frame still shows the back buffer)
 		if(m_sceneOpen) EndScene();
+		if(m_profileFile) AnalyzeSceneLog();
 		DISPLAY_DATA data = {m_screen[m_back].memory.base, m_screenWidth, m_screenHeight, m_screenStride, waitVblank ? 1u : 0u};
 		int result = sceGxmDisplayQueueAddEntry(m_screen[m_front].sync, m_screen[m_back].sync, &data);
 		if(result < 0) Fail("sceGxmDisplayQueueAddEntry", result);
@@ -1943,6 +2018,7 @@ namespace
 
 	void CGxmDevice::SetTextureImage(Texture handle, uint32_t width, uint32_t height, const void* pixels)
 	{
+		SceneLogPseudo(SceneLogKey(handle), nullptr); //scene reordering ceiling: a CPU write
 		END_REASON_SCOPE endReason(m_endReason, END_TEXTURE);
 		CALL_TIMER callTimer(this, CALL_SetTextureImage);
 		TEXTURE* texture = GetTexture(handle);
@@ -1980,6 +2056,7 @@ namespace
 
 	void CGxmDevice::UpdateTexture(Texture handle, uint32_t x, uint32_t y, uint32_t width, uint32_t height, const void* pixels, uint32_t strideBytes)
 	{
+		SceneLogPseudo(SceneLogKey(handle), nullptr); //scene reordering ceiling: a CPU write
 		END_REASON_SCOPE endReason(m_endReason, END_TEXTURE);
 		CALL_TIMER callTimer(this, CALL_UpdateTexture);
 		TEXTURE* texture = GetTexture(handle);
@@ -2038,6 +2115,7 @@ namespace
 
 	void* CGxmDevice::TextureData(Texture handle, uint32_t& strideBytes)
 	{
+		SceneLogPseudo(SceneLogKey(handle), SceneLogKey(handle)); //scene reordering ceiling: a CPU read and write
 		END_REASON_SCOPE endReason(m_endReason, END_TEXTURE);
 		CALL_TIMER callTimer(this, CALL_TextureData);
 		TEXTURE* texture = GetTexture(handle);
@@ -2295,7 +2373,9 @@ namespace
 			source = target ? GetTexture(target->color) : nullptr;
 			if(!source || (source == destination)) return;
 			if(m_sceneOpen && (m_sceneColor == target->color)) EndScene();
+			m_sceneLogSkipRead = true; //the copy's own scene reads it (below)
 			sourceDesc = TextureDesc(*source, nearest);
+			m_sceneLogSkipRead = false;
 			sourceWidth = source->width;
 			sourceHeight = source->height;
 		}
@@ -2307,6 +2387,7 @@ namespace
 		if(m_sceneOpen && (m_sceneColor == destinationHandle))
 		{
 			//The destination is being drawn: the copy goes into its scene
+			if(m_profileFile) m_sceneReads.push_back(source ? static_cast<const void*>(source) : SceneLogKey(0));
 			CopyQuad(quad, sourceDesc, u0, v0, u1, v1, x0, y0, x1, y1);
 		}
 		else
@@ -2342,6 +2423,7 @@ namespace
 			m_sceneDepth = false;
 			m_sceneColor = destinationHandle;
 			destination->lastWrite = m_nextScene;
+			if(m_profileFile) m_sceneReads.push_back(source ? static_cast<const void*>(source) : SceneLogKey(0));
 			CopyQuad(quad, sourceDesc, u0, v0, u1, v1, x0, y0, x1, y1);
 			if(source) source->lastRead = m_nextScene;
 			m_endReason = END_COPY_SCENE;
@@ -2353,6 +2435,7 @@ namespace
 
 	void CGxmDevice::SyncTarget(Target handle)
 	{
+		if(m_profileFile && handle && GetTarget(handle)) SceneLogPseudo(nullptr, SceneLogKey(GetTarget(handle)->color)); //scene reordering ceiling: a CPU read
 		END_REASON_SCOPE endReason(m_endReason, END_READBACK);
 		CALL_TIMER callTimer(this, CALL_SyncTarget);
 		if(handle == 0)
@@ -2369,6 +2452,7 @@ namespace
 
 	void CGxmDevice::ReadPixels(Target handle, int32_t x, int32_t y, uint32_t width, uint32_t height, void* pixels)
 	{
+		if(m_profileFile && handle && GetTarget(handle)) SceneLogPseudo(nullptr, SceneLogKey(GetTarget(handle)->color)); //scene reordering ceiling: a CPU read
 		END_REASON_SCOPE endReason(m_endReason, END_READBACK);
 		CALL_TIMER callTimer(this, CALL_ReadPixels);
 		SyncTarget(handle);

@@ -909,8 +909,11 @@ std::string Gpu::GxmApiSelfTest()
 		{
 			Texture mainColor = gpu.CreateTexture(512, 448, TextureFormat::Rgba8, nullptr), feedback = gpu.CreateTexture(512, 448, TextureFormat::Rgba8, nullptr);
 			Target main = gpu.CreateTarget(mainColor, true), feedbackTarget = gpu.CreateTarget(feedback, false);
-			const char* names[] = {"CopyTargetToTexture, whole-texture scene", "CopyTargetToTexture, sub-surface scene", "BindTarget + quad (renderer)"};
-			for(int mode = 0; mode < 3; mode++)
+			//Mode 3 (test plan C4b): the 16 strips drawn, one copy of their combined area, then the 16 samples
+			//(what batching the copies would do when no strip reads another strip's output)
+			const char* names[] = {"CopyTargetToTexture, whole-texture scene", "CopyTargetToTexture, sub-surface scene", "BindTarget + quad (renderer)",
+			                       "batched: 16 strips, one copy, 16 samples"};
+			for(int mode = 0; mode < 4; mode++)
 			{
 				gpu.m_copySubSurface = (mode == 1);
 				gpu.BindTarget(main, true);
@@ -921,6 +924,27 @@ std::string Gpu::GxmApiSelfTest()
 				uint64_t begin = NowUs();
 				for(int frame = 0; frame < 4; frame++)
 				{
+					if(mode == 3)
+					{
+						for(uint32_t strip = 0; strip < 16; strip++)
+						{
+							std::vector<BATCH_VERTEX> v;
+							Quad(v, 0, static_cast<float>(strip * 28), 512, static_cast<float>(strip * 28 + 28), Rgba(strip * 8, 0x40, 0, 0x80));
+							draw(DRAW_STATE(), v);
+						}
+						gpu.CopyTargetToTexture(main, 0, 0, feedback, 0, 0, 512, 16 * 28);
+						for(uint32_t strip = 0; strip < 16; strip++)
+						{
+							uint32_t y = strip * 28;
+							DRAW_STATE sample;
+							sample.textured = sample.decal = sample.textureAlpha = sample.textureAlphaDoubled = true;
+							sample.texture = feedback;
+							std::vector<BATCH_VERTEX> v;
+							Quad(v, 0, static_cast<float>(y), 64, static_cast<float>(y + 28), 0xFFFFFFFF, 0.5f, 0, y / 448.0f, 0.125f, (y + 28) / 448.0f);
+							draw(sample, v);
+						}
+						continue;
+					}
 					for(uint32_t strip = 0; strip < 16; strip++)
 					{
 						uint32_t y = strip * 28;

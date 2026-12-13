@@ -515,6 +515,8 @@ namespace
 		uint32_t iopPriority = 100; //above the UI/GPU thread (default priority) on its core
 		uint32_t spuCore = 3;       //core of the SPU2 mixer: core 3 when available, else 2 (6 Dec, RE4: 5.17/5.22 game fps against 4.95/4.98 on core 2; core 1 3.7)
 		uint32_t spuPriority = 160; //its priority (above the decoder)
+		uint32_t copierCore = 3;      //vif_copier: the VIF1 copier thread's core (core 3 when available, Cores.h)
+		uint32_t copierPriority = 165; //below the SPU2 mixer
 		uint32_t mpegCopyCore = 2;  //core of the movie copy thread (movie_async_copy; 3: core 3 when available, Cores.h)
 		uint32_t mpegCopyPriority = 191; //its priority (the lowest)
 		bool eeStayInSlice = true; //EE kernel calls handled without leaving the time slice
@@ -843,6 +845,8 @@ namespace
 		else if(key == "clock_guard_c") g_clockGuardC = static_cast<int>(value); //above 444 MHz: back to 444 (or exit) at this battery temperature or low battery (42; 0 off)
 		else if(key == "spu_core") settings.spuCore = value;
 		else if(key == "spu_priority") settings.spuPriority = value;
+		else if(key == "vif_copier_core") settings.copierCore = value;
+		else if(key == "vif_copier_priority") settings.copierPriority = value;
 		else if(key == "mpeg_copy_core") settings.mpegCopyCore = value;
 		else if(key == "mpeg_copy_priority") settings.mpegCopyPriority = value;
 		else if(key == "iop_batch") CPS2VM::g_iopBatchSlices = std::max(1, static_cast<int>(value));
@@ -994,6 +998,9 @@ namespace
 		else if(key == "vif_stat_nowait") CVpu::g_vifStatNoWait = value != 0; //measurement only: VIF status reads do not wait for the VU1 worker (not exact)
 		else if(key == "vif_ref_hold") CVpu::g_refHold = value != 0; //off only to measure: zero copy's DMA end does not wait for the worker
 		else if(key == "vif_zero_copy") CVpu::g_vifZeroCopy = value != 0; //VIF1 DMA data from EE RAM read in place by the VU1 thread (off)
+		else if(key == "vif_copier") CVpu::g_vifCopier = value != 0; //VIF1 DMA data from EE RAM copied into the ring by a thread on core 3 (on)
+		else if(key == "vif_copier_min") CVpu::g_copierMin = value; //smaller transfers copied by the EE thread at once (64)
+		else if(key == "vif_copier_spin_us") CVpu::g_copierSpinUs = value; //the copier spins this long for new jobs before it sleeps (2000)
 		else if(key == "vif_dbf_predict") CVif::g_vifDbfPredict = static_cast<int>(value); //VIF1_STAT from the queued commands (1), or checked against the waited value (2) (0)
 		else if(key == "vif_source_prefetch") CVpu::g_vifSourcePrefetch = value != 0; //the EE thread prefetches VIF1 source data ahead of its copy (off until measured)
 		else if(key == "ring_prefetch") CVpu::g_ringPrefetch = value != 0; //the EE thread prefetches the VIF1 ring lines after each record (off until measured)
@@ -1627,6 +1634,11 @@ namespace
 		// mixer waited for a whole picture, and the emulation thread for the mixer
 		// (335 ms per second in Resident Evil 4's intro). Mixing is short, and nothing
 		// here is as urgent: it goes first. (Threads start at 191, the lowest.)
+		CVpu::g_copierThreadInit = [copierCoreMask = VitaCores::Mask(settings.copierCore), copierPriority = static_cast<int>(settings.copierPriority)]() {
+			ThreadProfiler::RegisterCurrentThread("VIF1 copier");
+			sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), copierCoreMask);
+			sceKernelChangeThreadPriority(sceKernelGetThreadId(), copierPriority);
+		};
 		uint32_t spuCoreMask = VitaCores::Mask(settings.spuCore);
 		int spuPriority = static_cast<int>(settings.spuPriority);
 		config.spuThreadInit = [spuCoreMask, spuPriority]() {
@@ -2313,6 +2325,10 @@ namespace
 								             (unsigned long long)CVif::g_dbfPredicted, (unsigned long long)CVif::g_dbfVerified, (unsigned long long)CVif::g_dbfMismatches, CVif::g_dbfLastMismatch[0], CVif::g_dbfLastMismatch[1],
 								             (unsigned long long)CVif::g_dbfUnsafe, (unsigned long long)CVif::g_scanResyncs, (unsigned long long)CVif::g_scanLost,
 								             (unsigned long long)Dmac::CChannel::g_endHolds, (unsigned long long)Dmac::CChannel::g_endWaits, (unsigned long long)CVpu::g_refHoldWaits, (unsigned long long)CVpu::g_refStallReleases, (unsigned long long)CVpu::g_zeroCopyBytes.load());
+								std::fprintf(syncFile, "VIF1 copier: %llu jobs (%.1f MB): copier %llu, worker %llu, EE at DMA end %llu, queue full %llu; end waits %llu\n",
+								             (unsigned long long)CVpu::g_copierStats[0].load(), CVpu::g_copierStats[1].load() / 1048576.0, (unsigned long long)CVpu::g_copierStats[2].load(),
+								             (unsigned long long)CVpu::g_copierStats[3].load(), (unsigned long long)CVpu::g_copierStats[4].load(), (unsigned long long)CVpu::g_copierStats[5].load(),
+								             (unsigned long long)CVpu::g_copierEndWaits.load());
 								static const char* sites[5] = {"other", "path3_gif_dma", "vif1_program_end", "cmsar1", "micromem_write"};
 								for(int s = 0; s < 5; s++)
 									std::fprintf(syncFile, "%s %llu ms %llu waits\n", sites[s], static_cast<unsigned long long>(CVpu::g_syncSiteUs[s].load() / 1000), static_cast<unsigned long long>(CVpu::g_syncSiteCount[s].load()));

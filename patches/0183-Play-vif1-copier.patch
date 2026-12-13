@@ -1,0 +1,308 @@
+diff --git a/Source/ee/Vpu.cpp b/Source/ee/Vpu.cpp
+--- a/Source/ee/Vpu.cpp
++++ b/Source/ee/Vpu.cpp
+@@ -128,6 +128,15 @@
+ 		//Don't wait for the program to end (it may be waiting for data the
+ 		//EE would deliver): the worker stops between slices and a program
+ 		//still running continues on the EE thread.
++		if(m_copier.joinable())
++		{
++			//Jobs left go before the worker stops (it may be inside a record that waits for one)
++			CopiesDone(true);
++			m_stopCopier = true;
++			m_copierSleeping.store(true, std::memory_order_seq_cst);
++			WakeCopier();
++			m_copier.join();
++		}
+ 		m_stopWorker = true;
+ 		WakeWorker();
+ 		m_worker.join();
+@@ -180,6 +189,18 @@
+ 		    });
+ 		m_programThreadId = m_programThread.get_id();
+ 	}
++	if(g_vifCopier && (m_number == 1) && g_asyncVif1)
++	{
++#ifdef __vita__
++		if(m_copierSema < 0) m_copierSema = sceKernelCreateSema("VIF1 copier wake", 0, 0, 1, nullptr);
++#endif
++		m_stopCopier = false;
++		m_copier = std::thread(
++		    [this]() {
++			    if(g_copierThreadInit) g_copierThreadInit();
++			    CopierProc();
++		    });
++	}
+ 	m_worker = std::thread(
+ 	    [this, workerInit]() {
+ 		    if(workerInit) workerInit();
+@@ -337,6 +358,7 @@
+ 					for(uint32 i = 0; i < 256; i += 64) __builtin_prefetch(next + i);
+ 				}
+ 				m_asyncInProgress = true;
++				if(__atomic_load_n(&record->flags, __ATOMIC_ACQUIRE) & ASYNC_RECORD_PENDING) FinishPending(record);
+ 				const uint8* recordData = reinterpret_cast<const uint8*>(record + 1);
+ 				if(ref) std::memcpy(&recordData, record->reserved, sizeof(recordData));
+ 				if(g_slowWorkerUs)
+@@ -573,6 +595,133 @@
+ 	QueueVifRecord(data, size, tagIncluded, false, true);
+ }
+ 
++void CVpu::QueueVifCopy(const uint8* data, uint32 size, bool tagIncluded)
++{
++	m_deferCopy = true;
++	QueueVifData(data, size, tagIncluded);
++	m_deferCopy = false;
++}
++
++bool CVpu::DeferCopy(uint32* flags, uint8* dst, const uint8* src, uint32 size)
++{
++	if(size < g_copierMin) return false;
++	uint32 head = m_copyHead.load(std::memory_order_relaxed);
++	if((head - m_copyTail.load(std::memory_order_acquire)) >= COPY_JOBS)
++	{
++		g_copierStats[5].fetch_add(1, std::memory_order_relaxed);
++		return false;
++	}
++	auto& job = m_copyJobs[head % COPY_JOBS];
++	job.flags = flags;
++	job.dst = dst;
++	job.src = src;
++	job.size = size;
++	//Before the job is visible: its taker clears this bit
++	__atomic_store_n(flags, *flags | ASYNC_RECORD_PENDING, __ATOMIC_RELAXED);
++	m_copyHead.store(head + 1, std::memory_order_release);
++	g_copierStats[0].fetch_add(1, std::memory_order_relaxed);
++	g_copierStats[1].fetch_add(size, std::memory_order_relaxed);
++	WakeCopier();
++	return true;
++}
++
++int CVpu::RunCopyJob(int who)
++{
++	uint32 tail = m_copyTail.load(std::memory_order_acquire);
++	if(tail == m_copyHead.load(std::memory_order_acquire)) return 0;
++	//Read the job before taking it: once the tail has moved, the EE thread may write the slot again
++	COPY_JOB job = m_copyJobs[tail % COPY_JOBS];
++	if(!m_copyTail.compare_exchange_strong(tail, tail + 1, std::memory_order_acq_rel, std::memory_order_acquire)) return -1;
++	std::memcpy(job.dst, job.src, job.size);
++	__atomic_fetch_and(job.flags, ~uint32(ASYNC_RECORD_PENDING), __ATOMIC_RELEASE);
++	m_copyDone.fetch_add(1, std::memory_order_release);
++	g_copierStats[2 + who].fetch_add(1, std::memory_order_relaxed);
++	return 1;
++}
++
++void CVpu::FinishPending(const ASYNC_RECORD* record)
++{
++	//Jobs are in ring order: taking them from the front reaches this record's
++	auto flags = const_cast<uint32*>(&record->flags);
++	for(uint32 spins = 0; __atomic_load_n(flags, __ATOMIC_ACQUIRE) & ASYNC_RECORD_PENDING; spins++)
++	{
++		if(RunCopyJob(1) != 0) continue;
++		//Its job is being copied by another thread
++		if((spins & 63) == 63) std::this_thread::yield();
++	}
++}
++
++bool CVpu::CopiesDone(bool wait)
++{
++	uint32 head = m_copyHead.load(std::memory_order_relaxed);
++	if(m_copyDone.load(std::memory_order_acquire) == head) return true;
++	if(!wait) return false;
++	while(RunCopyJob(2) != 0) {}
++	if(m_copyDone.load(std::memory_order_acquire) != head)
++	{
++		//A job another thread took and is still copying
++		g_copierEndWaits.fetch_add(1, std::memory_order_relaxed);
++		for(uint32 spins = 0; m_copyDone.load(std::memory_order_acquire) != head; spins++)
++		{
++			if((spins & 63) == 63) std::this_thread::yield();
++		}
++	}
++	return true;
++}
++
++void CVpu::WakeCopier()
++{
++	if(!m_copierSleeping.load(std::memory_order_seq_cst)) return;
++#ifdef __vita__
++	if(m_copierSema >= 0) sceKernelSignalSema(m_copierSema, 1);
++#else
++	{
++		std::lock_guard<std::mutex> lock(m_copierMutex);
++	}
++	m_copierCondition.notify_all();
++#endif
++}
++
++void CVpu::CopierProc()
++{
++	while(!m_stopCopier.load(std::memory_order_acquire))
++	{
++		if(RunCopyJob(0) != 0) continue;
++		//Spin for g_copierSpinUs (the EE queues jobs in bursts, chains close together), then sleep until woken
++		bool found = false;
++		auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(g_copierSpinUs);
++		for(uint32 spins = 1;; spins++)
++		{
++			if(m_copyTail.load(std::memory_order_acquire) != m_copyHead.load(std::memory_order_acquire))
++			{
++				found = true;
++				break;
++			}
++			if((spins & 255) == 0)
++			{
++				if(m_stopCopier.load(std::memory_order_acquire) || (std::chrono::steady_clock::now() >= deadline)) break;
++				std::this_thread::yield();
++			}
++		}
++		if(found) continue;
++		auto hasWork = [this]() { return m_stopCopier.load(std::memory_order_acquire) || (m_copyTail.load(std::memory_order_acquire) != m_copyHead.load(std::memory_order_acquire)); };
++		m_copierSleeping.store(true, std::memory_order_seq_cst);
++#ifdef __vita__
++		if(!hasWork())
++		{
++			SceUInt timeout = 1000;
++			sceKernelWaitSema(m_copierSema, 1, &timeout);
++		}
++#else
++		{
++			std::unique_lock<std::mutex> lock(m_copierMutex);
++			m_copierCondition.wait_for(lock, std::chrono::milliseconds(1), hasWork);
++		}
++#endif
++		m_copierSleeping.store(false, std::memory_order_seq_cst);
++	}
++}
++
+ uint32 CVpu::LoadRingRead(bool& heldByKick)
+ {
+ 	//m_asyncRead first: the worker adds a hold before it moves m_asyncRead past that record
+@@ -666,9 +815,11 @@
+ 			{
+ 				EmuProfile::CScope copyScope(EmuProfile::SECTION_VIF_COPY);
+ 				auto record = reinterpret_cast<ASYNC_RECORD*>(m_asyncRing + m_asyncHeldOffset);
+-				std::memcpy(m_asyncRing + recordEnd, data, size);
+ 				record->size = 0x10 + size;
+-				if((record->flags & ASYNC_RECORD_CHECK) && (data != m_asyncHeldData + 0x10)) record->flags &= ~ASYNC_RECORD_CHECK;
++				if((record->flags & ASYNC_RECORD_CHECK) && (m_deferCopy || (data != m_asyncHeldData + 0x10))) record->flags &= ~ASYNC_RECORD_CHECK;
++				//vif_copier: the flags are written before the job is queued (its taker clears PENDING)
++				if(!(m_deferCopy && DeferCopy(&record->flags, m_asyncRing + recordEnd, data, size)))
++					std::memcpy(m_asyncRing + recordEnd, data, size);
+ 			}
+ 			m_asyncHeldEnd += dataSize;
+ 			g_asyncStats.merged.store(g_asyncStats.merged.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); //EE thread only: no read-modify-write
+@@ -780,6 +931,10 @@
+ 			m_refOutstanding = true;
+ 			m_lastRefEnd = write + need;
+ 		}
++		else if(m_deferCopy && DeferCopy(&record->flags, reinterpret_cast<uint8*>(record + 1), data, size))
++		{
++			//vif_copier: the copy job is queued, the record goes out with PENDING set
++		}
+ 		else
+ 		{
+ 			std::memcpy(record + 1, data, size);
+diff --git a/Source/ee/Vpu.h b/Source/ee/Vpu.h
+--- a/Source/ee/Vpu.h
++++ b/Source/ee/Vpu.h
+@@ -201,6 +201,27 @@
+ 	static inline bool g_vifSourcePrefetch = false;
+ 	//vif_zero_copy: VIF1 DMA data from EE main RAM is not copied into the queue; the worker reads it there
+ 	static inline bool g_vifZeroCopy = false;
++	//vif_copier: VIF1 DMA data from EE main RAM is copied into the ring by a copier thread (core 3 on the
++	//Vita) instead of the EE thread. The record is published with its data still to come
++	//(ASYNC_RECORD_PENDING); whoever takes the copy job first does it: the copier, the worker when it reaches
++	//the record, or the EE thread when the DMA ends (CopiesDone). The EE never waits for the worker.
++	//On by default on the Vita (12 Dec, RE4: the EE core's VIF1 copy 11.4% -> 4.7% of its cycles, ~17 ms a game
++	//frame; audio underruns 706 -> 491); off on the PC, where the EE thread copies
++#ifdef __vita__
++	static inline bool g_vifCopier = true;
++#else
++	static inline bool g_vifCopier = false;
++#endif
++	static inline uint32 g_copierMin = 64; //smaller transfers are copied by the EE thread at once
++	//How long the copier spins for new jobs before it sleeps: a DMA chain is queued in one go and its end
++	//copies what is left, so a copier waking from a semaphore (~0.5 ms on the Vita) misses short chains
++	static inline uint32 g_copierSpinUs = 2000;
++	static inline std::function<void()> g_copierThreadInit; //Vita: core and priority
++	static inline std::atomic<uint64> g_copierStats[6] = {}; //jobs, bytes, done by the copier, by the worker, by the EE at a DMA end, queue full (copied at once)
++	static inline std::atomic<uint64> g_copierEndWaits = 0;  //DMA ends that found a job in progress elsewhere
++	void QueueVifCopy(const uint8* data, uint32 size, bool tagIncluded);
++	//EE thread: every deferred copy is done. wait: take the remaining jobs here (never waits for the worker)
++	bool CopiesDone(bool wait);
+ 	//Host test: copied records remember their EE RAM source; the worker compares the two when it
+ 	//takes the record (would zero copy without the hold have read changed data?)
+ 	static inline bool g_refCheck = false;
+@@ -463,6 +484,7 @@
+ 		ASYNC_RECORD_REF = 8,   //vif_zero_copy: the data stays in EE RAM, the record holds its address
+ 		ASYNC_RECORD_CHECK = 16, //g_refCheck (host test): a copy that also holds its EE RAM source address
+ 		ASYNC_RECORD_TAKEN = 32, //worker: PATH3 data already sent to the GIF past a stalled VIF1 packet
++		ASYNC_RECORD_PENDING = 64, //vif_copier: the record's data is still to be copied (cleared with release by the copy's owner)
+ 	};
+ 	struct ASYNC_RECORD
+ 	{
+@@ -528,6 +550,32 @@
+ 	std::atomic<uint32> m_asyncQueued = 0; //records queued and not finished
+ 	std::atomic<bool> m_asyncStalled = false;
+ 	bool m_refOutstanding = false; //vif_zero_copy: records by reference queued, maybe not yet taken
++	//vif_copier: copy jobs, in ring order. One producer (the EE thread); any thread takes a job by moving
++	//m_copyTail past it (compare-exchange, the job read first), then owns it alone
++	struct COPY_JOB
++	{
++		uint32* flags; //the record's flags: ASYNC_RECORD_PENDING cleared when done
++		uint8* dst;
++		const uint8* src;
++		uint32 size;
++	};
++	static constexpr uint32 COPY_JOBS = 4096;
++	COPY_JOB m_copyJobs[COPY_JOBS];
++	std::atomic<uint32> m_copyHead = 0; //EE thread
++	std::atomic<uint32> m_copyTail = 0; //any taker
++	std::atomic<uint32> m_copyDone = 0; //jobs finished
++	bool m_deferCopy = false;           //EE thread: QueueVifCopy's record defers its data
++	bool DeferCopy(uint32* flags, uint8* dst, const uint8* src, uint32 size); //EE thread
++	int RunCopyJob(int who);        //any thread: 1 a job done, 0 none left, -1 lost a race
++	void FinishPending(const ASYNC_RECORD* record); //worker
++	std::thread m_copier;
++	std::atomic<bool> m_stopCopier = false;
++	std::atomic<bool> m_copierSleeping = false;
++	std::mutex m_copierMutex;
++	std::condition_variable m_copierCondition;
++	int m_copierSema = -1;
++	void CopierProc();
++	void WakeCopier();
+ 	uint32 m_lastRefEnd = 0;       //ring position after the last of them
+ 	bool m_refAllowed = true;
+ 	bool m_asyncInProgress = false; //worker only
+diff --git a/Source/ee/Vif1.cpp b/Source/ee/Vif1.cpp
+--- a/Source/ee/Vif1.cpp
++++ b/Source/ee/Vif1.cpp
+@@ -129,6 +129,10 @@
+ 		//CVpu::RefsConsumed); not after an interrupt bit (a stall the EE resolves could hold it), not MFIFO
+ 		if(CVpu::g_vifZeroCopy && ScanAllowsRef() && m_vpu.RefAllowed() && (source >= m_ram) && (source + size <= m_ram + PS2::EE_RAM_SIZE))
+ 			m_vpu.QueueVifRef(source, size, tagIncluded);
++		//vif_copier: EE main RAM data copied by the copier thread; the DMA's end takes what is left
++		//(CVpu::CopiesDone). Not MFIFO (its ring is refilled while the channel runs)
++		else if(CVpu::g_vifCopier && m_vpu.RefAllowed() && (source >= m_ram) && (source + size <= m_ram + PS2::EE_RAM_SIZE))
++			m_vpu.QueueVifCopy(source, size, tagIncluded);
+ 		else
+ 			m_vpu.QueueVifData(source, size, tagIncluded);
+ 		EmuProfile::g_vif.vif1Qw.fetch_add(qwc, std::memory_order_relaxed);
+diff --git a/Source/ee/Ee_SubSystem.cpp b/Source/ee/Ee_SubSystem.cpp
+--- a/Source/ee/Ee_SubSystem.cpp
++++ b/Source/ee/Ee_SubSystem.cpp
+@@ -159,7 +159,12 @@
+ 		m_vpu1->SetRefAllowed(!m_dmac.IsVif1Mfifo()); //vif_zero_copy: an MFIFO ring is refilled as it drains
+ 		return m_vpu1->GetVif().ReceiveDMA(address, qwc, direction, tagIncluded);
+ 	});
+-	m_dmac.SetVif1EndReadyHandler([this](bool wait) { return !CVpu::g_vifZeroCopy || !CVpu::g_refHold || m_vpu1->RefsConsumed(wait); });
++	m_dmac.SetVif1EndReadyHandler([this](bool wait) {
++		//vif_copier: the copies left are done here (the EE never waits for the worker for them)
++		bool ready = !CVpu::g_vifCopier || m_vpu1->CopiesDone(wait);
++		if(CVpu::g_vifZeroCopy && CVpu::g_refHold) ready = m_vpu1->RefsConsumed(wait) && ready;
++		return ready;
++	});
+ 	m_dmac.SetVif1ExecutedHandler([this]() { if(CVpu::g_publishBatch > 1) m_vpu1->PublishPending(); });
+ 	m_dmac.SetChannelTransferFunction(CDMAC::CHANNEL_ID_GIF,
+ 	                                  [this](uint32 address, uint32 qwc, uint32 direction, bool tagIncluded) {

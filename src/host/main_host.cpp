@@ -59,6 +59,7 @@
 #include "eerec/EeRecVerify.h"
 #include "Vu1Stats.h"
 #include "Vu1Verify.h"
+#include "Vu1Capture.h"
 #include "Re4Skin.h"
 #include "Re4Vu1Hle.h"
 #include <algorithm>
@@ -323,6 +324,13 @@ int main(int argc, char** argv)
 			VUShared::g_flagTracking = false;
 		}
 		else if(!std::strcmp(argv[i], "--vu1-verify")) CVpu::g_programHook = Vu1Verify::Hook; //vu1verify.txt
+		else if(!std::strcmp(argv[i], "--vu1-capture") && (i + 1 < argc))
+		{
+			//VU1 program snapshots for the kernel lifter's coverage test (Vu1Capture.h); needs the VU1 cycle counts
+			Vu1Capture::g_dir = argv[++i];
+			EmuProfile::g_vu1Programs.enabled = true;
+			CVpu::g_programHook = Vu1Capture::Hook;
+		}
 		else if(!std::strcmp(argv[i], "--vu1-hle")) Re4Vu1Hle::Enable(true); //RE4 world program without VU1
 		else if(!std::strcmp(argv[i], "--gs-frames-ahead") && (i + 1 < argc)) CGSHandler::g_framesAhead = std::atoi(argv[++i]); //gs_frames_ahead
 		else if(!std::strcmp(argv[i], "--no-block-writes")) GsTransferWrite::g_blockWrites = false; //transfers a pixel at a time (A/B)
@@ -460,6 +468,7 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--spu-steal-writes")) CPS2VM::g_spuStealWrites = true; //threaded SPU: a register read applies the queued writes itself
 		else if(!std::strcmp(argv[i], "--vu1-idle-wait")) Ee::CSubSystem::g_idleVu1Wait = true; //the EE idle: wait for the VU1 worker instead of running emulated time on
 		else if(!std::strcmp(argv[i], "--vif-zero-copy")) CVpu::g_vifZeroCopy = true; //VIF1 DMA data from EE RAM read in place by the VU1 thread
+		else if(!std::strcmp(argv[i], "--vif-copier")) CVpu::g_vifCopier = true; //VIF1 DMA data from EE RAM copied into the ring by a copier thread
 		else if(!std::strcmp(argv[i], "--vif-dbf-predict") && (i + 1 < argc)) CVif::g_vifDbfPredict = std::atoi(argv[++i]); //VIF1_STAT from the queued commands (1), or checked against the waited value (2)
 		else if(!std::strcmp(argv[i], "--vu1-async")) CVpu::g_asyncVif1 = true;               //VIF1 work on the VU1 thread (with --mtvu; the default)
 		else if(!std::strcmp(argv[i], "--no-vu1-async")) CVpu::g_asyncVif1 = false;
@@ -688,6 +697,7 @@ int main(int argc, char** argv)
 		if(statsFile) std::fclose(statsFile);
 		mpegHle.Disable();
 		if(Re4Skin::g_stats.verified != 0) Re4Skin::WriteReport("skinverify.txt");
+		else if(!Vu1Capture::g_dir.empty()) Vu1Capture::Write();
 		else if(CVpu::g_programHook) Vu1Verify::Write("vu1verify.txt");
 		if(VuRec::g_programMode != VuRec::PROGRAM_MODE::OFF)
 		{
@@ -916,6 +926,10 @@ int main(int argc, char** argv)
 			            (unsigned long long)CVif::g_dbfPredicted, (unsigned long long)CVif::g_dbfVerified, (unsigned long long)CVif::g_dbfMismatches, CVif::g_dbfLastMismatch[0], CVif::g_dbfLastMismatch[1],
 			            (unsigned long long)CVif::g_dbfUnsafe, (unsigned long long)CVif::g_scanResyncs, (unsigned long long)CVif::g_scanLost,
 			            (unsigned long long)Dmac::CChannel::g_endHolds, (unsigned long long)Dmac::CChannel::g_endWaits, (unsigned long long)CVpu::g_refHoldWaits, (unsigned long long)CVpu::g_refStallReleases, (unsigned long long)CVpu::g_zeroCopyBytes.load());
+			std::printf("VIF1 copier: %llu jobs (%.1f MB): copier %llu, worker %llu, EE at DMA end %llu, queue full %llu; end waits %llu\n",
+			            (unsigned long long)CVpu::g_copierStats[0].load(), CVpu::g_copierStats[1].load() / 1048576.0, (unsigned long long)CVpu::g_copierStats[2].load(),
+			            (unsigned long long)CVpu::g_copierStats[3].load(), (unsigned long long)CVpu::g_copierStats[4].load(), (unsigned long long)CVpu::g_copierStats[5].load(),
+			            (unsigned long long)CVpu::g_copierEndWaits.load());
 			for(const auto& [value, count] : CVpu::g_vif1StatValues) std::printf("  VIF1_STAT %08X: %llu\n", value, (unsigned long long)count);
 			std::printf("VIF1 ring: %u KB, most queued at once %llu KB, %llu records waited for room, %llu tags merged\n", CVpu::g_asyncRingSize / 1024, (unsigned long long)(a.ringPeak.load() / 1024), (unsigned long long)a.ringWaits.load(), (unsigned long long)a.merged.load());
 			std::printf("DIRECT pool: %llu buffers reused, %llu made%c", (unsigned long long)CVpu::g_directPoolHits, (unsigned long long)CVpu::g_directPoolMisses, 10);
