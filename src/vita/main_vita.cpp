@@ -516,7 +516,7 @@ namespace
 		uint32_t spuCore = 3;       //core of the SPU2 mixer: core 3 when available, else 2 (6 Dec, RE4: 5.17/5.22 game fps against 4.95/4.98 on core 2; core 1 3.7)
 		uint32_t spuPriority = 64;  //its priority: the highest a user thread may have (13 Dec, RE4: 64 against 160 1,968 -> 2,079 game frames in 8 ABBA runs; on core 3 the system kept the mixer off the core inside a block and SPU reads waited, 113-124 -> 30 ms/s; the mixer is ~8% of its core)
 		uint32_t copierCore = 3;      //vif_copier: the VIF1 copier thread's core (core 3 when available, Cores.h)
-		uint32_t relayCore = 2;       //relay_thread: the VU1 relay thread's core (with the VU1 worker, whose output it reads)
+		uint32_t relayCore = 3;       //relay_thread: the VU1 relay thread's core (core 3 when available, else 2 beside the VU1 worker; 13 Dec, RE4 on a quiet Vita: 633/640 game frames per 120 s against 592/596 on core 2, +7%)
 		uint32_t relayPriority = 165; //its priority
 		uint32_t copierPriority = 165; //below the SPU2 mixer
 		uint32_t mpegCopyCore = 2;  //core of the movie copy thread (movie_async_copy; 3: core 3 when available, Cores.h)
@@ -848,7 +848,7 @@ namespace
 		else if(key == "spu_core") settings.spuCore = value;
 		else if(key == "spu_priority") settings.spuPriority = value;
 		else if(key == "vif_copier_core") settings.copierCore = value;
-		else if(key == "relay_thread") CVpu::g_relayThread = value != 0; //VU1 output to the GIF on a relay thread on core 2 while EE code runs (on)
+		else if(key == "relay_thread") CVpu::g_relayThread = value != 0; //VU1 output to the GIF on a relay thread (relay_core, 3) while EE code runs (on)
 		else if(key == "audio_push_waits") CAudioStretcher::g_pushWaits = value != 0; //the SPU2 mixer's audio hand-off waits for the stretcher as before (comparison; off)
 		else if(key == "relay_core") settings.relayCore = value;
 		else if(key == "relay_priority") settings.relayPriority = value;
