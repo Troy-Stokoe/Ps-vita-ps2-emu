@@ -918,6 +918,7 @@ namespace
 		else if(key == "spu_steal_writes") CPS2VM::g_spuStealWrites = value != 0; //threaded SPU: a register read applies the queued writes itself instead of waiting for the mixer thread
 		else if(key == "vu1_idle_wait") Ee::CSubSystem::g_idleVu1Wait = value != 0; //threaded VU1: the EE idle waits for the worker instead of running emulated time on (off)
 		else if(key == "import_call_cache") CIopBios::g_importCallCache = value != 0; //IOP module calls found by stub address, not by scan and name lookup (exact)
+		else if(key == "dispatch_stubs") CBasicBlock::g_dispatchStubs = value != 0; //jr/jalr exits each get their own dispatch stub, so the branch predictor keeps their targets apart (off)
 		else if(key == "direct_exits") CBasicBlock::g_directExits = value != 0; //linked JIT block exits as a direct b instead of ldr pc and a literal (exact; on)
 		else if(key == "vu1_vblank_sync") Ee::CSubSystem::g_vblankVu1Sync = value != 0; //threaded VU1: wait for the worker at each vblank (off since 28 Nov: +9% RE4)
 		else if(key == "gif_fast_packed") CGIF::g_fastPacked = value != 0; //GIF PACKED data by the loop with its state in registers (on)
@@ -2347,6 +2348,7 @@ namespace
 								for(int s = 0; s < 5; s++)
 									std::fprintf(syncFile, "%s %llu ms %llu waits\n", sites[s], static_cast<unsigned long long>(CVpu::g_syncSiteUs[s].load() / 1000), static_cast<unsigned long long>(CVpu::g_syncSiteCount[s].load()));
 								std::fprintf(syncFile, "SPU reads that waited: mixer in a block %llu, writes queued %llu, blocks over the lag %llu; writes applied by the reader %llu""\n", (unsigned long long)CPS2VM::g_spuReadWaitReasons[0], (unsigned long long)CPS2VM::g_spuReadWaitReasons[1], (unsigned long long)CPS2VM::g_spuReadWaitReasons[2], (unsigned long long)CPS2VM::g_spuWritesStolen);
+								std::fprintf(syncFile, "dispatch stubs: %llu""\n", (unsigned long long)CBasicBlock::g_dispatchStubCount);
 								std::fprintf(syncFile, "relay thread: %llu turns, %llu kicks, %llu lock misses, %llu sleeps\n", (unsigned long long)CVpu::g_relayStats[0].load(), (unsigned long long)CVpu::g_relayStats[1].load(),
 								             (unsigned long long)CVpu::g_relayStats[2].load(), (unsigned long long)CVpu::g_relayStats[3].load());
 								std::fprintf(syncFile, "path3_queued %llu passes %llu signal_holds %llu inflight_ms %llu backlog_max %llu idle_wait_ms %llu\n", static_cast<unsigned long long>(CVpu::g_asyncStats.path3Queued.load()),

@@ -1,0 +1,73 @@
+diff --git a/include/Jitter_CodeGen_AArch32.h b/include/Jitter_CodeGen_AArch32.h
+--- a/include/Jitter_CodeGen_AArch32.h
++++ b/include/Jitter_CodeGen_AArch32.h
+@@ -5,6 +5,9 @@
+ #include <deque>
+ #include <functional>
+ #include <array>
++#include <memory>
++
++class CMemoryFunction;
+ 
+ namespace Jitter
+ {
+@@ -61,6 +64,12 @@
+ 			uint32 tableBits = 0;
+ 		};
+ 		static void SetIndirectDispatch(uintptr_t target, const INDIRECT_DISPATCH&);
++		// A dispatch stub of its own for one exit (an indirect dispatch target's): the same
++		// table lookup as the shared thunk, ending in a jump of its own, so the branch predictor
++		// keeps each exit's target apart (one shared jump mispredicts whenever consecutive
++		// returns go to different places). Not found: on to the shared thunk. The code is
++		// owned by 'holder'; returns its entry (0: 'target' has no indirect dispatch).
++		static uintptr_t MakeDispatchStub(uintptr_t target, std::shared_ptr<CMemoryFunction>& holder);
+ 		// Pinned context fields (chained frames only): a 32-bit field kept in r9
+ 		// (read and written) and a pointer kept in r10 (read only) across the whole
+ 		// chain of linked functions. Loaded by the prolog, the r9 field written back
+diff --git a/src/Jitter_CodeGen_AArch32.cpp b/src/Jitter_CodeGen_AArch32.cpp
+--- a/src/Jitter_CodeGen_AArch32.cpp
++++ b/src/Jitter_CodeGen_AArch32.cpp
+@@ -568,6 +568,43 @@
+ 	return CChainedThunks::Get(target);
+ }
+ 
++uintptr_t CCodeGen_AArch32::MakeDispatchStub(uintptr_t target, std::shared_ptr<CMemoryFunction>& holder)
++{
++	if(std::find(g_indirectDispatchTargets.begin(), g_indirectDispatchTargets.end(), target) == g_indirectDispatchTargets.end()) return 0;
++	uintptr_t thunk = CChainedThunks::Get(target);
++	const auto& info = g_indirectDispatch;
++	Framework::CMemStream stream;
++	CAArch32Assembler assembler;
++	assembler.SetStream(&stream);
++	assembler.SetThumb(g_thumb);
++	//As the shared thunk's lookup (r0-r3 are free at a chained exit; r11 holds the context)
++	auto loadField = [&](CAArch32Assembler::REGISTER dst, uint32 offset) {
++		assembler.Movw(CAArch32Assembler::r3, static_cast<uint16>(offset & 0xFFFF));
++		if(offset > 0xFFFF) assembler.Movt(CAArch32Assembler::r3, static_cast<uint16>(offset >> 16));
++		assembler.Ldr(dst, CAArch32Assembler::r11, CAArch32Assembler::MakeRegisterLdrAddress(CAArch32Assembler::r3));
++	};
++	auto miss = assembler.CreateLabel();
++	loadField(CAArch32Assembler::r1, info.tableOffset);
++	assembler.Cmp(CAArch32Assembler::r1, CAArch32Assembler::MakeImmediateAluOperand(0, 0));
++	assembler.BCc(CAArch32Assembler::CONDITION_EQ, miss);
++	loadField(CAArch32Assembler::r0, info.pcOffset);
++	loadField(CAArch32Assembler::r2, info.maskOffset);
++	assembler.And(CAArch32Assembler::r0, CAArch32Assembler::r0, CAArch32Assembler::r2);
++	assembler.Ubfx(CAArch32Assembler::r3, CAArch32Assembler::r0, 2, static_cast<uint8>(info.tableBits));
++	assembler.Add(CAArch32Assembler::r1, CAArch32Assembler::r1,
++	              CAArch32Assembler::MakeRegisterAluOperand(CAArch32Assembler::r3, CAArch32Assembler::MakeConstantShift(CAArch32Assembler::SHIFT_LSL, 3)));
++	assembler.Ldr(CAArch32Assembler::r2, CAArch32Assembler::r1, CAArch32Assembler::MakeImmediateLdrAddress(0));
++	assembler.Cmp(CAArch32Assembler::r2, CAArch32Assembler::r0);
++	assembler.BCc(CAArch32Assembler::CONDITION_NE, miss);
++	assembler.Ldr(CAArch32Assembler::rPC, CAArch32Assembler::r1, CAArch32Assembler::MakeImmediateLdrAddress(4));
++	assembler.MarkLabel(miss);
++	assembler.Ldr_Pc(CAArch32Assembler::rPC, -4);
++	stream.Write32(static_cast<uint32>(thunk));
++	assembler.ResolveLabelReferences();
++	holder = std::make_shared<CMemoryFunction>(stream.GetBuffer(), stream.GetSize());
++	return reinterpret_cast<uintptr_t>(holder->GetCode()) | (g_thumb ? 1 : 0);
++}
++
+ void CCodeGen_AArch32::SetIndirectDispatch(uintptr_t target, const INDIRECT_DISPATCH& info)
+ {
+ 	//Before any function referencing 'target' is generated (its thunk is made once)
