@@ -1,0 +1,230 @@
+diff --git a/Source/ee/Vpu.h b/Source/ee/Vpu.h
+--- a/Source/ee/Vpu.h
++++ b/Source/ee/Vpu.h
+@@ -420,6 +420,14 @@
+ 	void ExecuteInternal(int32);
+ 	void WorkerProc();
+ 	void QueueXgKick(uint32);
++	//kick_batch: the worker keeps the kicks of a slice of VU code (ExecuteInternal, a native program) here and
++	//queues them under one lock at its end, in order (Silent Hill 2 makes about 14 a program, and each
++	//took the kick lock the EE thread's relay also takes)
++	void PublishKickBatch();
++public:
++	static inline bool g_kickBatch = true;
++	static inline std::atomic<uint64> g_kickBatches = 0;
++protected:
+ 	void RaisePendingInterrupt();
+ 
+ 	enum
+@@ -630,6 +638,8 @@
+ 		std::unique_ptr<CGIF::PREPARSED> preparsed; //kick_preparse: an XGKICK's packet as GS writes (no packet bytes)
+ 	};
+ 	std::deque<PENDING_KICK> m_pendingKicks;
++	std::vector<PENDING_KICK> m_kickBatch; //kick_batch (PublishKickBatch): worker only
++	bool m_batchKicks = false;             //worker only: inside a slice of VU code
+ 	static constexpr uint32 DIRECT_POOL_SIZE = 2048;
+ 	static constexpr size_t DIRECT_POOL_KEEP = 4096;
+ 	std::vector<std::shared_ptr<std::vector<uint8>>> m_directPool; //worker only
+diff --git a/Source/ee/Vpu.cpp b/Source/ee/Vpu.cpp
+--- a/Source/ee/Vpu.cpp
++++ b/Source/ee/Vpu.cpp
+@@ -96,8 +96,11 @@
+ 	CProfilerZone profilerZone(m_vuProfilerZone);
+ #endif
+ 
++	bool batch = g_kickBatch && IsWorkerThread();
++	m_batchKicks = batch;
+ 	int remaining = m_ctx->m_executor->Execute(quota);
+-	if(EmuProfile::g_vu1Programs.enabled && (m_number == 1))
++	if(batch) PublishKickBatch();
++	if(EmuProfile::g_vu1Programs.enabled && (m_number == 1) && !IsWorkerThread()) //(the worker counts pipeTime per program, StartMicroProgram)
+ 	{
+ 		EmuProfile::g_vu1Programs.cycles[(m_programStart >> 3) & 2047] += static_cast<uint64>(std::max(quota - remaining, 0));
+ 	}
+@@ -1348,6 +1351,16 @@
+ 	EmuProfile::CScope profileScope(EmuProfile::SECTION_VU1_RELAY);
+ 	CGsPacketMetadata metadata;
+ 	metadata.pathIndex = 1;
++	//The front kick taken out under the lock and freed after it: the VU1 worker queues kicks under
++	//the same lock, and freeing a packet (the heap) while holding it made the worker wait
++	auto popFront = [this]() {
++		PENDING_KICK done;
++		{
++			std::lock_guard<std::mutex> lock(m_kickMutex);
++			done = std::move(m_pendingKicks.front());
++			m_pendingKicks.pop_front();
++		}
++	};
+ 	uint32 budget = m_flushBudget;
+ 	while(true)
+ 	{
+@@ -1371,8 +1384,7 @@
+ 		{
+ 			bool masked = kick->mask != 0;
+ 			{
+-				std::lock_guard<std::mutex> lock(m_kickMutex);
+-				m_pendingKicks.pop_front();
++				popFront();
+ 			}
+ 			m_gif.SetPath3Masked(masked);
+ 			continue;
+@@ -1398,8 +1410,7 @@
+ 			}
+ 			m_kickOffset = 0;
+ 			m_path3Outstanding--;
+-			std::lock_guard<std::mutex> lock(m_kickMutex);
+-			m_pendingKicks.pop_front();
++			popFront();
+ 			continue;
+ 		}
+ 		if(kick->path == 2)
+@@ -1431,8 +1442,7 @@
+ 			m_kickOffset = 0;
+ 			//Relayed: only the GS thread may still hold its part (the kick's reference keeps it until the pop)
+ 			if(kick->ringHold) m_ringHolds->entries[kick->ringEntry % RING_HOLDS::COUNT].state.store(1, std::memory_order_relaxed);
+-			std::lock_guard<std::mutex> lock(m_kickMutex);
+-			m_pendingKicks.pop_front();
++			popFront();
+ 			continue;
+ 		}
+ 		if(kick->custom)
+@@ -1455,16 +1465,14 @@
+ 				continue;
+ 			}
+ 			g_customKickSubmit(m_gif, kick->custom);
+-			std::lock_guard<std::mutex> lock(m_kickMutex);
+-			m_pendingKicks.pop_front();
++			popFront();
+ 			continue;
+ 		}
+ 		if(kick->preparsed)
+ 		{
+ 			if(activePath != 0) return; //(not after a whole packet: cannot be)
+ 			m_gif.SubmitPreparsed(*kick->preparsed, metadata);
+-			std::lock_guard<std::mutex> lock(m_kickMutex);
+-			m_pendingKicks.pop_front();
++			popFront();
+ 			continue;
+ 		}
+ 		auto* packet = &kick->packet;
+@@ -1489,8 +1497,7 @@
+ 			return;
+ 		}
+ 		m_kickOffset = 0;
+-		std::lock_guard<std::mutex> lock(m_kickMutex);
+-		m_pendingKicks.pop_front();
++		popFront();
+ 	}
+ }
+ 
+@@ -1600,12 +1607,18 @@
+ 		auto preparsed = std::make_unique<CGIF::PREPARSED>();
+ 		if(CGIF::Preparse(m_vuMem, memoryMask, address & memoryMask, size, *preparsed))
+ 		{
+-			std::lock_guard<std::mutex> lock(m_kickMutex);
++			std::unique_lock<std::mutex> lock(m_kickMutex, std::defer_lock); //(not taken for a batch)
++			if(!m_batchKicks) lock.lock();
+ 			PENDING_KICK kick;
+ 			g_asyncStats.kicks.fetch_add(1, std::memory_order_relaxed);
+ 			g_asyncStats.kickBytes.fetch_add(size, std::memory_order_relaxed);
+ 			g_kicksPreparsed.fetch_add(1, std::memory_order_relaxed);
+ 			kick.preparsed = std::move(preparsed);
++			if(m_batchKicks)
++			{
++				m_kickBatch.push_back(std::move(kick));
++				return;
++			}
+ 			m_pendingKicks.push_back(std::move(kick));
+ 			m_hasPendingKicks = true;
+ 			return;
+@@ -1621,7 +1634,8 @@
+ 		memcpy(packet.data() + firstPart, m_vuMem, size - firstPart);
+ 	}
+ 	{
+-		std::lock_guard<std::mutex> lock(m_kickMutex);
++		std::unique_lock<std::mutex> lock(m_kickMutex, std::defer_lock); //(not taken for a batch)
++		if(!m_batchKicks) lock.lock();
+ 		PENDING_KICK kick;
+ 		if(g_reuseScan)
+ 		{
+@@ -1632,11 +1646,29 @@
+ 		g_asyncStats.kicks.fetch_add(1, std::memory_order_relaxed);
+ 		g_asyncStats.kickBytes.fetch_add(size, std::memory_order_relaxed);
+ 		kick.packet = std::move(packet);
++		if(m_batchKicks)
++		{
++			m_kickBatch.push_back(std::move(kick));
++			return;
++		}
+ 		m_pendingKicks.push_back(std::move(kick));
+ 		m_hasPendingKicks = true;
+ 	}
+ }
+ 
++void CVpu::PublishKickBatch()
++{
++	m_batchKicks = false;
++	if(m_kickBatch.empty()) return;
++	{
++		std::lock_guard<std::mutex> lock(m_kickMutex);
++		for(auto& kick : m_kickBatch) m_pendingKicks.push_back(std::move(kick));
++		m_hasPendingKicks = true;
++	}
++	g_kickBatches.fetch_add(1, std::memory_order_relaxed);
++	m_kickBatch.clear();
++}
++
+ #ifdef DEBUGGER_INCLUDED
+ 
+ void CVpu::SaveMiniState()
+@@ -1782,10 +1814,30 @@
+ 			return;
+ 		}
+ 	}
++	//vu1_stats on the VU1 worker: time and VU cycles (pipeTime) of each program, whichever code runs it
++	bool workerStats = EmuProfile::g_vu1Programs.enabled && (m_number == 1) && IsWorkerThread();
++	auto workerStart = workerStats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
++	uint32 workerPipeTime = m_ctx->m_State.pipeTime;
++	auto noteWorker = [&](bool finished) {
++		if(!workerStats) return;
++		uint32 index = (nAddress >> 3) & 2047;
++		EmuProfile::g_vu1Programs.starts[index]++;
++		if(!finished) EmuProfile::g_vu1Programs.unfinished[index]++;
++		EmuProfile::g_vu1Programs.cycles[index] += m_ctx->m_State.pipeTime - workerPipeTime;
++		EmuProfile::g_vu1Programs.timeUs[index] += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - workerStart).count();
++	};
+ 	if(g_nativeProgram && (m_number == 1) && (!m_threaded || IsWorkerThread()))
+ 	{
+ 		EmuProfile::CScope profileScope(EmuProfile::SECTION_VU1_NATIVE);
+-		if(g_nativeProgram(*this, nAddress)) return;
++		bool batch = g_kickBatch && IsWorkerThread();
++		m_batchKicks = batch;
++		bool native = g_nativeProgram(*this, nAddress);
++		if(batch) PublishKickBatch();
++		if(native)
++		{
++			noteWorker(true);
++			return;
++		}
+ 	}
+ 	m_vuState = VU_STATE_RUNNING;
+ 	if(IsWorkerThread())
+@@ -1798,6 +1850,7 @@
+ 			ExecuteInternal(5000);
+ 		}
+ 		if(m_vuState == VU_STATE_RUNNING) m_workPending.store(true, std::memory_order_release);
++		noteWorker(m_vuState != VU_STATE_RUNNING);
+ 		return;
+ 	}
+ 	if(m_threaded)
+@@ -2057,7 +2110,10 @@
+ 	if(!done && g_nativeProgram && (m_number == 1))
+ 	{
+ 		EmuProfile::CScope profileScope(EmuProfile::SECTION_VU1_NATIVE);
++		bool batch = g_kickBatch && IsWorkerThread();
++		m_batchKicks = batch;
+ 		done = g_nativeProgram(*this, address);
++		if(batch) PublishKickBatch();
+ 	}
+ 	if(done)
+ 	{

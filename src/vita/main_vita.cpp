@@ -856,6 +856,7 @@ namespace
 		else if(key == "relay_core") settings.relayCore = value;
 		else if(key == "relay_priority") settings.relayPriority = value;
 		else if(key == "relay_budget") CVpu::g_relayBudget = std::max<uint32_t>(2, value); //kicks a relay turn holds the GS front end for (8)
+		else if(key == "kick_batch") CVpu::g_kickBatch = value != 0; //threaded VU1: the kicks of a slice of VU code queued under one lock (on)
 		else if(key == "relay_backlog_flush") CVpu::g_relayBacklogFlush = static_cast<uint32_t>(value); //kicks queued at which the emulation thread relays them itself (512; 0 off)
 		else if(key == "relay_spin_us") CVpu::g_relaySpinUs = std::max<uint32_t>(20, value); //the relay thread's sleep between turns (100 us)
 		else if(key == "vif_copier_priority") settings.copierPriority = value;
@@ -2364,8 +2365,8 @@ namespace
 									std::fprintf(syncFile, "%s %llu ms %llu waits\n", sites[s], static_cast<unsigned long long>(CVpu::g_syncSiteUs[s].load() / 1000), static_cast<unsigned long long>(CVpu::g_syncSiteCount[s].load()));
 								std::fprintf(syncFile, "SPU reads that waited: mixer in a block %llu, writes queued %llu, blocks over the lag %llu; writes applied by the reader %llu, audio blocks mixed by the reader %llu""\n", (unsigned long long)CPS2VM::g_spuReadWaitReasons[0], (unsigned long long)CPS2VM::g_spuReadWaitReasons[1], (unsigned long long)CPS2VM::g_spuReadWaitReasons[2], (unsigned long long)CPS2VM::g_spuWritesStolen, (unsigned long long)CPS2VM::g_spuBlocksHelped);
 								std::fprintf(syncFile, "dispatch stubs: %llu""\n", (unsigned long long)CBasicBlock::g_dispatchStubCount);
-								std::fprintf(syncFile, "relay thread: %llu turns, %llu kicks, %llu lock misses, %llu sleeps; backlog flushes by the emulation thread %llu\n", (unsigned long long)CVpu::g_relayStats[0].load(), (unsigned long long)CVpu::g_relayStats[1].load(),
-								             (unsigned long long)CVpu::g_relayStats[2].load(), (unsigned long long)CVpu::g_relayStats[3].load(), (unsigned long long)CVpu::g_relayBacklogFlushes.load());
+								std::fprintf(syncFile, "relay thread: %llu turns, %llu kicks, %llu lock misses, %llu sleeps; backlog flushes by the emulation thread %llu; kick batches %llu\n", (unsigned long long)CVpu::g_relayStats[0].load(), (unsigned long long)CVpu::g_relayStats[1].load(),
+								             (unsigned long long)CVpu::g_relayStats[2].load(), (unsigned long long)CVpu::g_relayStats[3].load(), (unsigned long long)CVpu::g_relayBacklogFlushes.load(), (unsigned long long)CVpu::g_kickBatches.load());
 								std::fprintf(syncFile, "path3_queued %llu passes %llu signal_holds %llu inflight_ms %llu backlog_max %llu idle_wait_ms %llu\n", static_cast<unsigned long long>(CVpu::g_asyncStats.path3Queued.load()),
 								             static_cast<unsigned long long>(CVpu::g_asyncStats.path3Passes.load()), static_cast<unsigned long long>(CVpu::g_asyncStats.signalHolds.load()),
 								             static_cast<unsigned long long>(CVpu::g_asyncStats.path3InFlightUs.load() / 1000), static_cast<unsigned long long>(CVpu::g_asyncStats.kickBacklogMax.load()), static_cast<unsigned long long>(CVpu::g_asyncStats.path3IdleWaitUs.load() / 1000));

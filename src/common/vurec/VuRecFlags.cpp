@@ -2,6 +2,7 @@
 #include "VuRecFlags.h"
 #include "MIPS.h"
 #include "MemoryMap.h"
+#include <cstring>
 #include "ee/MA_VU.h"
 #include "ee/VUShared.h"
 
@@ -109,16 +110,24 @@ namespace
 
 uint64_t VuRec::HashRange(CMIPS& vu, uint32_t begin, uint32_t end)
 {
+	//A word at a time (FNV-1a over words): programs check their code ranges at every start after
+	//code changes, and Silent Hill 2 changes code all the time; a byte at a time through
+	//GetInstruction cost up to 0.8 ms a start on the Vita for a 16 KB range
 	uint64_t h = 1469598103934665603ULL;
-	for(uint32_t a = begin; a < end; a += 4)
+	const auto* map = vu.m_pMemoryMap->GetInstructionMap(0);
+	if(map && (map->nType == CMemoryMap::MEMORYMAP_TYPE_MEMORY) && (map->nStart == 0) && (map->nEnd >= MICRO_MASK))
 	{
-		uint32_t w = vu.m_pMemoryMap->GetInstruction(a & MICRO_MASK);
-		for(int b = 0; b < 4; b++)
+		const auto* code = static_cast<const uint8*>(map->pPointer);
+		for(uint32_t a = begin; a < end; a += 4)
 		{
-			h ^= (w >> (b * 8)) & 0xFF;
-			h *= 1099511628211ULL;
+			uint32_t w;
+			std::memcpy(&w, code + (a & MICRO_MASK & ~3U), 4);
+			h = (h ^ w) * 1099511628211ULL;
 		}
+		return h;
 	}
+	for(uint32_t a = begin; a < end; a += 4)
+		h = (h ^ vu.m_pMemoryMap->GetInstruction(a & MICRO_MASK)) * 1099511628211ULL;
 	return h;
 }
 
@@ -164,6 +173,21 @@ bool VuRec::MacFlagsReadAfter(CMIPS& vu, uint32_t blockEnd, std::vector<CODE_RAN
 
 bool VuRec::AnyStatusReader(CMIPS& vu, uint32_t memorySize)
 {
+	//(straight from micro memory when it is plain memory: this runs after every code change)
+	const auto* map = vu.m_pMemoryMap->GetInstructionMap(0);
+	if(map && (map->nType == CMemoryMap::MEMORYMAP_TYPE_MEMORY) && (map->nStart == 0) && (map->nEnd >= memorySize - 1))
+	{
+		const auto* code = static_cast<const uint8*>(map->pPointer);
+		for(uint32_t a = 0; a < memorySize; a += 8)
+		{
+			uint32_t pair[2];
+			std::memcpy(pair, code + a, 8);
+			if(pair[1] & 0x80000000) continue;
+			uint32_t op = LowerOp(pair[0]);
+			if((op == 0x14) || (op == 0x16) || (op == 0x17)) return true;
+		}
+		return false;
+	}
 	for(uint32_t a = 0; a < memorySize; a += 8)
 	{
 		uint32_t upper = vu.m_pMemoryMap->GetInstruction(a + 4);

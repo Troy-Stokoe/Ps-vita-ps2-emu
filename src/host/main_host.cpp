@@ -473,6 +473,7 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--vu1-idle-wait")) Ee::CSubSystem::g_idleVu1Wait = true; //the EE idle: wait for the VU1 worker instead of running emulated time on
 		else if(!std::strcmp(argv[i], "--vif-zero-copy")) CVpu::g_vifZeroCopy = true; //VIF1 DMA data from EE RAM read in place by the VU1 thread
 		else if(!std::strcmp(argv[i], "--relay-thread")) CVpu::g_relayThread = true; //VU1 output to the GIF on a relay thread while EE code runs
+		else if(!std::strcmp(argv[i], "--no-kick-batch")) CVpu::g_kickBatch = false; //threaded VU1: each XGKICK queued under the kick lock at once (not a slice of VU code at a time)
 		else if(!std::strcmp(argv[i], "--relay-backlog-flush") && (i + 1 < argc)) CVpu::g_relayBacklogFlush = static_cast<uint32>(std::strtoul(argv[++i], nullptr, 0)); //kicks queued at which the emulation thread relays them itself (512; 0 off)
 		else if(!std::strcmp(argv[i], "--vif-copier")) CVpu::g_vifCopier = true; //VIF1 DMA data from EE RAM copied into the ring by a copier thread
 		else if(!std::strcmp(argv[i], "--vif1-chain-thread")) CDMAC::g_chainThread = true; //vif1_chain_thread=1
@@ -944,8 +945,8 @@ int main(int argc, char** argv)
 			std::printf("DIRECT pool: %llu buffers reused, %llu made%c", (unsigned long long)CVpu::g_directPoolHits, (unsigned long long)CVpu::g_directPoolMisses, 10);
 			std::printf("image data to the GS: %.1f MB by reference, %.1f MB copied\n", CGSHandler::g_imageNoCopyBytes / 1048576.0, CGSHandler::g_imageCopyBytes / 1048576.0);
 			if(CVpu::g_relayThread)
-				std::printf("relay thread: %llu turns, %llu kicks, %llu lock misses, %llu sleeps; backlog flushes by the emulation thread %llu\n", (unsigned long long)CVpu::g_relayStats[0].load(), (unsigned long long)CVpu::g_relayStats[1].load(),
-				            (unsigned long long)CVpu::g_relayStats[2].load(), (unsigned long long)CVpu::g_relayStats[3].load(), (unsigned long long)CVpu::g_relayBacklogFlushes.load());
+				std::printf("relay thread: %llu turns, %llu kicks, %llu lock misses, %llu sleeps; backlog flushes by the emulation thread %llu; kick batches %llu\n", (unsigned long long)CVpu::g_relayStats[0].load(), (unsigned long long)CVpu::g_relayStats[1].load(),
+				            (unsigned long long)CVpu::g_relayStats[2].load(), (unsigned long long)CVpu::g_relayStats[3].load(), (unsigned long long)CVpu::g_relayBacklogFlushes.load(), (unsigned long long)CVpu::g_kickBatches.load());
 			std::printf("relay: %llu kicks (%.1f MB), %llu DIRECT (%.1f MB), %llu replaced; %llu register writes\n",(unsigned long long)a.kicks.load(), a.kickBytes.load() / 1048576.0,
 			            (unsigned long long)a.directs.load(), a.directBytes.load() / 1048576.0, (unsigned long long)a.customs.load(), (unsigned long long)CGSHandler::g_writeBufferTotal);
 			std::printf("kicks parsed on the worker: %llu\n", (unsigned long long)CVpu::g_kicksPreparsed.load());

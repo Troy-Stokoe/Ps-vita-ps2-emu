@@ -2317,13 +2317,16 @@ namespace
 	void Refused(PROGRAM& program, CMIPS& context)
 	{
 		program.generation = context.m_executor->m_codeGeneration;
+		//(a refused program runs through the JIT, which is always right: it is tried again when the
+		//code at its start changes, not at every change anywhere in micro memory, which made the
+		//refusal itself cost a hash of all 16 KB at nearly every start in Silent Hill 2)
 		if(program.ranges.empty())
 		{
-			CODE_RANGE all;
-			all.begin = 0;
-			all.end = 0x4000;
-			all.hash = HashRange(context, 0, 0x4000);
-			program.ranges.push_back(all);
+			CODE_RANGE own;
+			own.begin = program.entry;
+			own.end = program.entry + 256;
+			own.hash = HashRange(context, own.begin, own.end);
+			program.ranges.push_back(own);
 		}
 	}
 

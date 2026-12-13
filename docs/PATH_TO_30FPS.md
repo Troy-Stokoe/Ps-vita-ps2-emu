@@ -992,3 +992,42 @@ order under the same lock; only the thread changes.
 
 With `relay_thread=0`, the Silent Hill 2 run also ended in a crash after about 143 s, with no message (crash.txt
 empty). That's a different crash and not looked at yet.
+
+## 13 Dec 2026: VU1 time per program on the Vita (Silent Hill 2), and kicks queued a slice at a time (patch 0192)
+
+**Which VU1 path is fastest for SH2 gameplay** (`runs/sh2v/sgp.sh`, state_gp, 120 s, warm caches): the VuRec
+blocks (default) 272/274/273/273 game frames, whole programs (`vuaot=1`) 223/236/249/249, Play's JIT
+(`vurec=0`) 228/234. VuRec stays the default. SH2's wall is still VU1: the emulation thread waits 129 ms a game
+frame for it, and the VU1 worker spends 60% of its time in VIF commands (its VU1 programs).
+
+**`vu1_stats=1` now times programs on the VU1 worker** (vu1prog.txt: starts, VU cycles from pipeTime, ms,
+us per start; whichever code runs the program). Per start, VuRec against vuaot (two runs each, the same to
+within 1%):
+
+| program | VU cycles | VuRec us | vuaot us |
+|---|---|---|---|
+| 00C0 | 975 | 149 | 172 (193 after the hash change, noise in the cache) |
+| 1EB8 | 1993 | 143 | 129 |
+| 0030 | 710 | 84 | 79 |
+| 0E50 | 1412 | 109 | 104 |
+| 0070 | 481 | 50 | 102 |
+| 0568 | 1508 | 153 | 131 |
+| 0090 | 72 | 35 | 828 (refused: D/T bit) |
+
+vuaot is faster on most programs (5-15%) but far slower on 0070 and 0090, and those lose it the race. Not the
+check of code ranges: a word-at-a-time hash straight from micro memory, and a refused program checking only
+its own start (not all 16 KB), changed none of the numbers (kept: cheaper, PC verify 0 mismatches). Why 0070
+and 0090 cost so much under vuaot is still open.
+
+**00C0 is kicks:** about 14 XGKICKs a start (88 MB of 205 MB kicked in 300 PC frames). PC samples (gdb,
+`--mtvu --vu1-async --relay-thread --vif-copier`): the VU1 worker waited on the kick lock in QueueXgKick in 3
+of 22 busy samples, while the EE thread held it in FlushPendingXgKicks freeing the popped kick. Two changes
+(patch 0192):
+- FlushPendingXgKicks moves the front kick out under the lock and frees it after (always).
+- `kick_batch` (on; host `--no-kick-batch`): the worker keeps the kicks of one slice of VU code
+  (ExecuteInternal, or a native program) and queues them under one lock at its end, in order. Everything
+  else the worker queues happens outside those slices, so the order of the GIF's input is the same.
+
+PC: 00C0 21.6 -> 15.4 (the free) -> 12.2 us a start. RE4 screenshots identical with and without
+`kick_batch`. Vita, SH2 (two pairs): 00C0 150 -> 132 us a start, game frames 276/278 against 273/274. RE4
+642 against 632/646 (no change).
