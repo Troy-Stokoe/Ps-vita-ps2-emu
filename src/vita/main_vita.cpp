@@ -514,7 +514,7 @@ namespace
 		uint32_t splitCore = 3; //vu_split: the VU1 program thread's core (3: core 3 when available, Cores.h)
 		uint32_t iopPriority = 100; //above the UI/GPU thread (default priority) on its core
 		uint32_t spuCore = 3;       //core of the SPU2 mixer: core 3 when available, else 2 (6 Dec, RE4: 5.17/5.22 game fps against 4.95/4.98 on core 2; core 1 3.7)
-		uint32_t spuPriority = 160; //its priority (above the decoder)
+		uint32_t spuPriority = 64;  //its priority: the highest a user thread may have (13 Dec, RE4: 64 against 160 1,968 -> 2,079 game frames in 8 ABBA runs; on core 3 the system kept the mixer off the core inside a block and SPU reads waited, 113-124 -> 30 ms/s; the mixer is ~8% of its core)
 		uint32_t copierCore = 3;      //vif_copier: the VIF1 copier thread's core (core 3 when available, Cores.h)
 		uint32_t relayCore = 2;       //relay_thread: the VU1 relay thread's core (with the VU1 worker, whose output it reads)
 		uint32_t relayPriority = 165; //its priority
