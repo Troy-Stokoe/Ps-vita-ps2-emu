@@ -1,0 +1,47 @@
+diff --git a/Source/EmuProfile.h b/Source/EmuProfile.h
+--- a/Source/EmuProfile.h
++++ b/Source/EmuProfile.h
+@@ -66,12 +66,15 @@
+ 		SECTION_GIF_REGLIST,  //GIF: REGLIST data turned into GS register writes
+ 		SECTION_EE_IO_DMA_WRITE, //EE I/O: DMA controller register writes (channel starts run the transfer here)
+ 		SECTION_EE_IPU_EXEC,  //EE I/O: the IPU run after each DMA controller write
++		SECTION_LOOP_VBLANK,  //emulation loop: vblank start/end (GS vblank, pad, frame bookkeeping)
++		SECTION_LOOP_MAILBOX, //emulation loop: calls queued for the emulation thread (mailbox)
++		SECTION_EE_IDLE,      //EE idle slice: the wait for VU1 and the idle bookkeeping
+ 		SECTION_COUNT
+ 	};
+ 
+ 	inline const char* GetSectionName(unsigned int section)
+ 	{
+-		static const char* names[SECTION_COUNT] = {"other", "EE", "VU0", "VU1", "IOP", "SPU", "VIF", "GIF", "IPU", "SIF", "JIT", "GSwait", "idle", "SPUsync", "SPUread", "VIFdirect", "VIFunpack", "EEio", "EEkernel", "EEticks", "IOPio", "IOPkernel", "IOPticks", "IOPcounters", "IOPbios", "IOPdma", "IOPwait", "IOPdrain", "IOPlag", "IOPpark", "VU1relay", "VIFqueue", "VU1native", "VU1kick", "relayDirect", "relayWorld", "VU1hle", "VIFcmd", "VU1jit", "VIFlock", "VIFwake", "VIFcopy", "VIFunlock", "VU1sync", "VU1quiet", "EEioTimer", "EEioIntc", "EEioDma", "EEioGs", "EEioWait", "GIFpacked", "GIFimage", "GSwbuf", "GIFreglist", "EEioDmaW", "EEipuExec"};
++		static const char* names[SECTION_COUNT] = {"other", "EE", "VU0", "VU1", "IOP", "SPU", "VIF", "GIF", "IPU", "SIF", "JIT", "GSwait", "idle", "SPUsync", "SPUread", "VIFdirect", "VIFunpack", "EEio", "EEkernel", "EEticks", "IOPio", "IOPkernel", "IOPticks", "IOPcounters", "IOPbios", "IOPdma", "IOPwait", "IOPdrain", "IOPlag", "IOPpark", "VU1relay", "VIFqueue", "VU1native", "VU1kick", "relayDirect", "relayWorld", "VU1hle", "VIFcmd", "VU1jit", "VIFlock", "VIFwake", "VIFcopy", "VIFunlock", "VU1sync", "VU1quiet", "EEioTimer", "EEioIntc", "EEioDma", "EEioGs", "EEioWait", "GIFpacked", "GIFimage", "GSwbuf", "GIFreglist", "EEioDmaW", "EEipuExec", "loopVblank", "loopMailbox", "EEidle"};
+ 		return (section < SECTION_COUNT) ? names[section] : "?";
+ 	}
+ 
+diff --git a/Source/PS2VM.cpp b/Source/PS2VM.cpp
+--- a/Source/PS2VM.cpp
++++ b/Source/PS2VM.cpp
+@@ -762,6 +762,7 @@
+ 		g_eeSlices++;
+ 		if(hleIdle || m_ee->IsCpuIdle())
+ 		{
++			EmuProfile::CScope idleScope(EmuProfile::SECTION_EE_IDLE);
+ 			g_eeIdleSlices++;
+ 			m_ee->WaitVu1WhileIdle();
+ 			m_cpuUtilisation.eeIdleTicks += (m_eeExecutionTicks - executed);
+@@ -1146,6 +1147,7 @@
+ 		ParallelIop::EeParkPoint();
+ 		if(m_mailBox.IsPending())
+ 		{
++			EmuProfile::CScope mailboxScope(EmuProfile::SECTION_LOOP_MAILBOX);
+ 			DrainIop();
+ 			while(m_mailBox.IsPending())
+ 			{
+@@ -1188,6 +1190,7 @@
+ 				//Check vblank stuff
+ 				if(m_vblankTicks <= 0)
+ 				{
++					EmuProfile::CScope vblankScope(EmuProfile::SECTION_LOOP_VBLANK);
+ 					//The IOP catches up first: it is notified and the pad writes SIO2
+ 					DrainIop();
+ 					m_inVblank = !m_inVblank;
