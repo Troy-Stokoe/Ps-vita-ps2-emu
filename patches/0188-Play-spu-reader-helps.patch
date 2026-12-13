@@ -1,0 +1,57 @@
+diff --git a/Source/PS2VM.h b/Source/PS2VM.h
+--- a/Source/PS2VM.h
++++ b/Source/PS2VM.h
+@@ -289,7 +289,9 @@
+ 	static constexpr unsigned int SPU_READ_MAX_LAG = 8;
+ public:
+ 	static inline bool g_spuStealWrites = false; //SPU reads apply the queued register writes themselves (spu_steal_writes)
++	static inline bool g_spuReaderHelps = true; //SPU reads do the queued writes and audio blocks themselves when the mixer is not in one (spu_reader_helps)
+ 	static inline uint64 g_spuWritesStolen = 0;
++	static inline uint64 g_spuBlocksHelped = 0;
+ 	static inline uint64 g_spuReadWaitReasons[3] = {}; //SPU reads that waited: mixer in a block, writes queued, blocks over the lag
+ private:
+ 
+diff --git a/Source/PS2VM.cpp b/Source/PS2VM.cpp
+--- a/Source/PS2VM.cpp
++++ b/Source/PS2VM.cpp
+@@ -941,20 +941,35 @@
+ 		//spu_steal_writes: register writes at the queue's front are applied here, as the worker would
+ 		//apply them next (the lock keeps it from starting anything meanwhile); the reader only waits
+ 		//for audio blocks
++		//spu_reader_helps (on): audio blocks too. Whatever is at the front, in order, is done here when
++		//the worker is not inside an item; only a block the worker is in the middle of is waited for.
++		//The worker shares its core with the system's own threads (core 3 on the Vita); when they keep
++		//it off the core, a read waited ~11 ms for work that takes ~0.1 ms (RE4: 26 reads a second,
++		//the emulation thread asleep 22% of the time)
+ 		auto writeFirst = [this]() { return !m_spuRendering && !m_spuWork.empty() && (m_spuWork.front().kind != SPU_WORK_RENDER); };
++		auto canHelp = [this, &writeFirst]() { return g_spuReaderHelps ? (!m_spuRendering && !m_spuWork.empty()) : (g_spuStealWrites && writeFirst()); };
+ 		while(!ready())
+ 		{
+-			if(g_spuStealWrites && writeFirst())
++			if(canHelp())
+ 			{
+ 				auto work = m_spuWork.front();
+ 				m_spuWork.pop_front();
+-				m_iop->ApplySpuWrite(work.address, work.value, work.kind == SPU_WORK_WRITE_SPU2);
+-				m_spuPendingWrites--;
+-				g_spuWritesStolen++;
++				if(work.kind == SPU_WORK_RENDER)
++				{
++					RenderSpuBlock();
++					m_spuPendingRenders--;
++					g_spuBlocksHelped++;
++				}
++				else
++				{
++					m_iop->ApplySpuWrite(work.address, work.value, work.kind == SPU_WORK_WRITE_SPU2);
++					m_spuPendingWrites--;
++					g_spuWritesStolen++;
++				}
+ 				continue;
+ 			}
+ 			m_spuIdleWaiters++;
+-			m_spuIdleCondition.wait(lock, [&]() { return ready() || (g_spuStealWrites && writeFirst()); });
++			m_spuIdleCondition.wait(lock, [&]() { return ready() || canHelp(); });
+ 			m_spuIdleWaiters--;
+ 		}
+ 	}

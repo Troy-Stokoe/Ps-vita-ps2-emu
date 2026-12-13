@@ -468,6 +468,7 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--no-direct-ring-ref")) CVpu::g_directRingRef = false;
 		else if(!std::strcmp(argv[i], "--kick-preparse")) CGIF::g_kickPreparse = true; //threaded VU1: XGKICK packets parsed into GS writes on the worker
 		else if(!std::strcmp(argv[i], "--spu-steal-writes")) CPS2VM::g_spuStealWrites = true; //threaded SPU: a register read applies the queued writes itself
+		else if(!std::strcmp(argv[i], "--spu-reader-waits")) CPS2VM::g_spuReaderHelps = false; //threaded SPU: a register read waits for the mixer thread instead of doing its queued work
 		else if(!std::strcmp(argv[i], "--vu1-idle-wait")) Ee::CSubSystem::g_idleVu1Wait = true; //the EE idle: wait for the VU1 worker instead of running emulated time on
 		else if(!std::strcmp(argv[i], "--vif-zero-copy")) CVpu::g_vifZeroCopy = true; //VIF1 DMA data from EE RAM read in place by the VU1 thread
 		else if(!std::strcmp(argv[i], "--relay-thread")) CVpu::g_relayThread = true; //VU1 output to the GIF on a relay thread while EE code runs

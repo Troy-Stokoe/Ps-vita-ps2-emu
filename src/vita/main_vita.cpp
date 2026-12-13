@@ -916,6 +916,7 @@ namespace
 		else if(key == "direct_ring_ref") CVpu::g_directRingRef = value != 0; //threaded VU1: DIRECT packets stay in the VIF1 ring, the GS keeps its image data there (on)
 		else if(key == "kick_preparse") CGIF::g_kickPreparse = value != 0; //threaded VU1: XGKICK packets parsed into GS writes on the worker, the relay appends them
 		else if(key == "spu_steal_writes") CPS2VM::g_spuStealWrites = value != 0; //threaded SPU: a register read applies the queued writes itself instead of waiting for the mixer thread
+		else if(key == "spu_reader_helps") CPS2VM::g_spuReaderHelps = value != 0; //threaded SPU: a register read does the queued writes and audio blocks itself when the mixer thread is not in one (on; 0 = wait for the mixer thread)
 		else if(key == "vu1_idle_wait") Ee::CSubSystem::g_idleVu1Wait = value != 0; //threaded VU1: the EE idle waits for the worker instead of running emulated time on (off)
 		else if(key == "import_call_cache") CIopBios::g_importCallCache = value != 0; //IOP module calls found by stub address, not by scan and name lookup (exact)
 		else if(key == "dispatch_stubs") CBasicBlock::g_dispatchStubs = value != 0; //jr/jalr exits each get their own dispatch stub, so the branch predictor keeps their targets apart (off)
@@ -2347,7 +2348,7 @@ namespace
 								static const char* sites[5] = {"other", "path3_gif_dma", "vif1_program_end", "cmsar1", "micromem_write"};
 								for(int s = 0; s < 5; s++)
 									std::fprintf(syncFile, "%s %llu ms %llu waits\n", sites[s], static_cast<unsigned long long>(CVpu::g_syncSiteUs[s].load() / 1000), static_cast<unsigned long long>(CVpu::g_syncSiteCount[s].load()));
-								std::fprintf(syncFile, "SPU reads that waited: mixer in a block %llu, writes queued %llu, blocks over the lag %llu; writes applied by the reader %llu""\n", (unsigned long long)CPS2VM::g_spuReadWaitReasons[0], (unsigned long long)CPS2VM::g_spuReadWaitReasons[1], (unsigned long long)CPS2VM::g_spuReadWaitReasons[2], (unsigned long long)CPS2VM::g_spuWritesStolen);
+								std::fprintf(syncFile, "SPU reads that waited: mixer in a block %llu, writes queued %llu, blocks over the lag %llu; writes applied by the reader %llu, audio blocks mixed by the reader %llu""\n", (unsigned long long)CPS2VM::g_spuReadWaitReasons[0], (unsigned long long)CPS2VM::g_spuReadWaitReasons[1], (unsigned long long)CPS2VM::g_spuReadWaitReasons[2], (unsigned long long)CPS2VM::g_spuWritesStolen, (unsigned long long)CPS2VM::g_spuBlocksHelped);
 								std::fprintf(syncFile, "dispatch stubs: %llu""\n", (unsigned long long)CBasicBlock::g_dispatchStubCount);
 								std::fprintf(syncFile, "relay thread: %llu turns, %llu kicks, %llu lock misses, %llu sleeps\n", (unsigned long long)CVpu::g_relayStats[0].load(), (unsigned long long)CVpu::g_relayStats[1].load(),
 								             (unsigned long long)CVpu::g_relayStats[2].load(), (unsigned long long)CVpu::g_relayStats[3].load());
