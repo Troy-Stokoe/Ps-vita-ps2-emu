@@ -944,3 +944,26 @@ about 520 chains.
 **Kept off.** The offload is correct, but it moves work to cores that have no room. Revisit it once another change (the
 IOP on its own core, a cheaper VIF1 feed) leaves a core with real spare time. vu1sync.txt reports "VIF1 chain thread:"
 with chains, walk time, EE waits and what the EE waited for.
+
+## 13 Dec 2026: the IOP on its own core, measured again before building a looser version
+
+The first of the three design changes was to move the IOP onto its own core with looser sync. Before building it, I ran
+the existing IOP thread (patch 0093) on today's build. It already lets the IOP run a few slices behind the EE. RE4, 120 s:
+
+| Setup | Game frames |
+|---|---|
+| IOP on the emulation thread (two runs) | 620, 622 |
+| IOP thread on core 2 | 574 |
+| Core 2, iop_batch=8 iop_lag=32 | 578 |
+| Core 2, priority 150 | 573 |
+| Core 3, iop_batch=8 iop_lag=32 | 586 |
+
+Every setup was 6-8% slower. Where the time went on core 2 (share of the emulation thread):
+- EE time fell from 0.544 to 0.480. The IOP's ~0.10 left core 0 as intended.
+- A new wait for the VU1 worker took 0.142 (VU1quiet) and erased the gain.
+- The IOP thread itself was busy 15% and waited on wakeups for the rest. Lag waits were small (IOPlag 0.018).
+
+The sync isn't what costs here: the IOP waits were only ~3%. Core 0 is no longer the only limit. When it gets faster, it
+waits for the VU1 worker, and the VU1 work then shares a core with the IOP. Looser IOP sync can't change that, so the IOP
+redesign is not worth building now. The VIF1 chain thread above shows the same thing. The next gain has to cut work on
+the VU1 worker and GS side, which is the third design change (general high-level VU1 graphics). That moves up to next.
