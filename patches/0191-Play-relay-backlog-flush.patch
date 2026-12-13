@@ -1,0 +1,39 @@
+diff --git a/Source/ee/Vpu.h b/Source/ee/Vpu.h
+--- a/Source/ee/Vpu.h
++++ b/Source/ee/Vpu.h
+@@ -230,6 +230,12 @@
+ 	static inline uint32 g_relayBudget = 8;      //kicks a turn of the relay thread holds the lock for
+ 	static inline uint32 g_relaySpinUs = 100;    //its sleep between turns, in microseconds (it never spins)
+ 	static inline std::function<void()> g_relayThreadInit; //Vita: core and priority
++	//relay_backlog_flush: with this many kicks queued, the emulation thread (holding the GS front end lock
++	//between EE slices) relays them itself. A game whose EE mostly idles keeps the lock nearly all the
++	//time, so the relay thread seldom got it: Silent Hill 2 queued over 10,000 kicks (57 MB of detached
++	//ring data) and ran out of memory on the Vita (0: off)
++	static inline uint32 g_relayBacklogFlush = 512;
++	static inline std::atomic<uint64> g_relayBacklogFlushes = 0;
+ 	static inline std::atomic<uint64> g_relayStats[4] = {}; //turns, kicks relayed, lock misses, sleeps
+ 	static inline std::atomic<uint64> g_copierStats[6] = {}; //jobs, bytes, done by the copier, by the worker, by the EE at a DMA end, queue full (copied at once)
+ 	static inline std::atomic<uint64> g_copierEndWaits = 0;  //DMA ends that found a job in progress elsewhere
+diff --git a/Source/ee/Vpu.cpp b/Source/ee/Vpu.cpp
+--- a/Source/ee/Vpu.cpp
++++ b/Source/ee/Vpu.cpp
+@@ -63,6 +63,19 @@
+ 		//The worker runs the microprogram: just forward its results
+ 		if(m_relay.joinable())
+ 		{
++			if(g_relayBacklogFlush && m_hasPendingKicks.load(std::memory_order_acquire) && GsFrontLock::HeldHere())
++			{
++				size_t queued = 0;
++				{
++					std::lock_guard<std::mutex> lock(m_kickMutex);
++					queued = m_pendingKicks.size();
++				}
++				if(queued >= g_relayBacklogFlush)
++				{
++					g_relayBacklogFlushes.fetch_add(1, std::memory_order_relaxed);
++					FlushPendingXgKicks();
++				}
++			}
+ 			//relay_thread: the relay thread forwards them; events it raised go to the INTC here
+ 			m_gif.GetGsHandler()->ApplyDeferredEvents();
+ 			RaisePendingInterrupt();

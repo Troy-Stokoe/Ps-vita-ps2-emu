@@ -967,3 +967,28 @@ The sync isn't what costs here: the IOP waits were only ~3%. Core 0 is no longer
 waits for the VU1 worker, and the VU1 work then shares a core with the IOP. Looser IOP sync can't change that, so the IOP
 redesign is not worth building now. The VIF1 chain thread above shows the same thing. The next gain has to cut work on
 the VU1 worker and GS side, which is the third design change (general high-level VU1 graphics). That moves up to next.
+
+## 13 Dec 2026: Silent Hill 2 ran out of memory on the Vita; the relay backlog (relay_backlog_flush, patch 0191)
+
+Silent Hill 2 crashed on the Vita about 100 s in (std::bad_alloc), in every setup (VuRec, vuaot, plain JIT, smaller GPU
+texture budget). The heap grew in steps from 107 to 228 MB, against a 240 MB heap. With `alloc_track=1`, the growing
+blocks came from `CVpu::DetachRingKicks`: 1,012 blocks, 57 MB of VIF1 ring data copied out for kicks still queued for the
+relay. The queue held 10,911 kicks at the end.
+
+Cause: the emulation thread holds the GS front end lock except while EE code runs. In a scene where the EE mostly idles,
+it holds the lock nearly all the time. The relay thread then seldom gets in (39,000-55,000 lock misses), and the
+emulation thread doesn't relay with the relay thread on. Nothing drained the queue. The PC is fast enough that it didn't
+happen there. With `relay_thread=0` the queue stayed empty and the heap stopped at 171 MB.
+
+Fix (`relay_backlog_flush`, default 512 kicks; host `--relay-backlog-flush`): at its per-slice VU1 step, the emulation
+thread holds the lock already. When 512 or more kicks are queued, it relays them itself. The same kicks go in the same
+order under the same lock; only the thread changes.
+- Vita, Silent Hill 2, 180 s: no crash; the heap stays at 171 MB; 13 backlog flushes. At a limit of 64: 885 flushes,
+  also no crash.
+- RE4, 120 s: 602/656 game frames with it, 646/627 without (noise).
+- PC RE4, limit 64 against off: 1,059 flushes. Screenshots match where two runs of one build match (frames 200 and 300
+  differ between two identical runs as well).
+- PC SH2, 9,000 vblanks: 472 flushes at 512; the relay thread still relays nearly all kicks.
+
+With `relay_thread=0`, the Silent Hill 2 run also ended in a crash after about 143 s, with no message (crash.txt
+empty). That's a different crash and not looked at yet.
