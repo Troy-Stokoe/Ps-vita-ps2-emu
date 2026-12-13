@@ -19,6 +19,10 @@ CAudioStretcher::CAudioStretcher()
 
 void CAudioStretcher::Reset()
 {
+	{
+		std::lock_guard<std::mutex> pushLock(m_pushMutex);
+		m_pending.clear();
+	}
 	std::lock_guard<std::mutex> lock(m_mutex);
 	m_input.clear();
 	m_inputRead = 0;
@@ -33,8 +37,31 @@ void CAudioStretcher::Reset()
 
 void CAudioStretcher::Push(const int16_t* samples, size_t frames)
 {
-	std::lock_guard<std::mutex> lock(m_mutex);
-	m_input.insert(m_input.end(), samples, samples + frames * 2);
+	if(g_pushWaits)
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		{
+			std::lock_guard<std::mutex> pushLock(m_pushMutex);
+			m_pending.insert(m_pending.end(), samples, samples + frames * 2);
+		}
+		TakePending();
+		return;
+	}
+	std::lock_guard<std::mutex> lock(m_pushMutex);
+	m_pending.insert(m_pending.end(), samples, samples + frames * 2);
+}
+
+void CAudioStretcher::TakePending()
+{
+	//Called with m_mutex held; m_pushMutex is held only for the swap
+	m_taken.clear();
+	{
+		std::lock_guard<std::mutex> pushLock(m_pushMutex);
+		m_taken.swap(m_pending);
+	}
+	if(m_taken.empty()) return;
+	size_t frames = m_taken.size() / 2;
+	m_input.insert(m_input.end(), m_taken.begin(), m_taken.end());
 	m_pushedSinceLastPull += frames;
 
 	// Producer far ahead of playback (e.g. no frame limiter): drop old audio.
@@ -144,6 +171,7 @@ void CAudioStretcher::CompactInput()
 void CAudioStretcher::Pull(int16_t* samples, size_t frames)
 {
 	std::lock_guard<std::mutex> lock(m_mutex);
+	TakePending();
 	UpdateTempo(frames);
 
 	while((m_output.size() / 2 - m_outputRead) < frames)

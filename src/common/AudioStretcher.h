@@ -9,7 +9,10 @@
 // keeping its pitch. The tempo follows the measured input rate, corrected by
 // the buffer level to keep latency bounded.
 //
-// Thread safety: Push() and Pull() may run on different threads.
+// Thread safety: Push() and Pull() may run on different threads. Push() only appends
+// to a pending buffer under its own short lock: it never waits for the stretching
+// work Pull() does (the consumer thread may run at a low priority and be preempted
+// while it stretches, which would stall the producer, the SPU2 mixer, behind it).
 
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +31,10 @@ public:
 	};
 
 	CAudioStretcher();
+
+	// audio_push_waits=1 (comparison): Push() takes the stretcher's lock as before 12 Dec 2026,
+	// waiting for any stretching Pull() is doing
+	static inline bool g_pushWaits = false;
 
 	void Reset();
 
@@ -52,8 +59,13 @@ private:
 	bool ProcessSegment();
 	size_t FindBestOffset(const int16_t* candidates) const;
 	void CompactInput();
+	void TakePending();
 
 	std::mutex m_mutex;
+
+	std::mutex m_pushMutex;          // Push() side: only the pending buffer
+	std::vector<int16_t> m_pending;  // pushed frames not yet moved into m_input (interleaved stereo)
+	std::vector<int16_t> m_taken;    // Pull()'s spare buffer swapped with m_pending
 
 	std::vector<int16_t> m_input; // interleaved stereo
 	size_t m_inputRead = 0;       // in frames

@@ -849,6 +849,7 @@ namespace
 		else if(key == "spu_priority") settings.spuPriority = value;
 		else if(key == "vif_copier_core") settings.copierCore = value;
 		else if(key == "relay_thread") CVpu::g_relayThread = value != 0; //VU1 output to the GIF on a relay thread on core 2 while EE code runs (on)
+		else if(key == "audio_push_waits") CAudioStretcher::g_pushWaits = value != 0; //the SPU2 mixer's audio hand-off waits for the stretcher as before (comparison; off)
 		else if(key == "relay_core") settings.relayCore = value;
 		else if(key == "relay_priority") settings.relayPriority = value;
 		else if(key == "relay_budget") CVpu::g_relayBudget = std::max<uint32_t>(2, value); //kicks a relay turn holds the GS front end for (8)
