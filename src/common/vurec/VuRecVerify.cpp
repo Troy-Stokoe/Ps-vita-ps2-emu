@@ -654,8 +654,8 @@ namespace
 			}
 		if(g_scheduleMaxLive) Schedule(region->ir, g_verify.schedStats, g_scheduleMaxLive);
 		if(const char* dump = std::getenv("VUREC_DUMP_REGION"))
-			if(std::strtoul(dump, nullptr, 16) == entry.function.begin)
-				if(FILE* file = std::fopen("vurec_dump_region.txt", "w"))
+			if(!std::strcmp(dump, "all") || (std::strtoul(dump, nullptr, 16) == entry.function.begin))
+				if(FILE* file = std::fopen(!std::strcmp(dump, "all") ? ("vurec_region_" + std::to_string(entry.function.begin) + ".txt").c_str() : "vurec_dump_region.txt", "w"))
 				{
 					std::fputs(Dump(region->ir).c_str(), file);
 					std::fclose(file);

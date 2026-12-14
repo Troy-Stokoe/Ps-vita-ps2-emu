@@ -1198,3 +1198,21 @@ put the ceiling at 6.7% of instructions.
   VU1 program time and some of the unpack. It would not touch the emulation thread, which then limits.
 
 Namco 56.4/56.7 fps, RE4 625 and SH2 306 game frames on the final build (616 and 307 before).
+
+## 14 Dec 2026 (later): main thread vs GPU path in TimeSplitters' heavy views, measured
+
+Heavy-view samples only (over 50k GS writes a frame, gameplay from 150 s; v13d, v14c, v15b, v15c):
+- Threads: emulation 91-92%, VU1 worker 89-91%, GS 48-64%, VIF1 copier 56-58%.
+- Emulation thread waits: on the VU1 worker 2-10% (VU1sync), at DMA starts 6.4-6.9% (EEioDmaW),
+  on the GS thread 5.6-6.8%. Its own work is about 74%: EE code 28%, VIF1 feed ~22% (VIF 7, queue
+  8.4, copy 5, wake 1.9), GIF relay ~13% (GIFpacked 7.8, VU1relay 5), IOP ~5%, JIT 3-5%.
+- **EeRec (`eerec=1`) on TimeSplitters:** EE ms per game frame 28.8 against 29.7 at the same view
+  load (v15c 69k, v15b 72k GS writes a frame): about 3%. Better EE code does not move this thread.
+- **GPU path ceiling:** with the emulation thread's waits gone it could reach ~1.23x, ~11.7 fps. The
+  GPU path also removes the GIF relay of the loops it covers. TimeSplitters' parallel vertex loops
+  (1C70 family) are 30-45% of VU1 pair executions, so about 6% of the relay. Estimate: 9.5 to
+  ~11.5 fps in heavy views, after weeks of work and without bit-exact pictures.
+- Why the loops fit: 1C70 is per vertex apart from a three-vertex CLIP window (VF8/VF9, VI9/VI10)
+  and one load pipelined into the next iteration, so iteration k can be recomputed from iterations
+  k-2..k. VuRec's region IR keeps the FMAC/clip-flag rings and timing fields, so a translator would
+  start from the instruction-level model of tools/vu_aot.py, not from the region IR.
