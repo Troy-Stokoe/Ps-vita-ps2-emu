@@ -97,6 +97,7 @@ namespace
 		ENTRY* previous = nullptr;      //run modes: the block dispatched last (successor profile)
 		bool previousContinued = false; //and it left with no exception
 		uint64_t regionsBuilt = 0, regionExecutions = 0, regionsDropped = 0, clears = 0;
+		uint64_t regionSlotLoads = 0, regionIrInsts = 0; //pending FMAC write slot loads left in regions (stall checks), IR size
 		std::map<std::string, uint64_t> unsupported;
 		std::map<std::string, uint64_t> armRefused;
 		uint64_t armExecutions = 0, armWeighted = 0, armSpilledBlocks = 0, armBytes = 0;
@@ -283,6 +284,10 @@ namespace
 		if(const char* pin = std::getenv("VUREC_PIN")) g_pinPointer = std::atoi(pin) != 0;
 		if(const char* next = std::getenv("VUREC_SPILL_NEXT")) g_spillNextUse = std::atoi(next) != 0;
 		if(const char* hints = std::getenv("VUREC_PHI_HINTS")) g_phiHints = std::atoi(hints) != 0;
+		if(const char* split = std::getenv("VUREC_SPLIT_VSTORE")) g_splitConstVectorStores = std::atoi(split) != 0;
+		if(const char* pc = std::getenv("VUREC_PHI_CONST")) g_phiConstFold = std::atoi(pc) != 0;
+		if(const char* fm = std::getenv("VUREC_FINITE_MORE")) g_finiteMore = std::atoi(fm) != 0;
+		if(const char* cl = std::getenv("VUREC_CLAMP_LANE")) g_clampBeforeLane = std::atoi(cl) != 0;
 		if((g_verify.optimize || UsesArm()) && g_scheduleMaxLive) Schedule(entry->function, g_verify.schedStats, g_scheduleMaxLive);
 		entry->optimized = CountInstructions(entry->function);
 		entry->armOk = CompileArm(entry->function, entry->arm, error, &entry->armInfo, (g_verify.mode == MODE::RUN_ARM) && g_chaining ? g_chainTable : nullptr);
@@ -640,7 +645,21 @@ namespace
 		region->members = members;
 		region->ir = StitchRegion(raws);
 		Optimize(region->ir, g_verify.optStats);
+		for(const auto& b : region->ir.blocks)
+			for(ValueId id : b.insts)
+			{
+				const auto& i = region->ir.insts[id];
+				g_verify.regionIrInsts++;
+				if((i.op == Op::LoadField) && (i.offset >= offsetof(MIPSSTATE, pipeFmacWrite)) && (i.offset < offsetof(MIPSSTATE, pipeFmacWrite) + 48)) g_verify.regionSlotLoads++;
+			}
 		if(g_scheduleMaxLive) Schedule(region->ir, g_verify.schedStats, g_scheduleMaxLive);
+		if(const char* dump = std::getenv("VUREC_DUMP_REGION"))
+			if(std::strtoul(dump, nullptr, 16) == entry.function.begin)
+				if(FILE* file = std::fopen("vurec_dump_region.txt", "w"))
+				{
+					std::fputs(Dump(region->ir).c_str(), file);
+					std::fclose(file);
+				}
 		std::string error;
 		const uint32_t* table = ((g_verify.mode == MODE::RUN_ARM) && g_chaining) ? g_chainTable : nullptr;
 		region->armOk = CompileArm(region->ir, region->arm, error, &region->info, table);
@@ -1004,7 +1023,7 @@ std::string VuRec::VerifySummary()
 		    << g_verify.schedStats.cyclesBefore << " to " << g_verify.schedStats.cyclesAfter << " (each block once)\n";
 	if(g_verify.armExecutions)
 	{
-		out << "  regions: " << g_verify.regionsBuilt << " built, " << g_verify.regionExecutions << " executions entered one\n";
+		out << "  regions: " << g_verify.regionsBuilt << " built, " << g_verify.regionExecutions << " executions entered one; " << g_verify.regionSlotLoads << " stall slot loads, " << g_verify.regionIrInsts << " IR instructions left in them\n";
 		out << "  arm: " << static_cast<double>(g_verify.armWeighted) / g_verify.armExecutions << " instructions per block execution (static; "
 		    << static_cast<double>(g_verify.armWeighted) / g_verify.pairs << " per VU pair), " << g_verify.entries.size() << " blocks, "
 		    << g_verify.armBytes / 1024 << " KB of code, " << g_verify.armSpilledBlocks << " blocks with spills\n";

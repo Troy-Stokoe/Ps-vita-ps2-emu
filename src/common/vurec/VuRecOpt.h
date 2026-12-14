@@ -35,6 +35,14 @@ namespace VuRec
 	extern bool g_promoteFields; //fields as SSA values in functions with a loop (on)
 	//EeRec traces: fields promoted in functions without a loop too (stores sunk to the exits)
 	extern thread_local bool g_promoteStraight;
+	//Constant vector stores to fields read word by word split into word stores before promotion (vurec_split_vstore, on)
+	extern bool g_splitConstVectorStores;
+	//Phis of equal constants (from different blocks) folded to the constant (vurec_phi_const, on)
+	extern bool g_phiConstFold;
+	//Clamps of values proven finite through phis, constants, MINI/MAX and VF0 dropped (vurec_finite_more, on)
+	extern bool g_finiteMore;
+	//clamp(broadcast lane of x) made broadcast(clamp(x)): one clamp per vector (vurec_clamp_lane, on)
+	extern bool g_clampBeforeLane;
 	//EeRec: no promotion at all (loops included)
 	extern thread_local bool g_noPromote;
 	//Promotion in functions with calls too (VU program mode): the fields written are stored before

@@ -1162,3 +1162,39 @@ emulation thread is the limit), heavy views 7.8-8.5 (88k a frame; the
 VU1 worker). Heavy views need about 3.5 times less VU1 worker time for 30 fps. Code tuning gives a few percent
 at a time. The step left is structural: VU1 programs that run as native code for a whole draw list (the approved
 high-level VU1 graphics), or VU1 work spread over two cores.
+
+## 14 Dec 2026: exact VU1 cleanups, and what 30 fps in TimeSplitters' heavy views would take
+
+**The hottest loop** (1C70-1D6C, 32 pairs, a third of all VU1 pair executions with its twin at 36B0) is a
+plain per-vertex program: transform, lighting, CLIP of a three-vertex strip window, DIV Q, ST*Q, FTOI. VuRec
+makes 646 ARM instructions for it. About 120 are the dynamic FMAC stall checks at the block's entry, 50 are
+operand clamps and 35 are stack spills. The VU math is under a third.
+
+Exact changes (all on, each with a switch; PC lockstep 0 mismatches; Vita ARM lockstep 802,816 block runs, 0
+mismatches):
+- `vurec_split_vstore`: the pending FMAC write slots are cleared with 16-byte stores but read word by word, so
+  field promotion left them out. Constant vector stores to such fields become four word stores.
+- `vurec_phi_const`: a phi whose inputs are equal constants made in different blocks becomes that constant
+  (CSE cannot join them: neither dominates the other).
+- `vurec_finite_more`: clamps of values proven finite through phis, finite constants, MINI/MAX and VF0 are
+  dropped (VF0 is never written: VUShared sends writes to it to a scratch register).
+- `vurec_clamp_lane`: clamp(broadcast of a lane of x) becomes broadcast(clamp(x)), so one clamp of x serves its
+  x, y, z and w broadcasts.
+
+PC estimate: 38.69 to 37.10 ARM instructions per VU pair (-4.1%). Vita: neutral within noise (VU1jit
+0.80-0.90 us per GS write on, 0.78-0.82 off, different views).
+
+Tried and dropped: peeling region loops once so the loop copy sees its pipeline state. The loop header is
+entered from five exits that leave different pending write masks (0 and F0000000 in a slot), so the stall
+checks do not fold. A copy per entry state would be needed. An inexact build without any entry stall checks
+put the ceiling at 6.7% of instructions.
+
+**What 30 fps in heavy views would take** (v13d, gameplay from 150 s, 8 fps):
+- VU1 worker: 53.5% VU1 programs; unpack, VIF commands, dispatch and kicks 37%; idle 9.4%. Even with VU1
+  programs at no cost, the worker would allow about 2.4x.
+- Emulation thread: about 90% busy at 8 fps (EE 25%, VU1sync wait 10%, VIF queue/relay 9+7.7%, GIF packed
+  7.4%, DMA waits 6.7%). 30 fps also needs it about 2.6 times faster.
+- A GPU path for VU1 vertex loops (the loop's math as a vertex shader, from the IR) would remove most of the
+  VU1 program time and some of the unpack. It would not touch the emulation thread, which then limits.
+
+Namco 56.4/56.7 fps, RE4 625 and SH2 306 game frames on the final build (616 and 307 before).

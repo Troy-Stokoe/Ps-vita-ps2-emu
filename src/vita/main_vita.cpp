@@ -954,6 +954,10 @@ namespace
 		else if(key == "vurec_promote_straight") VuRec::g_vu1PromoteStraight = value != 0; //VuRec: fields as SSA values in VU1 blocks without a loop too
 		else if(key == "vurec_chain") VuRec::g_chaining = value != 0; //VuRec run mode: blocks chained (on)
 		else if(key == "vurec_regions") VuRec::g_regions = value != 0; //VuRec: loops of blocks as one function (on)
+		else if(key == "vurec_split_vstore") VuRec::g_splitConstVectorStores = value != 0; //VuRec: constant vector stores of word-read fields split (on)
+		else if(key == "vurec_phi_const") VuRec::g_phiConstFold = value != 0; //VuRec: phis of equal constants folded (on)
+		else if(key == "vurec_finite_more") VuRec::g_finiteMore = value != 0; //VuRec: more clamps of finite values dropped (on)
+		else if(key == "vurec_clamp_lane") VuRec::g_clampBeforeLane = value != 0; //VuRec: one clamp per broadcast vector (on)
 		else if(key == "vurec_mac_liveness") VuRec::g_macLiveness = value != 0; //VuRec: MAC flag updates nothing reads skipped (on)
 		else if(key == "vuaot_known_masks") VuRec::g_programKnownMasks = value != 0; //vuaot: stall checks folded where the pending write masks are known (on)
 		else if(key == "vuaot_mac_sink") VuRec::g_programMacSink = value != 0; //vuaot: MAC queue work a member leaves only at exits whose next code may read it (on)

@@ -409,6 +409,38 @@ namespace
 			case Op::MdBitSelect:
 				return (depth > 0) && Clamped(d.a, depth - 1) && Clamped(d.b, depth - 1);
 			default:
+				break;
+			}
+			if(!g_finiteMore) return false;
+			auto finite = [](uint32_t bits) { return ((bits >> 23) & 0xFF) != 0xFF; };
+			switch(d.op)
+			{
+			case Op::Const:
+				return (d.type == Type::V128) && finite(d.cst[0]) && finite(d.cst[1]) && finite(d.cst[2]) && finite(d.cst[3]);
+			case Op::MdExpandW:
+			{
+				uint32_t c = 0;
+				return d.a && IsConst(d.a, c) && finite(c);
+			}
+			case Op::MdMinS:
+			case Op::MdMaxS:
+				return (depth > 0) && Clamped(d.a, depth - 1) && Clamped(d.b, depth - 1);
+			case Op::LoadField:
+				//VF0: (0, 0, 0, 1) from reset; VU writes to it go to a scratch register (VUShared)
+				return (d.type == Type::V128) && (d.offset == offsetof(MIPSSTATE, nCOP2[0]));
+			case Op::Phi:
+			{
+				//Every way in (the phi itself, around a loop: no new value)
+				if(depth <= 0) return false;
+				for(ValueId arg : d.args)
+				{
+					ValueId a = Resolve(arg);
+					if(a == v) continue;
+					if(!Clamped(a, depth - 1)) return false;
+				}
+				return !d.args.empty();
+			}
+			default:
 				return false;
 			}
 		}
@@ -849,6 +881,15 @@ namespace
 
 		void Fold(CBlock& block, OPT_STATS& stats)
 		{
+			bool phiFolded = false;
+			FoldInsts(block, stats, phiFolded);
+			//(a phi made a constant: the phis left stay first in the block)
+			if(phiFolded)
+				std::stable_partition(block.insts.begin(), block.insts.end(), [&](ValueId id) { return m_f.insts[id].op == Op::Phi; });
+		}
+
+		void FoldInsts(CBlock& block, OPT_STATS& stats, bool& phiFolded)
+		{
 			for(size_t n = 0; n < block.insts.size(); n++)
 			{
 				ValueId id = block.insts[n];
@@ -898,7 +939,40 @@ namespace
 						if(same && (v != same)) trivial = false;
 						same = v;
 					}
-					if(trivial && same) toValue(same);
+					if(trivial && same)
+					{
+						toValue(same);
+						break;
+					}
+					//All constants of one value (made in different blocks: CSE cannot join them)
+					if(g_phiConstFold && !inst.args.empty())
+					{
+						uint32_t value[4] = {}, other[4] = {};
+						bool equal = true, first = true;
+						for(ValueId arg : inst.args)
+						{
+							ValueId v = Resolve(arg);
+							if(v == id) continue;
+							const auto& c = m_f.insts[v];
+							if((c.op != Op::Const) || (c.type != inst.type) || ((c.type != Type::I32) && (c.type != Type::V128)))
+							{
+								equal = false;
+								break;
+							}
+							std::memcpy(first ? value : other, c.cst, 16);
+							if(c.type == Type::I32) (first ? value : other)[1] = (first ? value : other)[2] = (first ? value : other)[3] = 0;
+							if(!first && std::memcmp(value, other, 16)) equal = false;
+							first = false;
+						}
+						if(equal && !first)
+						{
+							inst.args.clear();
+							inst.phiPreds.clear();
+							phiFolded = true;
+							if(inst.type == Type::I32) toConst(value[0]);
+							else toConstV(value);
+						}
+					}
 					break;
 				}
 				case Op::LoadRef:
@@ -1005,6 +1079,25 @@ namespace
 						});
 					}
 					else if(Clamped(inst.a, 4)) toValue(inst.a); //(every lane already finite)
+					else if(g_clampBeforeLane && (m_f.insts[inst.a].op == Op::MdExpandLane))
+					{
+						//clamp(lane l of x in every lane) is lane l of clamp(x): one clamp of x serves
+						//every lane broadcast from it (CSE joins them)
+						const CInst lane = m_f.insts[inst.a];
+						CInst clamp;
+						clamp.op = Op::MdClampS;
+						clamp.type = Type::V128;
+						clamp.a = lane.a;
+						ValueId clampId = m_f.Add(clamp);
+						m_replace.push_back(clampId);
+						block.insts.insert(block.insts.begin() + n, clampId);
+						n++;
+						auto& self = m_f.insts[id]; //(insts may have moved)
+						self.op = Op::MdExpandLane;
+						self.a = clampId;
+						self.imm = lane.imm;
+						stats.folded++;
+					}
 					break;
 				case Op::MdBitSelect:
 					if(qa && qb && qc) laneFold([](uint32_t a, uint32_t b, uint32_t c, int) { return (c & a) | (~c & b); });
@@ -1167,6 +1260,86 @@ namespace
 			return false;
 		}
 
+		//A vector field stored as a constant (the JIT clears the pending FMAC write slots so) but
+		//read word by word: its stores become four word stores, so the words are fields of one
+		//size and promotable (the slot masks become known constants at joins: stall checks fold).
+		//Only where no vector load or non-constant vector store touches those bytes
+		void SplitConstVectorStores(const std::vector<uint32_t>& order)
+		{
+			auto constLanes = [&](ValueId v, uint32_t lanes[4]) {
+				v = Resolve(v);
+				const auto& c = m_f.insts[v];
+				if((c.op == Op::Const) && (c.type == Type::V128))
+				{
+					for(int n = 0; n < 4; n++) lanes[n] = c.cst[n];
+					return true;
+				}
+				if((c.op == Op::MdExpandW) && c.a)
+				{
+					const auto& w = m_f.insts[Resolve(c.a)];
+					if((w.op == Op::Const) && (w.type == Type::I32))
+					{
+						for(int n = 0; n < 4; n++) lanes[n] = w.cst[0];
+						return true;
+					}
+				}
+				return false;
+			};
+			std::set<uint32_t> wordRead, vectorBad, candidates;
+			for(uint32_t b : order)
+				for(ValueId id : m_f.blocks[b].insts)
+				{
+					const auto& i = m_f.insts[id];
+					if((i.op != Op::LoadField) && (i.op != Op::StoreField)) continue;
+					if(i.type == Type::V128)
+					{
+						uint32_t lanes[4];
+						if((i.op == Op::StoreField) && constLanes(i.a, lanes)) candidates.insert(i.offset);
+						else vectorBad.insert(i.offset);
+					}
+					else if(i.type == Type::I32)
+						wordRead.insert(i.offset & ~15U);
+				}
+			std::set<uint32_t> split;
+			for(uint32_t offset : candidates)
+				if(!vectorBad.count(offset) && wordRead.count(offset) && !(offset & 15)) split.insert(offset);
+			if(split.empty()) return;
+			for(uint32_t b : order)
+			{
+				std::vector<ValueId> rebuilt;
+				for(ValueId id : m_f.blocks[b].insts)
+				{
+					const CInst i = m_f.insts[id];
+					uint32_t lanes[4];
+					if((i.op == Op::StoreField) && (i.type == Type::V128) && split.count(i.offset) && constLanes(i.a, lanes))
+					{
+						for(uint32_t n = 0; n < 4; n++)
+						{
+							CInst c;
+							c.op = Op::Const;
+							c.type = Type::I32;
+							c.cst[0] = lanes[n];
+							ValueId cid = m_f.Add(c);
+							m_replace.push_back(cid);
+							CInst st;
+							st.op = Op::StoreField;
+							st.type = Type::I32;
+							st.offset = i.offset + n * 4;
+							st.a = cid;
+							ValueId sid = m_f.Add(st);
+							m_replace.push_back(sid);
+							rebuilt.push_back(cid);
+							rebuilt.push_back(sid);
+						}
+						m_f.insts[id].op = Op::Nop;
+						continue;
+					}
+					rebuilt.push_back(id);
+				}
+				m_f.blocks[b].insts = rebuilt;
+			}
+		}
+
 		void PromoteFields(OPT_STATS& stats)
 		{
 			if(std::getenv("VUREC_PROMOTE_WHY")) std::fprintf(stderr, "promote %04X: start noPromote %d back %d straight %d\n", m_f.begin, g_noPromote ? 1 : 0, HasBackEdge() ? 1 : 0, g_promoteStraight ? 1 : 0);
@@ -1199,6 +1372,7 @@ namespace
 				}
 			}
 			auto order = ReversePostOrder();
+			if(g_splitConstVectorStores) SplitConstVectorStores(order);
 			//Candidates: fixed fields of one size, nothing indirect overlapping
 			std::map<uint32_t, uint32_t> fields; //offset -> size
 			std::set<uint32_t> excluded;
@@ -1305,7 +1479,12 @@ namespace
 				for(auto it = fields.begin(); it != fields.end();) it = (it->first < static_cast<uint32_t>(std::atoi(lo))) ? fields.erase(it) : std::next(it);
 			if(const char* hi = std::getenv("VUREC_PROMOTE_HI"))
 				for(auto it = fields.begin(); it != fields.end();) it = (it->first >= static_cast<uint32_t>(std::atoi(hi))) ? fields.erase(it) : std::next(it);
-			if(why) std::fprintf(stderr, "promote %04X: %zu fields, %zu excluded\n", m_f.begin, fields.size(), excluded.size());
+			if(why)
+			{
+				std::fprintf(stderr, "promote %04X: %zu fields, %zu excluded:", m_f.begin, fields.size(), excluded.size());
+				for(uint32_t o : excluded) std::fprintf(stderr, " %u", o);
+				std::fprintf(stderr, "\n");
+			}
 			if(fields.empty()) return;
 			if(std::getenv("VUREC_PRINT_PROMOTED"))
 			{
@@ -2139,6 +2318,10 @@ namespace
 bool VuRec::g_promoteFields = true;
 thread_local void (*VuRec::g_passMark)(const char*) = nullptr;
 thread_local bool VuRec::g_promoteStraight = false;
+bool VuRec::g_splitConstVectorStores = true;
+bool VuRec::g_phiConstFold = true;
+bool VuRec::g_finiteMore = true;
+bool VuRec::g_clampBeforeLane = true;
 thread_local bool VuRec::g_noPromote = false;
 thread_local bool VuRec::g_promoteAcrossCalls = false;
 thread_local bool (*VuRec::g_contextFreeCall)(const CFunction&, const CInst&) = nullptr;
