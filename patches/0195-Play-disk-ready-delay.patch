@@ -1,0 +1,36 @@
+diff --git a/Source/iop/Iop_Cdvdfsv.cpp b/Source/iop/Iop_Cdvdfsv.cpp
+--- a/Source/iop/Iop_Cdvdfsv.cpp
++++ b/Source/iop/Iop_Cdvdfsv.cpp
+@@ -23,6 +23,11 @@
+ 
+ constexpr uint64 COMMAND_DEFAULT_DELAY = TimeUtils::UsecsToCycles(PS2::IOP_CLOCK_OVER_FREQ, 16666);
+ 
++//sceCdDiskReady(0) answered after a short delay (the reply stays deferred, as Downhill Domination needs). A real
++//drive answers in well under a millisecond; a full frame made games that ask before every read (TimeSplitters
++//reads its levels a few sectors at a time) load at one read per frame.
++uint32 CCdvdfsv::g_diskReadyUs = 1000;
++
+ CCdvdfsv::CCdvdfsv(CSifMan& sif, CCdvdman& cdvdman, uint8* iopRam)
+     : m_sifMan(sif)
+     , m_cdvdman(cdvdman)
+@@ -551,7 +556,7 @@
+ 	{
+ 		//Delay command (required by Downhill Domination)
+ 		m_pendingCommand = COMMAND_NDISKREADY;
+-		m_pendingCommandDelay = COMMAND_DEFAULT_DELAY;
++		m_pendingCommandDelay = TimeUtils::UsecsToCycles(PS2::IOP_CLOCK_OVER_FREQ, g_diskReadyUs);
+ 		ret[0x00] = 2;
+ 		return false;
+ 	}
+diff --git a/Source/iop/Iop_Cdvdfsv.h b/Source/iop/Iop_Cdvdfsv.h
+--- a/Source/iop/Iop_Cdvdfsv.h
++++ b/Source/iop/Iop_Cdvdfsv.h
+@@ -30,6 +30,8 @@
+ 		}
+ 		void SetOpticalMedia(COpticalMedia*);
+ 
++		//Microseconds before the reply to sceCdDiskReady(0) (VitaPS2 disk_ready_us; Play!: 16666)
++		static uint32 g_diskReadyUs;
+ 
+ 		void LoadState(Framework::CZipArchiveReader&) override;
+ 		void SaveState(Framework::CZipArchiveWriter&) const override;

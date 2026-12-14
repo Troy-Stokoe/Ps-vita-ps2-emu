@@ -1079,3 +1079,53 @@ The remaining seconds under 57 are the end of the run (EE RAM dump) and the intr
 meets the 60 fps goal. Boot reaches full speed at 22 s (was 30-33 s): the frame count waits at 26 fps are gone. Still
 slower: the logo screen (26 fps, now EE bound) and an intro at 23-35 fps (the GIF feed busy with image uploads).
 RE4 608-609 and SH2 300-301 game frames on the final build, as before.
+
+## 14 Dec 2026: TimeSplitters (patches 0195-0198)
+
+TimeSplitters (USA) v2.00 booted but loaded slowly and, depending on timing, hung on its first level. Fixes, all
+general:
+
+- **Disk-ready reply delay (`disk_ready_us`, 1000; host `--disk-ready-us`; patch 0195).** Play!'s
+  sceCdDiskReady(0) answered after 16,666 us, and TimeSplitters calls it before every read, so loading crawled.
+  1 ms now.
+- **Kernel idle loop slices run no code (`idle_loop_skip`, on; host `--no-idle-loop-skip`; patch 0196).** A slice
+  that starts in the kernel's idle loop with no thread ready and no interrupt pending returns at once. The loop
+  only calls the scheduler, which would pick the idle thread again; any thread made ready comes with an
+  interrupt, whose exit reschedules. TimeSplitters made about 10,000 of those calls a second on the Vita (4.5M
+  of its 4.7M idle slices on the PC run no code now). Emulation thread kernel time in gameplay: 17-19% to 1%.
+- **Interrupts raised between slices taken after the slice's first block (`slice_start_interrupts`, on; host
+  `--no-slice-start-interrupts`; patch 0197).** In Play!, an interrupt asserted between slices (vblank end,
+  timers) waited for the next IO write and was taken just after it. In TimeSplitters that write was a GIF DMA
+  kick: the game's main thread sends a 6-qword IMAGE tag (from 0x2B70A4), polls, then sends the data (0x2B7138),
+  and its vblank handler (0x2CF030) sends GIF DMAs of its own. Taken between the two halves, the handler's packet
+  broke the PATH3 transfer and VIF1 stopped with an error. Upstream Play! has the same behaviour.
+  - A first version took the interrupt before any code ran. Namco Museum then hung at boot: its vsync wait
+    (0x90EBE0) clears INTC_STAT's vblank-start bit, then polls it with the interrupt enabled. Taken at once, the
+    kernel acknowledged the bit before the loop could see it. Emulators test for interrupts at block ends, so
+    the poll's block sees the bit first. Now the slice runs one block, then takes the interrupt. In the kernel's
+    idle loop it is taken at once (nothing there polls).
+  - PC check: twelve disk-ready delays from 100 to 16,666 us all reach gameplay with no VIF1 error; Namco boots.
+- **VU1 worker profile (patch 0198):** the worker's program execution has its own section (`VU1jit`), apart
+  from VIF commands.
+- Vita: autostart `pad_frames` (as `pad_script`, but VM frames, like the host's `--press`) and `PAD_FRAMES` in
+  tools/vita_game_test.sh, so a menu path does not depend on the speed.
+
+Something that looked like a cost and was not: the game reads back its whole Z buffer every frame (640x224
+PSMZ24 at 0xA0000, through VIF1). On the Vita those read-backs take 0.4 ms a second in all. A version that
+served each read the previous one's data saved nothing and was dropped.
+
+Vita, TimeSplitters (menus, Arcade, Tomb level with bots; 200 s runs, gameplay from about 140 s):
+
+| Build | Menus vm fps | Gameplay vm fps (light view / heavy view) | Emulation thread |
+|---|---|---|---|
+| before (loading fix and interrupt fix only) | 30-58 | 13-15 / 8 | 86-95%, kernel 17-19% |
+| with idle_loop_skip | 30-58 | 16-17 / 8-8.4 | 86-94%, kernel 1% |
+
+The view decides: the game's bots move on their own, so a run lands in a light view (16-24k GS register writes a
+frame) or a heavy one (82k a frame, 1.3 MB of VIF1 data a frame).
+- Light views: the emulation thread is the limit (EE 34-40%, IOP 10%, VIF/GIF relay about 10%).
+- Heavy views: the VU1 thread is 88-94% busy, 65% of it in VU1 programs, all run by VuRec (0 blocks left to the
+  JIT, about 15 ARM instructions per VU pair). The EE profile is flat; the top block, a VU0 macro matrix loop at
+  0x2D5EA0, has 5.8%.
+
+RE4 616 and SH2 303 game frames (608 and 300 before), Namco 56.5/56.6 fps in menus (as before), all on the final build.

@@ -55,6 +55,7 @@
 #include "MpegHle.h"
 #include "ee/Vif.h"
 #include "iop/IopBios.h"
+#include "iop/Iop_Cdvdfsv.h"
 #include "vurec/VuRecVerify.h"
 #include "vurec/VuRecProgram.h"
 #include "eerec/EeRecVerify.h"
@@ -491,6 +492,9 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--no-texture-tile-reset")) CTextureCache::g_tileReset = false; //a texture wider than its buffer drops all its tiles at a write to any of its pages
 		else if(!std::strcmp(argv[i], "--no-poll-loop-flag")) CEeBasicBlock::g_pollLoopFlag = false; //polling loops with no counter are not idle unless --poll-loop-idle
 		else if(!std::strcmp(argv[i], "--idle-stretch") && (i + 1 < argc)) CPS2VM::g_idleStretch = std::max(1, std::atoi(argv[++i])); //idle EE and IOP slices up to N slices long, ending by the next event (8; 1: off)
+		else if(!std::strcmp(argv[i], "--disk-ready-us") && (i + 1 < argc)) Iop::CCdvdfsv::g_diskReadyUs = std::atoi(argv[++i]); //sceCdDiskReady(0) reply delay (1000; Play!: 16666)
+		else if(!std::strcmp(argv[i], "--no-idle-loop-skip")) Ee::CSubSystem::g_idleLoopSkip = false; //slices in the kernel's idle loop run it (idle_loop_skip=0)
+		else if(!std::strcmp(argv[i], "--no-slice-start-interrupts")) Ee::CSubSystem::g_sliceStartInterrupts = false; //an interrupt raised between slices waits for the next IO write, as in Play! (slice_start_interrupts=0)
 		else if(!std::strcmp(argv[i], "--no-poll-loop-calls")) CEeBasicBlock::g_pollLoopCalls = false; //polling loops calling constant-returning functions are not idle
 		else if(!std::strcmp(argv[i], "--vu1-async-no-p3sync")) CVpu::g_asyncPath3Sync = false; //PATH3 does not wait for queued VIF1 work
 		else if(!std::strcmp(argv[i], "--vu1-async-no-p3queue")) CVpu::g_asyncPath3Queue = false; //PATH3 waits for queued VIF1 work instead of queueing after it
@@ -785,6 +789,7 @@ int main(int argc, char** argv)
 		            debug.eeRa, debug.iopPc, debug.iopRa, debug.iopThread, debug.intcStat, debug.intcMask, debug.dmacStat,
 		            debug.vu1Start, debug.vu1Pc, debug.vu1RunMs);
 		std::printf("EE s6 %08X s7 %08X\n", debug.eeGpr[22], debug.eeGpr[23]);
+		std::printf("EE status %08X\n", session.GetVm()->m_ee->m_EE.m_State.nCOP0[CCOP_SCU::STATUS]);
 		{
 			// DMA and VIF1 state (hangs waiting on a transfer).
 			auto& ee = *session.GetVm()->m_ee;
@@ -913,6 +918,7 @@ int main(int argc, char** argv)
 #endif
 			std::printf("EE slices: %llu, %llu idle; polling loops compiled as idle: %u\n", (unsigned long long)CPS2VM::g_eeSlices, (unsigned long long)CPS2VM::g_eeIdleSlices, CEeBasicBlock::g_pollLoopBlocks);
 			std::printf("idle stretch: %llu stretched slices in place of %llu\n", (unsigned long long)CPS2VM::g_stretchedSlices, (unsigned long long)CPS2VM::g_stretchedSteps);
+			std::printf("idle loop slices that ran no code: %llu\n", (unsigned long long)Ee::CSubSystem::g_idleLoopSkips);
 			std::printf("VIF0/VIF1 i-bits %llu/%llu, interrupts %llu/%llu, STC writes %llu/%llu\n", (unsigned long long)CVif::g_intBits[0], (unsigned long long)CVif::g_intBits[1], (unsigned long long)CVif::g_intRaised[0],
 			            (unsigned long long)CVif::g_intRaised[1], (unsigned long long)CVif::g_stcWrites[0], (unsigned long long)CVif::g_stcWrites[1]);
 		if(CVpu::g_asyncVif1)

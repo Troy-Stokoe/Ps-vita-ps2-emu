@@ -82,6 +82,7 @@
 #include "GpuGlDevice.h"
 #include "ee/PS2OS.h"
 #include "iop/IopBios.h"
+#include "iop/Iop_Cdvdfsv.h"
 #include "Theme.h"
 #include "GSH_Hardware.h"
 #include "Gfx.h"
@@ -979,6 +980,9 @@ namespace
 		else if(key == "texture_tile_reset") CTextureCache::g_tileReset = value != 0; //a texture wider than its buffer drops only the tiles in written pages (on)
 		else if(key == "poll_loop_flag") CEeBasicBlock::g_pollLoopFlag = value != 0; //polling loops over several blocks with no counter (a flag wait) are idle (on)
 		else if(key == "idle_stretch") CPS2VM::g_idleStretch = std::max(1, static_cast<int>(value)); //slices while the EE and IOP are idle are up to N slices long, ending by the next event (8; 1: off)
+		else if(key == "disk_ready_us") Iop::CCdvdfsv::g_diskReadyUs = static_cast<uint32>(value); //microseconds before sceCdDiskReady(0) replies (1000; Play!: 16666)
+		else if(key == "idle_loop_skip") Ee::CSubSystem::g_idleLoopSkip = value != 0; //slices in the kernel's idle loop with nothing ready run no code (on)
+		else if(key == "slice_start_interrupts") Ee::CSubSystem::g_sliceStartInterrupts = value != 0; //an interrupt raised between slices is taken after the first block (on)
 		else if(key == "poll_loop_calls") CEeBasicBlock::g_pollLoopCalls = value != 0; //polling loops may call functions that only return a constant (on)
 		else if(key == "vu1_async_path3_sync") CVpu::g_asyncPath3Sync = value != 0; //PATH3 waits for queued VIF1 work (on)
 		else if(key == "vu1_async_path3_queue") CVpu::g_asyncPath3Queue = value != 0; //PATH3 data queued after VIF1 work instead of waiting for it (on)
@@ -1570,6 +1574,7 @@ namespace
 		uint32_t gsDiagAfterSeconds = 0;
 		struct PadScriptEntry { uint64_t start, end; uint32_t buttons; };
 		std::vector<PadScriptEntry> padScript; //autostart: times (us), buttons held for the game
+		bool padScriptFrames = false; //autostart pad_frames: padScript times are VM frames, not microseconds
 		uint32_t dumpTargetsAtSeconds = 0; //autostart: every render target to ux0:data/VitaPS2/frames/ at this second
 		uint32_t saveStateAtSeconds = 0; //autostart: save a state at this second, to retest a scene quickly
 		uint32_t eeHotAfterSeconds = 0; //autostart: EE hotspots (eehot.txt) sampled from this second on
@@ -1807,9 +1812,12 @@ namespace
 						saveStateAtSeconds = static_cast<uint32_t>(std::atoi(value.c_str()));
 						continue;
 					}
-					if(key == "pad_script")
+					if((key == "pad_script") || (key == "pad_frames"))
 					{
 						// seconds:button[:ms],...: held 400 ms (or ms) for the game. Buttons:
+						// (pad_frames: frame:button[:frames], VM frames, held 6 frames, as the host's --press)
+						bool frames = (key == "pad_frames");
+						if(frames) padScriptFrames = true;
 						// start select cross circle square triangle up down left right l1 r1 l2 r2,
 						// lup ldown lleft lright (left stick pushed fully), several joined with '+'.
 						size_t position = 0;
@@ -1822,11 +1830,11 @@ namespace
 							size_t colon = entry.find(':');
 							if(colon == std::string::npos) continue;
 							std::string name = entry.substr(colon + 1);
-							uint64_t holdUs = 400000;
+							uint64_t holdUs = frames ? 6 : 400000;
 							size_t colon2 = name.find(':');
 							if(colon2 != std::string::npos)
 							{
-								holdUs = static_cast<uint64_t>(std::atoi(name.c_str() + colon2 + 1)) * 1000ULL;
+								holdUs = static_cast<uint64_t>(std::atoi(name.c_str() + colon2 + 1)) * (frames ? 1 : 1000ULL);
 								name.resize(colon2);
 							}
 							uint32_t mask = 0;
@@ -1848,7 +1856,7 @@ namespace
 							}
 							if(mask != 0)
 							{
-								uint64_t startUs = static_cast<uint64_t>(std::atof(entry.c_str()) * 1000000.0);
+								uint64_t startUs = frames ? static_cast<uint64_t>(std::atoi(entry.c_str())) : static_cast<uint64_t>(std::atof(entry.c_str()) * 1000000.0);
 								padScript.push_back({startUs, startUs + holdUs, mask});
 							}
 						}
@@ -1944,7 +1952,7 @@ namespace
 		{
 			if(pad && !padScript.empty())
 			{
-				uint64_t elapsed = sceKernelGetProcessTimeWide() - runStart;
+				uint64_t elapsed = padScriptFrames ? static_cast<uint64_t>(session->GetVmFrameCount()) : (sceKernelGetProcessTimeWide() - runStart);
 				uint32_t injected = 0;
 				for(const auto& entry : padScript)
 				{

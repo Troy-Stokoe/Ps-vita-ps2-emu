@@ -21,6 +21,8 @@
 #   PAD="t:button,.." scripted buttons for the game (seconds:button); default:
 #                     START/CROSS alternately every 4 s from 15 s to 100 s, which
 #                     gets most games past logos, title screens and "new game"
+#   PAD_FRAMES="f:button[:len],.." buttons by VM frame instead (as the host's --press;
+#                     held 6 frames), so menu scripts do not depend on the speed
 #   HOT_AT=s          start of the EE/IOP hotspot sampling (default: half way)
 #   DUMP_EVERY=s      frame dump period (default 15)
 #
@@ -43,6 +45,8 @@ if [ -z "${PAD:-}" ]; then
 		PAD="$PAD${PAD:+,}$t:$b"
 	done
 fi
+PADARG="pad_script=$PAD"
+[ -n "${PAD_FRAMES:-}" ] && PADARG="pad_frames=$PAD_FRAMES"
 mkdir -p "$OUT"
 DATA=ux0:data/VitaPS2
 
@@ -75,10 +79,10 @@ fi
 BEFORE=$(vitalab crashes 2>/dev/null | wc -l)
 for ((i=1; i<=WARM; i++)); do
 	echo "warm-up $i/$WARM ($SECS s)"
-	run "$OUT/warmup$i" "$SECS" show_stats=0 "pad_script=$PAD" "$@"
+	run "$OUT/warmup$i" "$SECS" show_stats=0 "$PADARG" "$@"
 done
 echo "measured run ($SECS s)"
-run "$OUT" "$SECS" show_stats=0 "pad_script=$PAD" frame_dump_every=$DUMP_EVERY ee_hot_after=$HOT_AT dump_ee_ram=1 "$@"
+run "$OUT" "$SECS" show_stats=0 "$PADARG" frame_dump_every=$DUMP_EVERY ee_hot_after=$HOT_AT dump_ee_ram=1 "$@"
 AFTER=$(vitalab crashes 2>/dev/null | wc -l)
 if [ "$AFTER" -gt "$BEFORE" ]; then
 	vitalab crashes 2>/dev/null | tail -n $((AFTER - BEFORE)) > "$OUT/crashes_new.txt"

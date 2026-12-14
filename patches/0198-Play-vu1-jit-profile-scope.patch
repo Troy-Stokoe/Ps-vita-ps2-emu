@@ -1,0 +1,11 @@
+diff --git a/Source/ee/Vpu.cpp b/Source/ee/Vpu.cpp
+--- a/Source/ee/Vpu.cpp
++++ b/Source/ee/Vpu.cpp
+@@ -1847,6 +1847,7 @@
+ 		//goes on in WorkerProc, between queued VIF1 data (vu1_async_while_running)
+ 		for(uint32 i = 0; (m_vuState == VU_STATE_RUNNING) && !m_stopWorker && (!g_asyncWhileRunning || (i < 100)); i++)
+ 		{
++			EmuProfile::CScope jitScope(EmuProfile::SECTION_VU1_JIT); //(the worker's profile: programs apart from VIF commands)
+ 			ExecuteInternal(5000);
+ 		}
+ 		if(m_vuState == VU_STATE_RUNNING) m_workPending.store(true, std::memory_order_release);

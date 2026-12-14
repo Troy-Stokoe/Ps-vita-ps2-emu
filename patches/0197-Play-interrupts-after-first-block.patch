@@ -1,0 +1,47 @@
+diff --git a/Source/ee/Ee_SubSystem.cpp b/Source/ee/Ee_SubSystem.cpp
+--- a/Source/ee/Ee_SubSystem.cpp
++++ b/Source/ee/Ee_SubSystem.cpp
+@@ -299,6 +299,21 @@
+ 	m_idleRepeat = false;
+ 	//relay_thread: this thread holds the GS front end lock except while EE code runs
+ 	if(GsFrontLock::g_enabled && !GsFrontLock::HeldHere()) GsFrontLock::Lock();
++	//An interrupt raised between slices (vblank end, timers) is taken after the slice's first block, as
++	//other emulators test for interrupts at block ends. Otherwise it waits for the next IO write and lands
++	//just after it: right after a DMA kick, between two halves of a GIF packet (TimeSplitters lost its
++	//PATH3 sync that way and hung). Not before the first block: a loop polling INTC_STAT for the line must
++	//see it set before the kernel acknowledges it (Namco Museum's vsync wait hung). In the kernel's idle
++	//loop it is taken at once (nothing there polls; the loop's own kernel call would put it off).
++	bool interruptAfterBlock = false;
++	if(g_sliceStartInterrupts && !m_EE.m_State.nHasException && !m_EE.m_State.callMsEnabled &&
++	   (m_intc.IsInterruptPending() || m_dmac.IsInterruptPending()))
++	{
++		if(m_os->IdleLoopWaiting(false))
++			CheckPendingInterrupts();
++		else
++			interruptAfterBlock = true;
++	}
+ 	if(g_idleLoopSkip && !m_EE.m_State.nHasException && !m_EE.m_State.callMsEnabled && m_os->IdleLoopWaiting())
+ 	{
+ 		g_idleLoopSkips++;
+@@ -317,7 +332,9 @@
+ 	else if(!m_EE.m_State.nHasException)
+ 	{
+ 		GsFrontLock::CRelease frontRelease;
+-		executed = (quota - m_EE.m_executor->Execute(quota));
++		int first = interruptAfterBlock ? 1 : quota;
++		executed = (first - m_EE.m_executor->Execute(first));
++		if(interruptAfterBlock && !m_EE.m_State.nHasException) m_EE.m_State.nHasException = MIPS_EXCEPTION_CHECKPENDINGINT;
+ 	}
+ 	//Kernel calls and interrupt checks: handled, then the rest of the quota runs here
+ 	//(g_stayInSlice) instead of a return to the VM loop and its tick bookkeeping.
+diff --git a/Source/ee/Ee_SubSystem.h b/Source/ee/Ee_SubSystem.h
+--- a/Source/ee/Ee_SubSystem.h
++++ b/Source/ee/Ee_SubSystem.h
+@@ -40,6 +40,7 @@
+ 		//idle_loop_skip: a slice that starts in the kernel's idle loop with no thread ready and no interrupt pending runs
+ 		//no code (the loop only calls the scheduler, which would pick the idle thread again; any thread made ready
+ 		//comes with an interrupt, whose exit reschedules). TimeSplitters: 10k of those calls a second on the Vita.
++		static inline bool g_sliceStartInterrupts = true; //an interrupt pending at a slice start is taken after its first block (slice_start_interrupts)
+ 		static inline bool g_idleLoopSkip = true;
+ 		static inline uint64 g_idleLoopSkips = 0;
+ 		//EE cycles charged for each real PS2 kernel call (0: none, as upstream; a real call takes

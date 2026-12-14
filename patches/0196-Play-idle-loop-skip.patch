@@ -1,0 +1,58 @@
+diff --git a/Source/ee/Ee_SubSystem.cpp b/Source/ee/Ee_SubSystem.cpp
+--- a/Source/ee/Ee_SubSystem.cpp
++++ b/Source/ee/Ee_SubSystem.cpp
+@@ -299,6 +299,11 @@
+ 	m_idleRepeat = false;
+ 	//relay_thread: this thread holds the GS front end lock except while EE code runs
+ 	if(GsFrontLock::g_enabled && !GsFrontLock::HeldHere()) GsFrontLock::Lock();
++	if(g_idleLoopSkip && !m_EE.m_State.nHasException && !m_EE.m_State.callMsEnabled && m_os->IdleLoopWaiting())
++	{
++		g_idleLoopSkips++;
++		return 0;
++	}
+ 	int executed = 0;
+ 	if(m_EE.m_State.callMsEnabled)
+ 	{
+diff --git a/Source/ee/Ee_SubSystem.h b/Source/ee/Ee_SubSystem.h
+--- a/Source/ee/Ee_SubSystem.h
++++ b/Source/ee/Ee_SubSystem.h
+@@ -37,6 +37,11 @@
+ 		//ExecuteCpu handles kernel calls and interrupt checks and goes on with its quota
+ 		//instead of returning after each one (on by default)
+ 		static inline bool g_stayInSlice = true;
++		//idle_loop_skip: a slice that starts in the kernel's idle loop with no thread ready and no interrupt pending runs
++		//no code (the loop only calls the scheduler, which would pick the idle thread again; any thread made ready
++		//comes with an interrupt, whose exit reschedules). TimeSplitters: 10k of those calls a second on the Vita.
++		static inline bool g_idleLoopSkip = true;
++		static inline uint64 g_idleLoopSkips = 0;
+ 		//EE cycles charged for each real PS2 kernel call (0: none, as upstream; a real call takes
+ 		//more: exception entry, dispatch, ERET, and a thread switch saves 128-bit registers)
+ 		static inline int g_syscallCycles = 200;
+diff --git a/Source/ee/PS2OS.cpp b/Source/ee/PS2OS.cpp
+--- a/Source/ee/PS2OS.cpp
++++ b/Source/ee/PS2OS.cpp
+@@ -298,6 +298,12 @@
+ 	return m_ee.CanGenerateInterrupt() && (m_currentThreadId == m_idleThreadId);
+ }
+ 
++bool CPS2OS::IdleLoopWaiting(bool scheduleEmpty) const
++{
++	uint32 pc = m_ee.m_State.nPC;
++	return (pc >= BIOS_ADDRESS_IDLETHREADPROC) && (pc < BIOS_ADDRESS_IDLETHREADPROC + 0x10) && IsInIdleThread() && (!scheduleEmpty || m_threadSchedule.IsEmpty());
++}
++
+ void CPS2OS::BootFromFile(const fs::path& execPath)
+ {
+ 	auto stream = [&]() -> std::unique_ptr<Framework::CStream> {
+diff --git a/Source/ee/PS2OS.h b/Source/ee/PS2OS.h
+--- a/Source/ee/PS2OS.h
++++ b/Source/ee/PS2OS.h
+@@ -34,6 +34,8 @@
+ 
+ 	bool IsIdle() const;
+ 	bool IsInIdleThread() const; //IsIdle without the idle evaluator: no thread can run
++	//The idle thread is current, at its loop, and no thread is ready: its next reschedule call would change nothing
++	bool IdleLoopWaiting(bool scheduleEmpty = true) const;
+ 
+ 	void BootFromFile(const fs::path&);
+ 	void BootFromVirtualPath(const char*, const ArgumentList&);
