@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -28,6 +29,7 @@
 #include "VuRecSched.h"
 #include "VuRecRegion.h"
 #include "VuRecFlags.h"
+#include "VuRecSpec.h"
 
 using namespace VuRec;
 
@@ -687,10 +689,295 @@ namespace
 		}
 	}
 
+	//VUGPU_PROBE=<hex address>: at each dispatch of the block at that address, the VU state words that
+	//changed since the previous dispatch (when it came within a few blocks: the next loop iteration),
+	//with how (constant delta or not), and the blocks run in between (the paths)
+	struct PROBE
+	{
+		uint32_t address = ~0U;
+		bool init = false;
+		bool havePrevious = false;
+		uint64_t previousExecution = 0;
+		MIPSSTATE previous;
+		std::vector<uint32_t> path;
+		std::map<std::vector<uint32_t>, uint64_t> paths;
+		struct WORD
+		{
+			uint64_t changed = 0, sameDelta = 0;
+			uint32_t delta = 0;
+		};
+		std::vector<WORD> words;
+		uint64_t pairs = 0, entries = 0;
+	} g_probe;
+
+	std::string ProbeFieldName(size_t offset)
+	{
+		std::ostringstream o;
+#define PF(f, size) if((offset >= offsetof(MIPSSTATE, f)) && (offset < offsetof(MIPSSTATE, f) + (size))) { o << #f << "+" << (offset - offsetof(MIPSSTATE, f)); return o.str(); }
+		PF(nPC, 16) PF(nCOP2, sizeof(uint128) * 33) PF(nCOP2A, 16) PF(nCOP2VF_PreUp, 16) PF(nCOP2VF_UpRes, 16) PF(nCOP2Q, 36) PF(nCOP2VI, 64)
+		PF(pipeQ, 8) PF(pipeP, 8) PF(pipeMac, sizeof(FLAG_PIPELINE)) PF(pipeSticky, sizeof(FLAG_PIPELINE)) PF(pipeClip, sizeof(FLAG_PIPELINE))
+		PF(pipeFmacWrite, 48) PF(pipeTime, 4) PF(savedIntReg, 8) PF(savedNextBlockIntRegIdx, 12) PF(xgkickAddress, 4)
+#undef PF
+		o << "@" << offset;
+		return o.str();
+	}
+
+	void Probe(CMIPS& context, CBasicBlock* block)
+	{
+		if(!g_probe.init)
+		{
+			g_probe.init = true;
+			if(const char* p = std::getenv("VUGPU_PROBE")) g_probe.address = std::strtoul(p, nullptr, 16);
+			g_probe.words.resize(offsetof(MIPSSTATE, tlbEntries) / 4);
+		}
+		if(g_probe.address == ~0U) return;
+		uint32_t begin = block->GetBeginAddress();
+		if(begin != g_probe.address)
+		{
+			if(g_probe.havePrevious && (g_probe.path.size() < 16)) g_probe.path.push_back(begin);
+			return;
+		}
+		bool consecutive = g_probe.havePrevious && (g_verify.executions - g_probe.previousExecution <= 16);
+		if(consecutive)
+		{
+			g_probe.pairs++;
+			g_probe.paths[g_probe.path]++;
+			auto a = reinterpret_cast<const uint32_t*>(&g_probe.previous);
+			auto b = reinterpret_cast<const uint32_t*>(&context.m_State);
+			for(size_t n = 0; n < g_probe.words.size(); n++)
+			{
+				if(a[n] == b[n]) continue;
+				auto& w = g_probe.words[n];
+				uint32_t delta = b[n] - a[n];
+				if(w.changed == 0) w.delta = delta;
+				w.changed++;
+				if(delta == w.delta) w.sameDelta++;
+			}
+		}
+		else
+			g_probe.entries++;
+		g_probe.previous = context.m_State;
+		g_probe.previousExecution = g_verify.executions;
+		g_probe.havePrevious = true;
+		g_probe.path.clear();
+	}
+
+	std::string ProbeSummary()
+	{
+		std::ostringstream out;
+		if(g_probe.address == ~0U) return {};
+		out << "probe " << std::hex << g_probe.address << std::dec << ": " << g_probe.entries << " entries, " << g_probe.pairs << " consecutive pairs\n";
+		for(size_t n = 0; n < g_probe.words.size(); n++)
+		{
+			const auto& w = g_probe.words[n];
+			if(!w.changed) continue;
+			out << "  " << ProbeFieldName(n * 4) << ": changed " << w.changed << ", same delta " << w.sameDelta << " (delta " << std::hex << w.delta << std::dec << ")\n";
+		}
+		for(const auto& [path, n] : g_probe.paths)
+		{
+			out << "  path " << n << ":";
+			for(uint32_t a : path) out << " " << std::hex << a << std::dec;
+			out << "\n";
+		}
+		return out.str();
+	}
+
+	//VUREC_SPEC=<hex start>[,...]: specialized functions (VuRecSpec) run from those block starts and
+	//checked against the JIT running the same blocks from the same state (PC self-check)
+	struct SPEC_CHECK
+	{
+		bool init = false;
+		std::set<uint32_t> starts;
+		std::unique_ptr<CSpecializer> spec;
+		uint64_t checks = 0, runs = 0, blocks = 0, mismatchChecks = 0, memoryMismatches = 0, specInsts = 0, rawInsts = 0;
+		bool opt = false; //VUREC_SPEC_OPT: VuRec's optimizer run on each function
+		std::map<const CFunction*, CFunction> optimized;
+		std::map<const CFunction*, ARM_INFO> armInfo;
+		uint64_t specArm = 0, rawArm = 0, armFailed = 0, armCodeBytes = 0;
+		std::map<std::string, uint64_t> fields;
+		std::string firstMismatch;
+		bool jit = false; //VUREC_SPEC_JIT: checked against the JIT (flag-skip hints differ) in place of the raw IR
+	} g_specCheck;
+
+	bool SpecCheck(CMIPS& context, CBasicBlock* block)
+	{
+		auto& s = g_specCheck;
+		if(!s.init)
+		{
+			s.init = true;
+			if(const char* list = std::getenv("VUREC_SPEC"))
+			{
+				std::string text = list;
+				size_t pos = 0;
+				while(pos < text.size())
+				{
+					size_t comma = text.find(',', pos);
+					if(comma == std::string::npos) comma = text.size();
+					s.starts.insert(std::strtoul(text.substr(pos, comma - pos).c_str(), nullptr, 16) & 0x3FFF);
+					pos = comma + 1;
+				}
+			}
+			s.spec = std::make_unique<CSpecializer>([](uint32_t pc) -> const CFunction* {
+				auto found = g_verify.byAddress.find(pc & 0x3FFF);
+				return ((found != g_verify.byAddress.end()) && found->second->ok) ? &found->second->raw : nullptr;
+			});
+			s.spec->dumpNext = std::getenv("VUREC_SPEC_DUMP") != nullptr;
+			s.jit = std::getenv("VUREC_SPEC_JIT") != nullptr;
+			s.opt = std::getenv("VUREC_SPEC_OPT") != nullptr;
+		}
+		if(s.starts.empty() || !s.starts.count(block->GetBeginAddress() & 0x3FFF)) return false;
+		if((context.m_State.nPC & 0x3FFF) != (block->GetBeginAddress() & 0x3FFF)) return false;
+		auto memory = reinterpret_cast<uint8_t*>(context.m_vuMem);
+		MIPSSTATE s0 = context.m_State;
+		std::vector<uint8_t> mem0(memory, memory + g_verify.memSize);
+		auto executed = [](const CFunction& f, CMIPS& ctx, uint64_t& total) {
+			std::vector<uint64_t> counts(f.blocks.size(), 0);
+			bool result = Interpret(f, ctx, &counts);
+			for(size_t b = 0; b < counts.size(); b++) total += counts[b] * f.blocks[b].insts.size();
+			return result;
+		};
+		uint64_t specInsts = 0, rawInsts = 0;
+		uint32_t runs = s.spec->Run(context, 64, [&](SPEC_FUNCTION& fn, CMIPS& ctx) {
+			if(!s.opt) return executed(fn.Ir(), ctx, specInsts);
+			auto& optimized = s.optimized[&fn.Ir()];
+			auto& info = s.armInfo[&fn.Ir()];
+			if(optimized.blocks.empty())
+			{
+				optimized = fn.Ir();
+				OPT_STATS stats;
+				Optimize(optimized, stats);
+				if(g_scheduleMaxLive)
+				{
+					SCHED_STATS sched;
+					Schedule(optimized, sched, g_scheduleMaxLive);
+				}
+				std::vector<uint8_t> code;
+				std::string error;
+				if(!CompileArm(optimized, code, error, &info, nullptr))
+				{
+					s.armFailed++;
+					info = ARM_INFO();
+				}
+				else
+					s.armCodeBytes += code.size();
+			}
+			std::vector<uint64_t> counts(optimized.blocks.size(), 0);
+			bool result = Interpret(optimized, ctx, &counts);
+			for(size_t b = 0; b < counts.size(); b++)
+			{
+				specInsts += counts[b] * optimized.blocks[b].insts.size();
+				if(b < info.blockInstructions.size()) s.specArm += counts[b] * info.blockInstructions[b];
+			}
+			return result;
+		});
+		if(!runs) return false;
+		uint64_t blocks = s.spec->lastBlocks;
+		MIPSSTATE s1 = context.m_State;
+		std::vector<uint8_t> mem1(memory, memory + g_verify.memSize);
+		context.m_State = s0;
+		std::memcpy(memory, mem0.data(), mem0.size());
+		bool replayed = true;
+		for(uint64_t n = 0; n < blocks; n++)
+		{
+			auto found = g_verify.byAddress.find(context.m_State.nPC & 0x3FFF);
+			if(found == g_verify.byAddress.end() || !found->second->ok || (s.jit && !found->second->block))
+			{
+				replayed = false;
+				break;
+			}
+			if(s.jit)
+				found->second->block->Execute();
+			else
+				executed(found->second->raw, context, rawInsts);
+		}
+		s.checks++;
+		s.runs += runs;
+		s.blocks += blocks;
+		if(!s.jit)
+		{
+			s.specInsts += specInsts;
+			s.rawInsts += rawInsts;
+		}
+		bool bad = !replayed;
+		if(!replayed) s.fields["(replay: block not known)"]++;
+		auto a = reinterpret_cast<const uint32_t*>(&s1);
+		auto b = reinterpret_cast<const uint32_t*>(&context.m_State);
+		std::ostringstream first;
+		for(size_t w = 0; w < offsetof(MIPSSTATE, tlbEntries) / 4; w++)
+		{
+			if(a[w] == b[w]) continue;
+			std::string name = ProbeFieldName(w * 4);
+			s.fields[name]++;
+			bool sticky = s.jit && (w * 4 >= offsetof(MIPSSTATE, pipeSticky)) && (w * 4 < offsetof(MIPSSTATE, pipeSticky) + sizeof(FLAG_PIPELINE));
+			if(!sticky) bad = true;
+			char line[160];
+			std::snprintf(line, sizeof(line), "  %s spec %08X jit %08X (before %08X)\n", name.c_str(), a[w], b[w], reinterpret_cast<const uint32_t*>(&s0)[w]);
+			first << line;
+		}
+		for(size_t n = 0; n < mem1.size(); n++)
+			if(mem1[n] != memory[n])
+			{
+				s.memoryMismatches++;
+				bad = true;
+				char line[96];
+				std::snprintf(line, sizeof(line), "  memory %04X spec %02X jit %02X\n", static_cast<unsigned>(n), mem1[n], memory[n]);
+				first << line;
+				break;
+			}
+		//The ARM the JIT path runs for the same blocks (VuRec's per-block code, regions not counted)
+		if(s.opt && !s.jit && replayed)
+		{
+			MIPSSTATE s2 = context.m_State;
+			std::vector<uint8_t> mem2(memory, memory + g_verify.memSize);
+			context.m_State = s0;
+			std::memcpy(memory, mem0.data(), mem0.size());
+			for(uint64_t n = 0; n < blocks; n++)
+			{
+				auto found = g_verify.byAddress.find(context.m_State.nPC & 0x3FFF);
+				if(found == g_verify.byAddress.end()) break;
+				ENTRY& e = *found->second;
+				std::vector<uint64_t> counts(e.function.blocks.size(), 0);
+				Interpret(e.function, context, &counts);
+				for(size_t b = 0; b < counts.size() && b < e.armInfo.blockInstructions.size(); b++) s.rawArm += counts[b] * e.armInfo.blockInstructions[b];
+			}
+			context.m_State = s2;
+			std::memcpy(memory, mem2.data(), mem2.size());
+		}
+		if(bad)
+		{
+			s.mismatchChecks++;
+			if(s.firstMismatch.empty())
+			{
+				std::ostringstream head;
+				head << "first spec mismatch at " << std::hex << (s0.nPC & 0x3FFF) << std::dec << ", " << runs << " runs, " << blocks << " blocks:\n";
+				s.firstMismatch = head.str() + first.str();
+			}
+		}
+		g_verify.previous = nullptr;
+		return true;
+	}
+
+	std::string SpecCheckSummary()
+	{
+		auto& s = g_specCheck;
+		if(!s.spec || s.starts.empty()) return {};
+		std::ostringstream out;
+		out << s.spec->Summary();
+		out << "  spec check: " << s.checks << " checks, " << s.runs << " runs, " << s.blocks << " VU blocks, " << s.mismatchChecks
+		    << " with mismatches (" << s.memoryMismatches << " in memory)" << (s.jit ? " against the JIT; sticky ring differences are not counted" : " against the raw IR") << "\n";
+		if(s.blocks && s.opt && !s.jit) out << "  ARM run per VU block (PC estimate): spec " << double(s.specArm) / s.blocks << ", JIT blocks " << double(s.rawArm) / s.blocks << "; spec code " << s.armCodeBytes / 1024 << " KB, " << s.armFailed << " not compiled\n";
+		if(s.blocks && !s.jit) out << "  IR run per VU block: spec " << double(s.specInsts) / s.blocks << (s.opt ? " (optimized)" : "") << ", raw " << double(s.rawInsts) / s.blocks << "\n";
+		for(const auto& [name, n] : s.fields) out << "    " << name << ": " << n << "\n";
+		out << s.firstMismatch;
+		return out.str();
+	}
+
 	bool Hook(CMIPS& context, CBasicBlock* block)
 	{
 		if(&context != g_verify.context) return false;
 		g_verify.executions++;
+		Probe(context, block);
+		if(SpecCheck(context, block)) return true;
 		auto& entry = EntryFor(block);
 		entry.stale = false; //dispatched: current at its address
 		if(entry.recheck)
@@ -990,6 +1277,8 @@ std::string VuRec::VerifySummary()
 {
 	std::ostringstream out;
 	static const char* modes[] = {"verify (interpreter)", "verify (arm)", "run (arm)", "bench (arm)"};
+	out << ProbeSummary();
+	out << SpecCheckSummary();
 	out << "vurec " << modes[static_cast<int>(g_verify.mode)] << ": " << g_verify.executions << " VU1 block executions, " << g_verify.verified
 	    << " verified, " << g_verify.ran << " ran, " << g_verify.notConverted << " not converted; " << g_verify.mismatches << " mismatches in "
 	    << g_verify.mismatchBlocks << " blocks\n";

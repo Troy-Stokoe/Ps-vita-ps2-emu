@@ -175,6 +175,7 @@ add_library(vitaps2_common STATIC
 	src/common/vurec/VuRecFlags.cpp
 	src/common/vurec/VuRecSched.h
 	src/common/vurec/VuRecSched.cpp
+	src/common/vurec/VuRecSpec.cpp
 	src/common/vurec/VuRecOpt.h
 	src/common/vurec/VuRecOpt.cpp
 	# EeRec: the EE recompiler on VuRec's pipeline (docs/EE_RECOMPILER.md)
