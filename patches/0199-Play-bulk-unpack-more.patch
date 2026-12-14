@@ -1,0 +1,70 @@
+diff --git a/Source/ee/Vif.h b/Source/ee/Vif.h
+--- a/Source/ee/Vif.h
++++ b/Source/ee/Vif.h
+@@ -429,6 +429,7 @@
+ public:
+ 	//V4-32/V4-16 unpacks without a mask read runs of values from the source (on; bulk_unpack)
+ 	static inline bool g_bulkUnpack = true;
++	static inline bool g_bulkUnpackMore = true; //V3-32 and V4-8 in runs too (bulk_unpack_more)
+ 	static inline bool g_bulkUnpackNeon = true; //the NEON widening in it (bulk_unpack_neon; off: plain C)
+ 	static inline uint64 g_bulkValues = 0; //values unpacked by runs (diagnostics, not atomic)
+ 	//Diagnostics (host --unpack-stats): values asked for by UNPACK commands, by data type, mask, and
+@@ -724,15 +725,17 @@
+ 				uint32 tick = m_writeTick;
+ 				while(currentNum != 0)
+ 				{
+-					//V4-32 and V4-16 without a mask (RE4: ~650,000 values per game frame): runs of
+-					//values straight from the source once the stream's buffer is used up
+-					if constexpr(!useMask && ((dataType == 0x0C) || (dataType == 0x0D)))
++					//V4-32, V4-16, V3-32 and V4-8 without a mask (RE4: ~650,000 V4 values per game frame;
++					//TimeSplitters: V3-32 and V4-8 vertices): runs of values straight from the source once
++					//the stream's buffer is used up (bulk_unpack_more: V3-32 and V4-8 too)
++					if constexpr(!useMask && ((dataType == 0x0C) || (dataType == 0x0D) || (dataType == 0x08) || (dataType == 0x0E)))
+ 					{
+-						constexpr uint32 valueSize = (dataType == 0x0C) ? 16 : 8;
+-						uint32 direct = g_bulkUnpack ? stream.GetDirectBytes() : 0;
++						constexpr uint32 valueSize = (dataType == 0x0C) ? 16 : (dataType == 0x08) ? 12 : (dataType == 0x0D) ? 8 : 4;
++						constexpr bool more = (dataType == 0x08) || (dataType == 0x0E);
++						uint32 direct = (g_bulkUnpack && (!more || g_bulkUnpackMore)) ? stream.GetDirectBytes() : 0;
+ 						uint32 count = std::min<uint32>(currentNum, direct / valueSize);
+ 						//A partly read last qword must lie inside the transfer (ConsumeDirect)
+-						if((count != 0) && ((count * valueSize) & 0x0F) && (direct < ((count * valueSize + 0x0F) & ~0x0FU))) count--;
++						while((count != 0) && ((count * valueSize) & 0x0F) && (direct < ((count * valueSize + 0x0F) & ~0x0FU))) count--;
+ 						if(count != 0)
+ 						{
+ 							const uint8* source = stream.GetDirectReadPointer();
+@@ -750,6 +753,34 @@
+ 								{
+ 									memcpy(dst, source, 16);
+ 								}
++								else if constexpr(dataType == 0x08)
++								{
++									//The fourth lane 0, as Unpack_V32<3> leaves it
++									memcpy(dst, source, 12);
++									dst->nV[3] = 0;
++								}
++								else if constexpr(dataType == 0x0E)
++								{
++									uint32 packed;
++									memcpy(&packed, source, 4);
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++									if(g_bulkUnpackNeon)
++									{
++										uint8x8_t bytes = vreinterpret_u8_u32(vdup_n_u32(packed));
++										uint32x4_t wide = usn ? vmovl_u16(vget_low_u16(vmovl_u8(bytes)))
++										                      : vreinterpretq_u32_s32(vmovl_s16(vget_low_s16(vmovl_s8(vreinterpret_s8_u8(bytes)))));
++										vst1q_u32(reinterpret_cast<uint32_t*>(dst), wide);
++									}
++									else
++#endif
++									{
++										for(unsigned int i = 0; i < 4; i++)
++										{
++											uint8 value = static_cast<uint8>(packed >> (i * 8));
++											dst->nV[i] = usn ? static_cast<uint32>(value) : static_cast<uint32>(static_cast<int32>(static_cast<int8>(value)));
++										}
++									}
++								}
+ 								else
+ 								{
+ #if defined(__ARM_NEON) || defined(__ARM_NEON__)

@@ -104,6 +104,7 @@
 #include "eerec/EeRecRun.h"
 #include "vurec/VuRecOpt.h"
 #include "vurec/VuRecProgram.h"
+#include "vurec/VuRecArm.h"
 #include "ee/Vpu.h"
 
 // Memory layout: the newlib heap holds the emulated PS2 (EE/IOP RAM, VU, GS
@@ -933,6 +934,7 @@ namespace
 		else if(key == "gif_fast_packed") CGIF::g_fastPacked = value != 0; //GIF PACKED data by the loop with its state in registers (on)
 		else if(key == "bulk_unpack") CVif::g_bulkUnpack = value != 0; //V4-32/V4-16 unpacks in runs from the source (on)
 		else if(key == "bulk_unpack_neon") CVif::g_bulkUnpackNeon = value != 0;
+		else if(key == "bulk_unpack_more") CVif::g_bulkUnpackMore = value != 0; //V3-32 and V4-8 unpacks in runs from the source too (on)
 		else if(key == "gs_merged_submit") CGSHandler::g_mergedSubmit = value != 0; //RE4 world batch and the register writes before it as one GS call (on)
 		else if(key == "gs_fast_registers") CGSH_Primitives::g_fastRegisters = value != 0; //GS thread: per-vertex registers by a direct loop (on)
 		else if(key == "fine_timers") CGSH_Hardware::g_fineTimers = value != 0; //per primitive/batch timers in perf.csv (off: they cost a clock read each)
@@ -945,6 +947,11 @@ namespace
 		else if(key == "vu1_async") CVpu::g_asyncVif1 = value != 0;                //VIF1 work on the VU1 thread (needs threaded_vu1)
 		else if(key == "texture_page_hash_cache") CTextureCache::g_pageHashCache = value != 0; //texture hashes from per-page hashes kept until the page is written (on since 28 Nov: SH2 texHash 40 to 26 ms)
 		else if(key == "vurec_sched") VuRec::g_scheduleMaxLive = static_cast<uint32_t>(value); //VuRec scheduler: vector pressure limit (10; 0 off)
+		else if(key == "vurec_sched_gpr") VuRec::g_scheduleMaxLiveScalars = static_cast<uint32_t>(value); //VuRec scheduler: core register pressure limit (6; 0 off)
+		else if(key == "vurec_pin") VuRec::g_pinPointer = value != 0; //VuRec: the VU memory pointer kept in r10 (on)
+		else if(key == "vurec_spill_next") VuRec::g_spillNextUse = value != 0; //VuRec: full registers spill the value with the farthest next use (on)
+		else if(key == "vurec_phi_hints") VuRec::g_phiHints = value != 0; //VuRec: phis and their arguments in one register where possible (on)
+		else if(key == "vurec_promote_straight") VuRec::g_vu1PromoteStraight = value != 0; //VuRec: fields as SSA values in VU1 blocks without a loop too
 		else if(key == "vurec_chain") VuRec::g_chaining = value != 0; //VuRec run mode: blocks chained (on)
 		else if(key == "vurec_regions") VuRec::g_regions = value != 0; //VuRec: loops of blocks as one function (on)
 		else if(key == "vurec_mac_liveness") VuRec::g_macLiveness = value != 0; //VuRec: MAC flag updates nothing reads skipped (on)

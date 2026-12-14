@@ -7,6 +7,13 @@
 
 namespace VuRec
 {
+	//VU memory pointer kept in r10 in functions that use it 4 times or more (vurec_pin; host VUREC_PIN=0 off)
+	extern bool g_pinPointer;
+	//Full registers: the value with the farthest next use per use goes to memory (vurec_spill_next; host VUREC_SPILL_NEXT=0 off; off: the interval that ends last)
+	extern bool g_spillNextUse;
+	//Phis and their arguments given the same register where possible (vurec_phi_hints; host VUREC_PHI_HINTS=0 off)
+	extern bool g_phiHints;
+
 	//A pointer in the code (EeRec's persistent cache stores code relocated against the executable)
 	struct ARM_RELOC
 	{

@@ -1129,3 +1129,36 @@ frame) or a heavy one (82k a frame, 1.3 MB of VIF1 data a frame).
   0x2D5EA0, has 5.8%.
 
 RE4 616 and SH2 303 game frames (608 and 300 before), Namco 56.5/56.6 fps in menus (as before), all on the final build.
+
+## 14 Dec 2026: VU1 worker in TimeSplitters' heavy views (VuRec codegen, patch 0199)
+
+In heavy views the VU1 worker is 88-94% busy. Its time (v8a): VU1 programs (`VU1jit`) 53.5%, VIF unpack 12.5%,
+VIF commands 10.1%, dispatch outside the JIT (`VU1`) 9.8%, kicks 4.7%, idle 9.4%. The comparable measure across
+runs is microseconds of a section per GS register write (the bots move on their own, so views differ run to run).
+
+- **Bulk unpack of V3-32 and V4-8 (`bulk_unpack_more`, on; host `--no-bulk-unpack-more`; patch 0199).**
+  TimeSplitters unpacks V3-32, V4-32 and V4-8 without a mask, CL = WL (119M values in a 4,200-frame PC run). Only
+  V4-32 and V4-16 went the bulk way (values straight from the source once the stream's buffer is used up).
+  V3-32 (12 bytes, the fourth lane 0) and V4-8 (NEON widening) do so now. PC check: a temporary self-check
+  decoded each of 1.6M bulk runs again the per-value way; values and stream state (buffer, position, bytes left)
+  matched in all. Vita: VIF unpack 0.162-0.165 us per GS write against 0.213-0.226 off (-25%, about 3% of the
+  worker).
+- **VuRec ARM codegen.** The VU1 pointer field is pinned in r10 (`vurec_pin`). Spills choose the value used
+  furthest ahead (`vurec_spill_next`). Phi values share their arguments' registers where free (`vurec_phi_hints`).
+  The scheduler limits live scalars (`vurec_sched_gpr`, 6). Pointer fields are reloaded after calls rather than
+  kept, CSE no longer drops them at calls, and 2^k-1 And masks use ubfx. PC estimate: 40.0 to 39.2 ARM
+  instructions per VU pair. Vita ARM lockstep (`vurec=2 vurec_lockstep=1`): 835,584 block runs, 0 mismatches.
+  Vita A/B: neutral within noise (VU1jit 0.79-0.84 us per GS write on, 0.88-0.98 off, but views differ). Kept, as
+  the switches cost nothing.
+  - Two bugs found on the way: the VUREC_DUMP_BLOCK dump had been put between an `if` and its `else`, so no ARM
+    function was made (crash at the first block on the Vita, in GetCode with a null object). StoreRefMasked kept
+    its lanes in r0, which can be the base of the address when the pointer is reloaded; they go through r2 now.
+- Tried and dropped: a ceiling on MAC flag updates (no change, 0.78-0.79 us per GS write); field promotion of
+  straight-line code (`vurec_promote_straight`, off: 40.5 instructions per pair against 39.3); the vurec=3 bench
+  mode as a measure (the same block from 0.46 to 0.81 us between runs).
+
+Where TimeSplitters stands (gameplay, from 150 s): light views 16.7-20 vm fps (16-23k GS writes a frame; the
+emulation thread is the limit), heavy views 7.8-8.5 (88k a frame; the
+VU1 worker). Heavy views need about 3.5 times less VU1 worker time for 30 fps. Code tuning gives a few percent
+at a time. The step left is structural: VU1 programs that run as native code for a whole draw list (the approved
+high-level VU1 graphics), or VU1 work spread over two cores.

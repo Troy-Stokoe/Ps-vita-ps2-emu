@@ -1702,7 +1702,7 @@ namespace
 				for(ValueId id : m_f.blocks[b].insts)
 				{
 					const auto& inst = m_f.insts[id];
-					if(inst.op == Op::Call) anyContextWrite = true; //memory handlers never change pointer fields (RAM base, page table)
+					if(inst.op == Op::Call) continue; //memory handlers never change pointer fields (RAM base, page table, VU memory)
 					else if(inst.op == Op::StoreField)
 						written.push_back({inst.offset, inst.offset + ((inst.type == Type::V128) ? 16 : 4)});
 					else if((inst.op == Op::StoreRef) || (inst.op == Op::StoreRefMasked))

@@ -9,6 +9,7 @@
 // late. Every dependency is kept: SSA values, memory (context byte ranges, VU memory in order),
 // calls as barriers, the terminator last.
 #include "VuRecSched.h"
+#include "VuRecVerify.h"
 #include <algorithm>
 #include <cstddef>
 #include <vector>
@@ -258,6 +259,7 @@ namespace
 		uint32_t height = 0;
 		int64_t finish = 0;
 		bool vectorDef = false;
+		bool scalarDef = false; //a core register value (not a constant or a context address: those are made where used)
 		bool scheduled = false;
 	};
 
@@ -310,6 +312,8 @@ namespace
 			node.cost = CostOf(i);
 			node.memory = MemoryOf(f, i);
 			node.vectorDef = (i.type == Type::V128) && (i.op != Op::StoreField) && (i.op != Op::StoreRef) && (i.op != Op::StoreRefMasked);
+			node.scalarDef = ((i.type == Type::I32) || (i.type == Type::Ref)) && (i.op != Op::StoreField) && (i.op != Op::StoreRef) && (i.op != Op::StoreRefMasked) &&
+			                 (i.op != Op::Const) && (i.op != Op::FieldRef) && (i.op != Op::CtxRef) && (i.op != Op::Nop);
 			nodeOf[node.id] = static_cast<int32_t>(n);
 		}
 		auto addEdge = [&](uint32_t from, uint32_t to, uint32_t latency) {
@@ -369,7 +373,7 @@ namespace
 		std::vector<uint32_t> usesLeft(count, 0);
 		for(size_t n = 0; n < count; n++)
 			for(const auto& [p, l] : nodes[n].preds)
-				if(nodes[p].vectorDef && (f.insts[nodes[n].id].op != Op::Nop)) usesLeft[p]++;
+				if((nodes[p].vectorDef || nodes[p].scalarDef) && (f.insts[nodes[n].id].op != Op::Nop)) usesLeft[p]++;
 		//Uses outside the block (and by the terminator) keep a value alive to the end
 		std::vector<uint8_t> usedLater(count, 0);
 		{
@@ -393,6 +397,7 @@ namespace
 		order.reserve(count);
 		int64_t unitFree[3] = {0, 0, 0};
 		int32_t liveVectors = 0;
+		int32_t liveScalars = 0;
 		while(!ready.empty())
 		{
 			//Start time of each ready node; the earliest (then the highest, then the first) wins.
@@ -409,7 +414,11 @@ namespace
 				int delta = node.vectorDef ? 1 : 0;
 				for(const auto& [p, l] : node.preds)
 					if(nodes[p].vectorDef && (usesLeft[p] == 1) && !usedLater[p]) delta--;
-				bool adds = (liveVectors >= static_cast<int32_t>(maxLive)) && (delta > 0);
+				int scalarDelta = node.scalarDef ? 1 : 0;
+				for(const auto& [p, l] : node.preds)
+					if(nodes[p].scalarDef && (usesLeft[p] == 1) && !usedLater[p]) scalarDelta--;
+				bool adds = ((liveVectors >= static_cast<int32_t>(maxLive)) && (delta > 0)) ||
+				            (g_scheduleMaxLiveScalars && (liveScalars >= static_cast<int32_t>(g_scheduleMaxLiveScalars)) && (scalarDelta > 0));
 				bool better = false;
 				if(best < 0) better = true;
 				else if(adds != bestAdds) better = !adds;
@@ -431,9 +440,14 @@ namespace
 			node.scheduled = true;
 			order.push_back(n);
 			if(node.vectorDef) liveVectors++;
+			if(node.scalarDef) liveScalars++;
 			for(const auto& [p, l] : node.preds)
 			{
-				if(nodes[p].vectorDef && usesLeft[p] && (--usesLeft[p] == 0) && !usedLater[p]) liveVectors--;
+				if(usesLeft[p] && (--usesLeft[p] == 0) && !usedLater[p])
+				{
+					if(nodes[p].vectorDef) liveVectors--;
+					if(nodes[p].scalarDef) liveScalars--;
+				}
 			}
 			for(uint32_t s : node.succs)
 				if(--nodes[s].unscheduledPreds == 0) ready.push_back(s);

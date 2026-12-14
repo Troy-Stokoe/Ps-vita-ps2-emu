@@ -125,6 +125,8 @@ namespace
 }
 
 uint32_t VuRec::g_scheduleMaxLive = 6; //measured best on the Vita (0, 6, 10)
+uint32_t VuRec::g_scheduleMaxLiveScalars = 6; //core register values alive before the scheduler holds back nodes adding one (0: no limit)
+bool VuRec::g_vu1PromoteStraight = false; //fields as SSA values in VU1 blocks without a loop too (vurec_promote_straight)
 bool VuRec::g_wrapTest = false;
 bool VuRec::g_chaining = true;
 bool VuRec::g_regions = true;
@@ -267,13 +269,20 @@ namespace
 			Optimize(*entry->reference, ignored);
 			g_promoteFields = true;
 		}
+		if(const char* straight = std::getenv("VUREC_PROMOTE_STRAIGHT")) g_vu1PromoteStraight = std::atoi(straight) != 0;
+		g_promoteStraight = g_vu1PromoteStraight;
 		if(g_verify.optimize || UsesArm()) Optimize(entry->function, g_verify.optStats);
+		g_promoteStraight = false;
 		if(std::getenv("VUREC_CHECK_SSA"))
 		{
 			auto problems = CheckSsa(entry->function);
 			if(!problems.empty() && g_verify.log)
 				std::fprintf(g_verify.log, "SSA %04X-%04X:\n%s", entry->function.begin, entry->function.end, problems.substr(0, 2000).c_str());
 		}
+		if(const char* gpr = std::getenv("VUREC_SCHED_GPR")) g_scheduleMaxLiveScalars = static_cast<uint32_t>(std::atoi(gpr));
+		if(const char* pin = std::getenv("VUREC_PIN")) g_pinPointer = std::atoi(pin) != 0;
+		if(const char* next = std::getenv("VUREC_SPILL_NEXT")) g_spillNextUse = std::atoi(next) != 0;
+		if(const char* hints = std::getenv("VUREC_PHI_HINTS")) g_phiHints = std::atoi(hints) != 0;
 		if((g_verify.optimize || UsesArm()) && g_scheduleMaxLive) Schedule(entry->function, g_verify.schedStats, g_scheduleMaxLive);
 		entry->optimized = CountInstructions(entry->function);
 		entry->armOk = CompileArm(entry->function, entry->arm, error, &entry->armInfo, (g_verify.mode == MODE::RUN_ARM) && g_chaining ? g_chainTable : nullptr);
@@ -285,6 +294,15 @@ namespace
 			if(entry->armInfo.gprSpilled || entry->armInfo.qSpilled) g_verify.armSpilledBlocks++;
 			g_verify.armBytes += entry->arm.size();
 			if(UsesArm()) entry->armFunction = std::make_unique<CMemoryFunction>(entry->arm.data(), entry->arm.size());
+		}
+		if(const char* dump = std::getenv("VUREC_DUMP_BLOCK"))
+		{
+			if(entry->armOk && (std::strtoul(dump, nullptr, 16) == entry->function.begin))
+				if(FILE* file = std::fopen("vurec_dump_block.bin", "wb"))
+				{
+					std::fwrite(entry->arm.data(), 1, entry->arm.size(), file);
+					std::fclose(file);
+				}
 		}
 		entry->opCounts.assign(static_cast<size_t>(Op::Bail) + 1, 0);
 		for(const auto& b : entry->function.blocks)

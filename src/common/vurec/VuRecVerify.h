@@ -23,6 +23,8 @@ namespace VuRec
 	std::string VerifySummary();
 	//The scheduler's vector pressure limit (VuRecSched); 0: blocks not scheduled
 	extern uint32_t g_scheduleMaxLive;
+	extern uint32_t g_scheduleMaxLiveScalars; //(env VUREC_SCHED_GPR on the PC, vurec_sched_gpr on the Vita)
+	extern bool g_vu1PromoteStraight; //VU1 blocks without a loop: fields as SSA values too (env VUREC_PROMOTE_STRAIGHT, vurec_promote_straight)
 	//Verify: pipeTime moved just before its wraps at the 1M and 2M-th executions (tests the entry guard)
 	extern bool g_wrapTest;
 	//Run mode: blocks jump straight to the next block's code (setting vurec_chain)

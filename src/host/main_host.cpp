@@ -79,6 +79,7 @@ namespace
 	bool g_audioHash = false;
 	bool g_vurecOpt = false;
 	bool g_vurecVerify = false;
+	int g_vurecArm = 0; //--vurec-arm N (ARM builds): 1 VuRec ARM code runs VU1, 2 checked against the JIT block by block
 	bool g_eerecVerify = false;
 	bool g_eerecOpt = false;
 	// --audio-hash: takes the mixed samples (never short of buffers) and hashes them
@@ -344,6 +345,7 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--vu1-vblank-sync")) Ee::CSubSystem::g_vblankVu1Sync = true; //vu1_vblank_sync=1
 		else if(!std::strcmp(argv[i], "--no-fast-packed")) CGIF::g_fastPacked = false; //gif_fast_packed=0
 		else if(!std::strcmp(argv[i], "--no-bulk-unpack")) CVif::g_bulkUnpack = false; //bulk_unpack=0
+		else if(!std::strcmp(argv[i], "--no-bulk-unpack-more")) CVif::g_bulkUnpackMore = false; //bulk_unpack_more=0
 		else if(!std::strcmp(argv[i], "--no-feed-compare")) GsTransferWrite::g_compare = false; //transfer writes store without comparing (the default)
 		else if(!std::strcmp(argv[i], "--feed-compare")) GsTransferWrite::g_compare = true; //transfer writes compare the old bytes (unchanged transfers skipped)
 		else if(!std::strcmp(argv[i], "--no-clip-reject")) CGSH_Hardware::g_clipReject = false; //every clipped world triangle through the CPU clipper
@@ -398,6 +400,7 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--eerec-verify")) g_eerecVerify = true; //EeRec: EE blocks in VuRec's IR interpreter against the EE JIT (eerec_verify.txt)
 		else if(!std::strcmp(argv[i], "--eerec-opt")) g_eerecOpt = true;       //with --eerec-verify: the optimized IR is checked
 		else if(!std::strcmp(argv[i], "--vurec-verify")) g_vurecVerify = true; //VuRec's IR interpreter against the VU JIT, block by block (vurec_verify.txt; run without --mtvu)
+		else if(!std::strcmp(argv[i], "--vurec-arm") && (i + 1 < argc)) g_vurecArm = std::atoi(argv[++i]); //ARM host builds (qemu): VuRec's ARM code, 1 run, 2 verify
 		else if(!std::strcmp(argv[i], "--iop-calls")) CIopBios::g_callCounting = true; //IOP HLE calls and syscalls counted, listed at the end
 		else if(!std::strcmp(argv[i], "--import-call-cache")) CIopBios::g_importCallCache = true; //IOP module calls found by stub address
 		else if(!std::strcmp(argv[i], "--spu-irq-adaptive")) Iop::CSubSystem::g_spuIrqAdaptive = true;
@@ -605,6 +608,9 @@ int main(int argc, char** argv)
 		if(mpegHleEnabled) mpegHle.Enable(session.GetVm()->m_ee->m_ram, "mpeghle.txt", nullptr);
 		if(g_eerecVerify) EeRec::StartVerify("eerec_verify.txt", g_eerecOpt);
 		if(g_vurecVerify) VuRec::StartVerify(session.GetVm()->m_ee->m_vpu1->GetContext(), PS2::VUMEM1SIZE, "vurec_verify.txt", g_vurecOpt);
+		else if(g_vurecArm)
+			VuRec::StartVerify(session.GetVm()->m_ee->m_vpu1->GetContext(), PS2::VUMEM1SIZE, "vurec_verify.txt", true,
+			                   (g_vurecArm == 2) ? VuRec::MODE::VERIFY_ARM : VuRec::MODE::RUN_ARM);
 #ifdef VITAPS2_HAS_GL
 		if(hardware && gsDiagLines)
 		{
@@ -1006,7 +1012,7 @@ int main(int argc, char** argv)
 					std::fclose(file);
 				}
 			if(g_eerecVerify) std::printf("%s", EeRec::VerifySummary().c_str());
-			if(g_vurecVerify)
+			if(g_vurecVerify || g_vurecArm)
 			{
 				std::printf("%s", VuRec::VerifySummary().c_str());
 				VuRec::WriteHotBlocks();

@@ -36,6 +36,10 @@
 
 using namespace VuRec;
 
+bool VuRec::g_pinPointer = true;
+bool VuRec::g_spillNextUse = true;
+bool VuRec::g_phiHints = true;
+
 namespace
 {
 	typedef CAArch32Assembler ASM;
@@ -52,6 +56,7 @@ namespace
 		Context,   //r11
 		FusedCmp,  //a compare done by the selects that use it
 		FieldRemat, //spilled, loaded again from its field (nothing writes it) where used
+		Pinned,    //a pointer field (VU memory) loaded into r10 at each entry, kept there
 	};
 
 	struct VALUE
@@ -61,6 +66,7 @@ namespace
 		uint8_t reg = 0;
 		uint32_t slot = 0; //byte offset in the frame
 		int32_t start = -1, end = -1;
+		std::vector<int32_t> usePos; //positions of its uses (layout order)
 		bool crossesCall = false;
 	};
 
@@ -148,6 +154,7 @@ namespace
 			PassMark("intervals");
 			FindWrites();
 			PassMark("writes");
+			PinPointer();
 			Allocate(false);
 			PassMark("allocate");
 			Allocate(true);
@@ -548,6 +555,7 @@ namespace
 						if((defBlock[v] != static_cast<int32_t>(b)) || (defPos[v] > pos)) uses.push_back({v, b, false});
 						auto& value = m_values[v];
 						if(pos > value.end) value.end = pos;
+						value.usePos.push_back(pos);
 					});
 					if((i.op == Op::Call) || (i.op == Op::GuestLoad) || (i.op == Op::GuestStore)) m_calls.push_back(pos);
 					auto& v = m_values[id];
@@ -636,7 +644,8 @@ namespace
 			else
 			{
 				callee = {ASM::r4, ASM::r5, ASM::r6, ASM::r7, ASM::r8, ASM::r9, ASM::r10};
-				if(m_quotaR9) callee = {ASM::r4, ASM::r5, ASM::r6, ASM::r7, ASM::r8, ASM::r10};
+				if(m_pinned) callee = {ASM::r4, ASM::r5, ASM::r6, ASM::r7, ASM::r8, ASM::r9};
+				if(m_quotaR9) callee = m_pinned ? std::vector<uint8_t>{ASM::r4, ASM::r5, ASM::r6, ASM::r7, ASM::r8} : std::vector<uint8_t>{ASM::r4, ASM::r5, ASM::r6, ASM::r7, ASM::r8, ASM::r10};
 				caller = {ASM::rLR};
 			}
 			std::vector<ValueId> intervals;
@@ -654,6 +663,23 @@ namespace
 			for(uint8_t r : callee) used[r] = false;
 			for(uint8_t r : caller) used[r] = false;
 			auto isCallee = [&](uint8_t r) { return std::find(callee.begin(), callee.end(), r) != callee.end(); };
+			//Phis and their arguments (vurec_phi_hints): the same register where their intervals allow it,
+			//so that the jump into a loop header moves nothing
+			std::map<ValueId, std::vector<ValueId>> related;
+			std::vector<uint8_t> assigned(m_values.size(), 0);
+			if(g_phiHints)
+				for(uint32_t b : m_order)
+					for(ValueId p : m_f.blocks[b].insts)
+					{
+						const auto& i = m_f.insts[p];
+						if(i.op != Op::Phi) break;
+						for(ValueId a : i.args)
+						{
+							if(!a || (a == p)) continue;
+							related[p].push_back(a);
+							related[a].push_back(p);
+						}
+					}
 			for(ValueId id : intervals)
 			{
 				auto& v = m_values[id];
@@ -680,13 +706,27 @@ namespace
 						{
 							active.erase(it);
 							v.reg = reg;
+							assigned[id] = 1;
 							active.push_back(id);
 							continue;
 						}
 					}
 				}
 				int found = -1;
-				if(!v.crossesCall)
+				if(g_phiHints)
+				{
+					auto rel = related.find(id);
+					if(rel != related.end())
+						for(ValueId r : rel->second)
+						{
+							const auto& o = m_values[r];
+							if(!assigned[r] || (o.place != (vector ? Place::Q : Place::Gpr)) || used[o.reg]) continue;
+							if(v.crossesCall && !isCallee(o.reg)) continue;
+							found = o.reg;
+							break;
+						}
+				}
+				if((found < 0) && !v.crossesCall)
 				{
 					for(uint8_t r : caller)
 						if(!used[r])
@@ -708,11 +748,47 @@ namespace
 				{
 					v.reg = static_cast<uint8_t>(found);
 					used[v.reg] = true;
+					assigned[id] = 1;
 					active.push_back(id);
 					continue;
 				}
 				//Full: the interval that ends last leaves its register (or this one goes to memory)
 				//(one made again from its field first: it costs no store)
+				if(g_spillNextUse)
+				{
+					//The value whose next use is farthest away for the uses it would cost (loads, and a store unless
+					//made again from its field) goes to memory: a long value used all along (an address base) stays
+					auto score = [&](ValueId x) {
+						const auto& o = m_values[x];
+						auto next = std::upper_bound(o.usePos.begin(), o.usePos.end(), v.start);
+						int32_t at = (next != o.usePos.end()) ? *next : o.end;
+						double cost = static_cast<double>(o.usePos.size()) + (Rematerializable(x) ? 0.0 : 1.0);
+						return static_cast<double>(at - v.start + 1) / std::max(cost, 1.0);
+					};
+					ValueId best = id;
+					double bestScore = score(id);
+					for(ValueId other : active)
+					{
+						if(v.crossesCall && !isCallee(m_values[other].reg)) continue;
+						double s = score(other);
+						if(s > bestScore)
+						{
+							best = other;
+							bestScore = s;
+						}
+					}
+					if(best == id)
+						Spill(id);
+					else
+					{
+						v.reg = m_values[best].reg;
+						assigned[id] = 1;
+						Spill(best);
+						active.erase(std::find(active.begin(), active.end(), best));
+						active.push_back(id);
+					}
+					continue;
+				}
 				ValueId victim = 0, rematVictim = 0;
 				for(ValueId other : active)
 				{
@@ -725,6 +801,7 @@ namespace
 				if(victim && (m_values[victim].end > v.end))
 				{
 					v.reg = m_values[victim].reg;
+					assigned[id] = 1;
 					Spill(victim);
 					active.erase(std::find(active.begin(), active.end(), victim));
 					active.push_back(id);
@@ -741,12 +818,61 @@ namespace
 		bool Rematerializable(ValueId id) const
 		{
 			const auto& i = m_f.insts[id];
+			if(i.op == Op::LoadPtrField)
+			{
+				//A pointer field (VU memory, RAM base, page table): calls never change it, so only stores to it count
+				if(m_guestMemory && !IsGuestDataField(i.offset, sizeof(void*))) return false;
+				for(const auto& [lo, hi] : m_written)
+					if((i.offset < hi) && (lo < i.offset + sizeof(void*))) return false;
+				return !m_pointerFieldWritten;
+			}
 			if((i.op != Op::LoadField) || m_anyContextWrite || IsQuota(i)) return false;
 			uint32_t size = (i.type == Type::V128) ? 16 : 4;
 			if(m_guestMemory && !IsGuestDataField(i.offset, size)) return false;
 			for(const auto& [lo, hi] : m_written)
 				if((i.offset < hi) && (lo < i.offset + size)) return false;
 			return true;
+		}
+
+		//The VU memory pointer (a pointer field nothing in the function writes, used 4 times or more)
+		//kept in r10 for the whole function: loaded at each entry instead of at each use (in VU1
+		//code nearly every LQ/SQ uses it, and as the longest interval it was the first spilled)
+		void PinPointer()
+		{
+			if(m_jitChain || !g_pinPointer) return;
+			std::map<uint32_t, uint32_t> uses;
+			std::vector<ValueId> loads;
+			for(uint32_t b : m_order)
+				for(ValueId id : m_f.blocks[b].insts)
+				{
+					const auto& i = m_f.insts[id];
+					if(i.op == Op::LoadPtrField) loads.push_back(id);
+					auto count = [&](ValueId v) {
+						if(v && (m_f.insts[v].op == Op::LoadPtrField)) uses[m_f.insts[v].offset]++;
+					};
+					if(i.op == Op::Phi)
+						for(ValueId arg : i.args) count(arg);
+					else
+						ForEachUse(i, count);
+				}
+			uint32_t bestOffset = 0, bestUses = 0;
+			for(const auto& [offset, n] : uses)
+			{
+				if(n <= bestUses) continue;
+				bool ok = true;
+				for(ValueId id : loads)
+					if((m_f.insts[id].offset == offset) && ((m_values[id].place != Place::Gpr) || !Rematerializable(id))) ok = false;
+				if(ok)
+				{
+					bestOffset = offset;
+					bestUses = n;
+				}
+			}
+			if(bestUses < 4) return;
+			m_pinned = true;
+			m_pinnedOffset = bestOffset;
+			for(ValueId id : loads)
+				if(m_f.insts[id].offset == bestOffset) m_values[id].place = Place::Pinned;
 		}
 
 		void FindWrites()
@@ -762,7 +888,7 @@ namespace
 					{
 						const auto& base = m_f.insts[i.a];
 						if(base.op == Op::FieldRef) m_written.push_back({base.offset, base.offset + 256}); //a ring (or a field) near it
-						else if(!PointsToVuMemory(i.a)) m_anyContextWrite = true;
+						else if(!PointsToVuMemory(i.a)) m_anyContextWrite = m_pointerFieldWritten = true;
 					}
 				}
 		}
@@ -1042,6 +1168,8 @@ namespace
 			case Place::FieldRemat:
 				m_asm.Ldr(scratch, ContextBase(i.offset), ASM::MakeImmediateLdrAddress(i.offset & 0xFFF));
 				return scratch;
+			case Place::Pinned:
+				return ASM::r10;
 			default:
 				return scratch;
 			}
@@ -1394,6 +1522,7 @@ namespace
 				m_chainEntry = static_cast<uint32_t>(m_stream.GetSize());
 			}
 			if(m_clamp) LoadClampMasks();
+			if(m_pinned) m_asm.Ldr(ASM::r10, ContextBase(m_pinnedOffset), ASM::MakeImmediateLdrAddress(m_pinnedOffset & 0xFFF));
 		}
 
 		static constexpr uint32_t CHAIN_FLAG = CHAIN_FRAME - 16;
@@ -1590,6 +1719,7 @@ namespace
 				case Op::And:
 					if(AluImmediate(value, imm)) m_asm.And(d, a, imm);
 					else if(AluImmediate(~value, imm)) m_asm.Bic(d, a, imm);
+					else if((value != 0) && (value != 0xFFFFFFFFU) && ((value & (value + 1)) == 0)) m_asm.Ubfx(d, a, 0, static_cast<uint8_t>(32 - __builtin_clz(value))); //(VU memory addresses: & 0x3FFF)
 					else done = false;
 					break;
 				case Op::Or:
@@ -2041,6 +2171,7 @@ namespace
 				break;
 			case Op::LoadPtrField:
 			{
+				if((m_values[id].place == Place::FieldRemat) || (m_values[id].place == Place::Pinned)) break; //loaded where used (or at the entry)
 				auto d = DefR(id);
 				m_asm.Ldr(d, ContextBase(i.offset), ASM::MakeImmediateLdrAddress(i.offset & 0xFFF));
 				CommitR(id, d);
@@ -2110,11 +2241,12 @@ namespace
 					Vst1Unaligned(value, address.base);
 					break;
 				}
+				//The lanes through r2: the base may be r0 (a pointer reloaded from its field or a spill slot)
 				for(unsigned int lane = 0; lane < 4; lane++)
 				{
 					if(!(i.mask & (1 << lane))) continue;
-					m_asm.Vmov(ASM::r0, (lane < 2) ? Lo(value) : Hi(value), lane & 1);
-					m_asm.Str(ASM::r0, address.base, ASM::MakeImmediateLdrAddress(lane * 4));
+					m_asm.Vmov(ASM::r2, (lane < 2) ? Lo(value) : Hi(value), lane & 1);
+					m_asm.Str(ASM::r2, address.base, ASM::MakeImmediateLdrAddress(lane * 4));
 				}
 				break;
 			}
@@ -2580,6 +2712,9 @@ namespace
 		uint32_t m_gprSpilled = 0, m_qSpilled = 0, m_rematerialized = 0;
 		std::vector<std::pair<uint32_t, uint32_t>> m_written;
 		bool m_anyContextWrite = false;
+		bool m_pointerFieldWritten = false; //a store through an unknown pointer (calls do not count: they never change pointer fields)
+		bool m_pinned = false; //the VU memory pointer in r10 (PinPointer)
+		uint32_t m_pinnedOffset = 0;
 		bool m_guestMemory = false; //guest memory accesses: their handlers may write system fields
 		std::vector<std::function<void()>> m_cold;
 		ASM m_asm;
