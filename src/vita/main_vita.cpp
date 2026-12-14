@@ -974,6 +974,11 @@ namespace
 		else if(key == "vu1_async_while_running") CVpu::g_asyncWhileRunning = value != 0; //the worker takes queued VIF1 data between a long program's slices (on)
 		else if(key == "path3_past_stall") CVpu::g_path3PastStall = value != 0; //GIF DMA data queued behind a stalled VIF1 packet goes to the GIF (on)
 		else if(key == "poll_loop_idle") CEeBasicBlock::g_pollLoopIdle = value != 0; //polling loops over several blocks (a timeout counter allowed) are idle (off: RE4 on the Vita 0.5 vs 3.9 game fps)
+		else if(key == "image_sources") CGSHandler::g_imageSources = value != 0; //whole 16 bit image transfers kept as their textures' source (on)
+		else if(key == "image_source_kb") CTextureCache::g_source16Bytes = static_cast<size_t>(value) << 10; //most KB of 16 bit image sources kept (1024)
+		else if(key == "texture_tile_reset") CTextureCache::g_tileReset = value != 0; //a texture wider than its buffer drops only the tiles in written pages (on)
+		else if(key == "poll_loop_flag") CEeBasicBlock::g_pollLoopFlag = value != 0; //polling loops over several blocks with no counter (a flag wait) are idle (on)
+		else if(key == "idle_stretch") CPS2VM::g_idleStretch = std::max(1, static_cast<int>(value)); //slices while the EE and IOP are idle are up to N slices long, ending by the next event (8; 1: off)
 		else if(key == "poll_loop_calls") CEeBasicBlock::g_pollLoopCalls = value != 0; //polling loops may call functions that only return a constant (on)
 		else if(key == "vu1_async_path3_sync") CVpu::g_asyncPath3Sync = value != 0; //PATH3 waits for queued VIF1 work (on)
 		else if(key == "vu1_async_path3_queue") CVpu::g_asyncPath3Queue = value != 0; //PATH3 data queued after VIF1 work instead of waiting for it (on)
@@ -2859,6 +2864,7 @@ namespace
 			}
 		}
 
+		if(session) session->Pause(); //the emulation thread's vblank hook reads EE RAM through the movie HLE: stop it first
 		mpegHle.Disable();
 		if(settings.jitCache)
 		{

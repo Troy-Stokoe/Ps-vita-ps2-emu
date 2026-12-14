@@ -1031,3 +1031,51 @@ of 22 busy samples, while the EE thread held it in FlushPendingXgKicks freeing t
 PC: 00C0 21.6 -> 15.4 (the free) -> 12.2 us a start. RE4 screenshots identical with and without
 `kick_batch`. Vita, SH2 (two pairs): 00C0 150 -> 132 us a start, game frames 276/278 against 273/274. RE4
 642 against 632/646 (no change).
+
+## 13 Dec 2026: Namco Museum to full speed (idle stretch, patches 0193-0194)
+
+Namco Museum's gameplay ran at 48-50 vm fps on the Vita, with the emulation thread 91-97% busy, mostly in idle waits:
+the EE waiting for a vblank or a flag, the IOP idle. Changes, all general:
+
+- **Idle stretch (`idle_stretch`, now 8; host `--idle-stretch`; 1 turns it off).** When the EE is in a pure wait (the
+  idle thread, or the same idle loop as the slice before) and the IOP is idle with nothing in flight, the next slice
+  is up to 8 slices long. It ends at or before the next event: vblank, hblank (when its interrupt is on), the SPU
+  update, EE timers, IOP root counters, IOP thread wake-ups, CDVD and memory card delays, the SPU IRQ. Each event is
+  handled at the same point as without the stretch. PC check: Namco's EE RAM, EE COUNT, PCs and IOP time identical
+  at all 2,601 vblanks, stretch 8 against off. Screenshots identical (RE4 16/16, Namco 12/12 with the same name).
+  - It became exact only after a fix: an idle-loop block flagged idle on the pass that left the loop too. A stretch
+    there delayed what came next (Namco: a SIF DMA, so an IOP thread started late). Now an idle-loop block flags
+    idle only when its branch goes round again.
+  - The checks cost time where they never find room (RE4, SH2: about 1% fewer game frames). After 256 checks with
+    fewer than 8 stretches, only one idle slice in 16 is checked for the next 4,096. With that, RE4 605/608 game
+    frames against 608/609 off, SH2 300/301 against 300/302.
+- **Poll loops with no counter (`poll_loop_flag`, on).** A multi-block loop that only reads memory and leaves on
+  what it read is idle like the one-block pattern (Namco's loop at 0x8F8B50). The first version broke RE4 (vm 49
+  but 2 game fps): it flagged a wait on a word at 8(sp) whose condition holds at once, so the slice ended every pass.
+  The fix above (idle only when the loop goes round again) fixed that too. The flag is part of the JIT cache key.
+- **One-block waits with subtraction.** The idle-loop pattern accepted `addu` but not `subu`, so a frame count
+  wait `while(count - start < n)` spun at full cost (Namco's boot, 0x103FB0 and 0x104068). It now also accepts
+  `subu`, `and`, `or`, `xor`, `nor`, `daddu`, `dsubu`, `srl`, `sra`, `andi`, `ori`.
+- **16-bit image sources** kept within 1 MB (`image_source_kb`; Namco's most was 1.9 MB, at 1 MB the same tiles
+  but 0.1%), and their conversion to 32 bit done 4 texels at a time (NEON), adjacent tiles as one run. Exhaustive
+  check over all 65,536 colours and TEXA/AEM settings: no difference.
+- **Display from GS memory.** Each flip updated 640x448 of a 1024x1024 texture still read by the GPU, so the GXM
+  device first copied all 4 MB out of GPU memory: Namco's logo screen ran at 9.6 fps with the GPU thread's flip at
+  850 ms/s. The picture is now set as a whole texture of its own size, and the CT16 conversion is vectorised
+  (checked against the old conversion on 5.7 million pixels: no difference). The logo screen went to 22-23 fps.
+- **Host shutdown crash** (Silent Hill 2, now and then): the movie HLE was disabled while the emulation thread
+  could still be in its vblank hook (`CMpegHle::PatchMemcpy` reading through a null RAM pointer). Both front ends
+  now pause the VM first.
+
+Vita, Namco gameplay (pad presses through the menus, then gameplay; 120 s runs):
+
+| Build | Menus/2D vm fps | Seconds at 57+ fps (of 78 from 40 s) | Emulation thread |
+|---|---|---|---|
+| stretch off | 49.5-50.4 | 5 | 97% |
+| stretch 8 | 57.8-57.9 (median 59) | 73-74 | 70% |
+| all of the above (final build, two runs) | 56.5/56.6 (the phase now starts at 22 s, so it holds more of the boot) | 76 of 88 from 30 s | 70% |
+
+The remaining seconds under 57 are the end of the run (EE RAM dump) and the intro screens. The report's verdict:
+meets the 60 fps goal. Boot reaches full speed at 22 s (was 30-33 s): the frame count waits at 26 fps are gone. Still
+slower: the logo screen (26 fps, now EE bound) and an intro at 23-35 fps (the GIF feed busy with image uploads).
+RE4 608-609 and SH2 300-301 game frames on the final build, as before.

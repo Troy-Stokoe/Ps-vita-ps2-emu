@@ -1,0 +1,234 @@
+diff --git a/Source/ee/EeBasicBlock.cpp b/Source/ee/EeBasicBlock.cpp
+--- a/Source/ee/EeBasicBlock.cpp
++++ b/Source/ee/EeBasicBlock.cpp
+@@ -34,8 +34,33 @@
+ 
+ 	if(m_isIdleLoopBlock || IsCodeIdleLoopBlock())
+ 	{
++		//Idle only when the loop goes round again: the pass that leaves it is not a wait, and a
++		//wait passed through often (its condition met on the first check: Resident Evil 4's wait
++		//on a word at 8(sp)) ended the slice every time.
++		//Likely branch: the not-taken path jumps past this code. Branch flag exit: m_branchTaken.
++		//Usual exit: nDelayedJumpAddr set when taken. Other block ends: always (as before).
++		uint32 endOp = m_context.m_pMemoryMap->GetInstruction(m_end - 4);
++		uint32 endTop = endOp >> 26, endRt = (endOp >> 16) & 0x1F;
++		bool regimmBranch = (endTop == 0x01) && ((endRt & 0x0C) == 0); //bltz, bgez, their likely and link forms
++		bool branchEnd = ((endTop >= 0x04) && (endTop <= 0x07)) || ((endTop >= 0x14) && (endTop <= 0x17)) || regimmBranch;
++		bool conditional = !m_exitLikely && (m_begin != m_end) && branchEnd;
++		if(conditional)
++		{
++			if(m_exitBranchFlag)
++			{
++				jitter->PushRel(offsetof(CMIPS, m_branchTaken));
++				jitter->PushCst(0);
++			}
++			else
++			{
++				jitter->PushRel(offsetof(CMIPS, m_State.nDelayedJumpAddr));
++				jitter->PushCst(MIPS_INVALID_PC);
++			}
++			jitter->BeginIf(Jitter::CONDITION_NE);
++		}
+ 		jitter->PushCst(MIPS_EXCEPTION_IDLE);
+ 		jitter->PullRel(offsetof(CMIPS, m_State.nHasException));
++		if(conditional) jitter->EndIf();
+ 		m_exitNoException = false; //the exit must see MIPS_EXCEPTION_IDLE
+ 		if(m_pollLoop) g_pollLoopBlocks++;
+ 	}
+@@ -52,6 +77,7 @@
+ 		OP_ADDIU = 0x09,
+ 		OP_SLTIU = 0x0B,
+ 		OP_ANDI = 0x0C,
++		OP_ORI = 0x0D,
+ 		OP_XORI = 0x0E,
+ 		OP_LUI = 0x0F,
+ 		OP_LQ = 0x1E,
+@@ -62,9 +88,18 @@
+ 	enum
+ 	{
+ 		OP_SPECIAL_SLL = 0x00,
++		OP_SPECIAL_SRL = 0x02,
++		OP_SPECIAL_SRA = 0x03,
+ 		OP_SPECIAL_ADDU = 0x21,
++		OP_SPECIAL_SUBU = 0x23,
++		OP_SPECIAL_AND = 0x24,
++		OP_SPECIAL_OR = 0x25,
++		OP_SPECIAL_XOR = 0x26,
++		OP_SPECIAL_NOR = 0x27,
+ 		OP_SPECIAL_SLT = 0x2A,
+ 		OP_SPECIAL_SLTU = 0x2B,
++		OP_SPECIAL_DADDU = 0x2D,
++		OP_SPECIAL_DSUBU = 0x2F,
+ 		OP_SPECIAL_DSLL32 = 0x3C,
+ 		OP_SPECIAL_DSRL32 = 0x3E,
+ 	};
+@@ -124,12 +159,22 @@
+ 			switch(special)
+ 			{
+ 			case OP_SPECIAL_SLL:
++			case OP_SPECIAL_SRL:
++			case OP_SPECIAL_SRA:
+ 			case OP_SPECIAL_DSLL32:
+ 			case OP_SPECIAL_DSRL32:
+ 				newUse = (1 << rt);
+ 				newDef = (1 << rd);
+ 				break;
++			//register arithmetic and logic: a frame count wait is often (count - start) < n
+ 			case OP_SPECIAL_ADDU:
++			case OP_SPECIAL_SUBU:
++			case OP_SPECIAL_AND:
++			case OP_SPECIAL_OR:
++			case OP_SPECIAL_XOR:
++			case OP_SPECIAL_NOR:
++			case OP_SPECIAL_DADDU:
++			case OP_SPECIAL_DSUBU:
+ 			case OP_SPECIAL_SLT:
+ 			case OP_SPECIAL_SLTU:
+ 				newUse = (1 << rs) | (1 << rt);
+@@ -148,6 +193,8 @@
+ 		case OP_LBU:
+ 		case OP_ADDIU:
+ 		case OP_SLTIU:
++		case OP_ANDI:
++		case OP_ORI:
+ 		case OP_XORI:
+ 			newUse = (1 << rs);
+ 			newDef = (1 << rt);
+@@ -237,7 +284,7 @@
+ 
+ bool CEeBasicBlock::IsPollLoopRange(CMIPS& context, uint32 begin, uint32 end)
+ {
+-	if(!g_pollLoopIdle) return false;
++	if(!g_pollLoopIdle && !g_pollLoopFlag) return false;
+ 	if((end <= begin) || ((end - begin) > 0x80)) return false;
+ 	const uint32 count = ((end - begin) / 4) + 1;
+ 
+@@ -510,6 +557,10 @@
+ 	}
+ 	if(!pollCondition) return false;
+ 	if(counterDefs && !boundCondition) return false;
++	//A loop with a timeout counter only with poll_loop_idle (see main_vita.cpp: skipped slice time runs the
++	//counter out sooner than the device answers); one with none waits only for what it reads (g_pollLoopFlag:
++	//Namco Museum's games wait for the frame in one, 75% of their EE time)
++	if(counterDefs && !g_pollLoopIdle) return false;
+ 	return true;
+ }
+ 
+diff --git a/Source/ee/EeBasicBlock.h b/Source/ee/EeBasicBlock.h
+--- a/Source/ee/EeBasicBlock.h
++++ b/Source/ee/EeBasicBlock.h
+@@ -15,6 +15,7 @@
+ 	//A polling loop over several blocks (a timeout counter allowed) in [begin, end]: idle too
+ 	static bool IsPollLoopRange(CMIPS&, uint32 begin, uint32 end);
+ 	static inline bool g_pollLoopIdle = true;
++	static inline bool g_pollLoopFlag = true; //poll loops with no counter (a flag wait) are idle even with g_pollLoopIdle off
+ 	static inline bool g_pollLoopCalls = true; //poll loops may call functions that only return a constant
+ 	static inline uint32 g_pollLoopBlocks = 0; //blocks compiled as the end of one
+ 
+diff --git a/Source/gs/GSHandler.cpp b/Source/gs/GSHandler.cpp
+--- a/Source/gs/GSHandler.cpp
++++ b/Source/gs/GSHandler.cpp
+@@ -665,7 +665,7 @@
+ 				    if(g_sectionClock) { g_feedUs += g_sectionClock() - feedStart; g_feedCalls++; g_feedBytes += length; }
+ 				    if(whole)
+ 				    {
+-					    OnImageDataSource(bltBuf.GetDstPtr(), bltBuf.nDstWidth, trxPos.nDSAX, trxPos.nDSAY, trxReg.nRRW, trxReg.nRRH, source);
++					    OnImageDataSource(PSMCT32, bltBuf.GetDstPtr(), bltBuf.nDstWidth, trxPos.nDSAX, trxPos.nDSAY, trxReg.nRRW, trxReg.nRRH, source);
+ 				    }
+ 			    });
+ 			return;
+@@ -685,9 +685,11 @@
+ 			g_imageNoCopyBytes += length;
+ 			SendGSCall(
+ 			    [this, view, length]() {
++				    bool whole16 = IsWhole16Transfer(length);
+ 				    uint64 feedStart = g_sectionClock ? g_sectionClock() : 0;
+ 				    FeedImageDataImpl(view.get(), length);
+ 				    if(g_sectionClock) { g_feedUs += g_sectionClock() - feedStart; g_feedCalls++; g_feedBytes += length; }
++				    if(whole16) KeepImageSource(view); //(the packet, not the VIF1 ring, stays)
+ 			    });
+ 			return;
+ 		}
+@@ -702,9 +704,17 @@
+ 			g_imageNoCopyBytes += length;
+ 			SendGSCall(
+ 			    [this, view, length]() {
++				    bool whole16 = IsWhole16Transfer(length);
+ 				    uint64 feedStart = g_sectionClock ? g_sectionClock() : 0;
+ 				    FeedImageDataImpl(view.get(), length);
+ 				    if(g_sectionClock) { g_feedUs += g_sectionClock() - feedStart; g_feedCalls++; g_feedBytes += length; }
++				    if(whole16)
++				    {
++					    //(a copy: a reference would hold the VIF1 ring)
++					    uint8* copy = new uint8[length];
++					    memcpy(copy, view.get(), length);
++					    KeepImageSource(std::shared_ptr<const uint8>(copy, std::default_delete<uint8[]>()));
++				    }
+ 			    });
+ 			return;
+ 		}
+@@ -726,13 +736,43 @@
+ 			    m_frameDump->AddImagePacket(imageData, length);
+ 		    }
+ #endif
++		    bool whole16 = IsWhole16Transfer(length);
+ 		    uint64 feedStart = g_sectionClock ? g_sectionClock() : 0;
+ 		    FeedImageDataImpl(imageData, length);
+ 		    if(g_sectionClock) { g_feedUs += g_sectionClock() - feedStart; g_feedCalls++; g_feedBytes += length; }
+-		    delete[] imageData;
++		    //image_sources: a whole 16 bit transfer stays as its texels' source (Namco Museum sends its games' screen
++		    //as 16 bit pictures, decoding them from GS memory took the GS thread half a frame)
++		    if(whole16)
++		    {
++			    KeepImageSource(std::shared_ptr<const uint8>(imageData, std::default_delete<uint8[]>()));
++		    }
++		    else
++		    {
++			    delete[] imageData;
++		    }
+ 	    });
+ }
+ 
++bool CGSHandler::IsWhole16Transfer(uint32 length) const
++{
++	//GS thread, before feeding: the data is a whole PSMCT16/16S host to local transfer, rows in order
++	if(!g_imageSources) return false;
++	auto bltBuf = make_convertible<BITBLTBUF>(m_nReg[GS_REG_BITBLTBUF]);
++	auto trxReg = make_convertible<TRXREG>(m_nReg[GS_REG_TRXREG]);
++	auto trxPos = make_convertible<TRXPOS>(m_nReg[GS_REG_TRXPOS]);
++	bool psm16 = (bltBuf.nDstPsm == PSMCT16) || (bltBuf.nDstPsm == PSMCT16S);
++	return psm16 && (m_trxCtx.nRRX == 0) && (m_trxCtx.nRRY == 0) && (m_trxCtx.nSize == length) && (trxPos.nDIR == 0) &&
++	       (length == trxReg.nRRW * trxReg.nRRH * 2) && (length >= 4096);
++}
++
++void CGSHandler::KeepImageSource(const std::shared_ptr<const uint8>& data)
++{
++	auto bltBuf = make_convertible<BITBLTBUF>(m_nReg[GS_REG_BITBLTBUF]);
++	auto trxReg = make_convertible<TRXREG>(m_nReg[GS_REG_TRXREG]);
++	auto trxPos = make_convertible<TRXPOS>(m_nReg[GS_REG_TRXPOS]);
++	OnImageDataSource(bltBuf.nDstPsm, bltBuf.GetDstPtr(), bltBuf.nDstWidth, trxPos.nDSAX, trxPos.nDSAY, trxReg.nRRW, trxReg.nRRH, data);
++}
++
+ void CGSHandler::ReadImageData(void* data, uint32 length)
+ {
+ 	assert(m_writeBufferProcessIndex == m_writeBufferSize);
+diff --git a/Source/gs/GSHandler.h b/Source/gs/GSHandler.h
+--- a/Source/gs/GSHandler.h
++++ b/Source/gs/GSHandler.h
+@@ -887,9 +887,13 @@
+ 	//Calls to the GS thread that waited for completion, and the senders' time waiting
+ 	static inline uint64 g_waitUs = 0;
+ 	static inline uint64 g_waitCalls = 0;
+-	//GS thread, after a whole PSMCT32 transfer whose data came from g_imageDataSource
+-	//(rectangle in the destination buffer): the renderer may keep it as the texels' source
+-	virtual void OnImageDataSource(uint32 dbp, uint32 dbw, uint32 x, uint32 y, uint32 w, uint32 h, const std::shared_ptr<const uint8>& data)
++	//GS thread, after a whole PSMCT32 transfer whose data came from g_imageDataSource, or (image_sources) a whole
++	//PSMCT16/16S transfer of copied data (rectangle in the destination buffer): the renderer may keep it as the
++	//texels' source
++	static inline bool g_imageSources = true;
++	bool IsWhole16Transfer(uint32 length) const;
++	void KeepImageSource(const std::shared_ptr<const uint8>&);
++	virtual void OnImageDataSource(uint32 psm, uint32 dbp, uint32 dbw, uint32 x, uint32 y, uint32 w, uint32 h, const std::shared_ptr<const uint8>& data)
+ 	{
+ 	}
+ 	void ReadImageData(void*, uint32);

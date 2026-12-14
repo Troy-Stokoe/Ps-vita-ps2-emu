@@ -1,0 +1,642 @@
+diff --git a/Source/ee/DMAC.h b/Source/ee/DMAC.h
+--- a/Source/ee/DMAC.h
++++ b/Source/ee/DMAC.h
+@@ -134,6 +134,11 @@
+ 	//EE waits by what joined: 0 other, 1 VIF1 registers, 2 VIF1 DMA registers, 3 GIF and GIF DMA, 4 GS, 5 other DMAC, 6 VU1, 7 other IO
+ 	static inline std::atomic<uint64> g_chainWaitReasons[8];
+ 	bool IsChainActive() const { return m_chainActive; }
++	//A channel is running (STR) or a chain is being walked: the idle stretch waits
++	bool IsAnyChannelRunning() const
++	{
++		return m_chainActive || m_D0.m_CHCR.nSTR || m_D1.m_CHCR.nSTR || m_D2.m_CHCR.nSTR || (m_D3_CHCR & 0x100) || m_D4.m_CHCR.nSTR || (m_D5_CHCR & 0x100) || (m_D6_CHCR & 0x100) || m_D8.m_CHCR.nSTR || m_D9.m_CHCR.nSTR;
++	}
+ 	bool ChainBusy() const { return m_chainActive && (m_chainState.load() != 2); }
+ 	void CountChainTicks(int ticks);
+ 	bool IsVif1Mfifo() const { return m_D_CTRL.mfd == 2; }
+diff --git a/Source/ee/IPU.h b/Source/ee/IPU.h
+--- a/Source/ee/IPU.h
++++ b/Source/ee/IPU.h
+@@ -96,6 +96,10 @@
+ 	void ExecuteCommand();
+ 	bool WillExecuteCommand() const;
+ 	bool IsCommandDelayed() const;
++	bool IsCommandActive() const
++	{
++		return m_currentCmdId != IPU_INVALID_CMDID;
++	}
+ 	bool HasPendingOUTFIFOData() const;
+ 	void FlushOUTFIFOData();
+ 
+diff --git a/Source/iop/IopBios.cpp b/Source/iop/IopBios.cpp
+--- a/Source/iop/IopBios.cpp
++++ b/Source/iop/IopBios.cpp
+@@ -433,6 +433,28 @@
+ 	return (m_cpu.m_State.nPC == m_idleFunctionAddress);
+ }
+ 
++uint32 CIopBios::GetTicksToNextEvent()
++{
++	uint64 result = UINT32_MAX;
++	//The next delayed thread to wake (GetNextReadyThread: once the time is past nextActivateTime)
++	uint64 now = GetCurrentTime();
++	for(uint32 threadId = ThreadLinkHead(); threadId != 0;)
++	{
++		auto thread = m_threads[threadId];
++		if(!thread) return 0;
++		threadId = thread->nextThreadId;
++		if(now > thread->nextActivateTime) return 0;
++		result = std::min<uint64>(result, thread->nextActivateTime + 1 - now);
++	}
++#ifdef _IOP_EMULATE_MODULES
++	result = std::min<uint64>(result, m_cdvdman->GetPendingDelay());
++	result = std::min<uint64>(result, m_cdvdfsv->GetPendingDelay());
++	result = std::min<uint64>(result, m_mcserv->GetPendingDelay());
++	if(m_usbd->HasActiveDevices()) return 0;
++#endif
++	return static_cast<uint32>(result);
++}
++
+ void CIopBios::InitializeModuleStarter()
+ {
+ 	memset(m_moduleStartRequests, 0, sizeof(m_moduleStartRequests));
+diff --git a/Source/iop/IopBios.h b/Source/iop/IopBios.h
+--- a/Source/iop/IopBios.h
++++ b/Source/iop/IopBios.h
+@@ -212,6 +212,7 @@
+ 	void LoadState(Framework::CZipArchiveReader&) override;
+ 
+ 	bool IsIdle() override;
++	uint32 GetTicksToNextEvent() override;
+ 
+ 	Iop::CSysmem* GetSysmem();
+ 	Iop::CIoman* GetIoman();
+diff --git a/Source/iop/Iop_BiosBase.h b/Source/iop/Iop_BiosBase.h
+--- a/Source/iop/Iop_BiosBase.h
++++ b/Source/iop/Iop_BiosBase.h
+@@ -23,6 +23,12 @@
+ 		virtual void NotifyVBlankEnd() = 0;
+ 
+ 		virtual bool IsIdle() = 0;
++		//IOP cycles the idle IOP can run before something it schedules happens (a thread wakes, a
++		//module command completes): the idle stretch stops there. 0: unknown, no stretch
++		virtual uint32 GetTicksToNextEvent()
++		{
++			return 0;
++		}
+ 
+ 		virtual void PreLoadState(){};
+ 		virtual void SaveState(Framework::CZipArchiveWriter&) = 0;
+diff --git a/Source/iop/Iop_Cdvdfsv.h b/Source/iop/Iop_Cdvdfsv.h
+--- a/Source/iop/Iop_Cdvdfsv.h
++++ b/Source/iop/Iop_Cdvdfsv.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <algorithm>
+ #include "Iop_Module.h"
+ #include "Iop_SifMan.h"
+ #include "../SifModuleAdapter.h"
+@@ -22,6 +23,11 @@
+ 		void Invoke(CMIPS&, unsigned int) override;
+ 
+ 		void CountTicks(uint32);
++		//IOP cycles until the pending command completes (UINT32_MAX: none)
++		uint32 GetPendingDelay() const
++		{
++			return (m_pendingCommand != COMMAND_NONE) ? static_cast<uint32>(std::max<int32>(m_pendingCommandDelay, 0)) : UINT32_MAX;
++		}
+ 		void SetOpticalMedia(COpticalMedia*);
+ 
+ 		void LoadState(Framework::CZipArchiveReader&) override;
+diff --git a/Source/iop/Iop_Cdvdman.h b/Source/iop/Iop_Cdvdman.h
+--- a/Source/iop/Iop_Cdvdman.h
++++ b/Source/iop/Iop_Cdvdman.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <algorithm>
+ #include <array>
+ #include "Iop_Module.h"
+ #include "../OpticalMedia.h"
+@@ -53,6 +54,11 @@
+ 		void Invoke(CMIPS&, unsigned int) override;
+ 
+ 		void CountTicks(uint32);
++		//IOP cycles until the pending command completes (UINT32_MAX: none)
++		uint32 GetPendingDelay() const
++		{
++			return (m_pendingCommand != COMMAND_NONE) ? static_cast<uint32>(std::max<int32>(m_pendingCommandDelay, 0)) : UINT32_MAX;
++		}
+ 		void SetOpticalMedia(COpticalMedia*);
+ 		void SetIlinkId(const IlinkId&);
+ 
+diff --git a/Source/iop/Iop_Dmac.h b/Source/iop/Iop_Dmac.h
+--- a/Source/iop/Iop_Dmac.h
++++ b/Source/iop/Iop_Dmac.h
+@@ -59,6 +59,15 @@
+ 		void SaveState(Framework::CZipArchiveWriter&);
+ 
+ 		void ResumeDma(unsigned int);
++		//A channel is transferring: the idle stretch waits
++		bool IsAnyChannelActive() const
++		{
++			for(auto channel : m_channel)
++			{
++				if(channel && channel->IsActive()) return true;
++			}
++			return false;
++		}
+ 
+ 		void AssertLine(unsigned int);
+ 		uint8* GetRam();
+diff --git a/Source/iop/Iop_DmacChannel.h b/Source/iop/Iop_DmacChannel.h
+--- a/Source/iop/Iop_DmacChannel.h
++++ b/Source/iop/Iop_DmacChannel.h
+@@ -58,6 +58,10 @@
+ 			void Reset();
+ 			void SetReceiveFunction(const ReceiveFunctionType&);
+ 			void ResumeDma();
++			bool IsActive() const
++			{
++				return m_CHCR.tr != 0;
++			}
+ 			uint32 ReadRegister(uint32);
+ 			void WriteRegister(uint32, uint32);
+ 
+diff --git a/Source/iop/Iop_McServ.cpp b/Source/iop/Iop_McServ.cpp
+--- a/Source/iop/Iop_McServ.cpp
++++ b/Source/iop/Iop_McServ.cpp
+@@ -185,6 +185,12 @@
+ 	}
+ }
+ 
++uint32 CMcServ::GetPendingDelay() const
++{
++	auto moduleData = reinterpret_cast<const MODULEDATA*>(m_ram + m_moduleDataAddr);
++	return (moduleData->pendingCommand == CMD_ID_NONE) ? UINT32_MAX : moduleData->pendingCommandDelay;
++}
++
+ void CMcServ::Invoke(CMIPS& context, unsigned int functionId)
+ {
+ 	switch(functionId)
+diff --git a/Source/iop/Iop_McServ.h b/Source/iop/Iop_McServ.h
+--- a/Source/iop/Iop_McServ.h
++++ b/Source/iop/Iop_McServ.h
+@@ -141,6 +141,7 @@
+ 		void SaveState(Framework::CZipArchiveWriter&) const override;
+ 
+ 		void CountTicks(uint32, CSifMan*);
++		uint32 GetPendingDelay() const; //IOP cycles until the pending command completes (UINT32_MAX: none)
+ 
+ 	private:
+ 		struct MODULEDATA
+diff --git a/Source/iop/Iop_RootCounters.cpp b/Source/iop/Iop_RootCounters.cpp
+--- a/Source/iop/Iop_RootCounters.cpp
++++ b/Source/iop/Iop_RootCounters.cpp
+@@ -1,5 +1,6 @@
+ #include <assert.h>
+ #include <cstring>
++#include <algorithm>
+ #include "Iop_RootCounters.h"
+ #include "Iop_Intc.h"
+ #include "Ps2Const.h"
+@@ -281,3 +282,48 @@
+ 		break;
+ 	}
+ }
++
++uint32 CRootCounters::GetTicksToNextEvent() const
++{
++	uint64 result = UINT32_MAX;
++	for(unsigned int i = 0; i < MAX_COUNTERS; i++)
++	{
++		const auto& counter = m_counter[i];
++		if(i == 2 && counter.mode.en) continue;
++		//As in Update
++		uint32 clockRatio = 1;
++		if(i == 0 && counter.mode.clc) clockRatio = m_pixelClocks;
++		if(((i == 1) || (i == 3)) && counter.mode.clc) clockRatio = m_hsyncClocks;
++		if(i == 2 && (counter.mode.div != COUNTER_SCALE_1)) clockRatio = 8;
++		if(((i == 4) || (i == 5)) && (counter.mode.div != COUNTER_SCALE_1))
++		{
++			switch(counter.mode.div)
++			{
++			case COUNTER_SCALE_8:
++				clockRatio = 8;
++				break;
++			case COUNTER_SCALE_16:
++				clockRatio = 16;
++				break;
++			case COUNTER_SCALE_256:
++				clockRatio = 256;
++				break;
++			}
++		}
++		uint64 counterMax = 0;
++		if(g_counterSizes[i] == 16)
++		{
++			counterMax = counter.mode.tar ? static_cast<uint16>(counter.target) : 0xFFFF;
++		}
++		else
++		{
++			counterMax = counter.mode.tar ? counter.target : 0xFFFFFFFF;
++		}
++		uint64 count = counter.count;
++		if(count >= counterMax) return 0;
++		uint64 ticks = (counterMax - count) * std::max<uint32>(clockRatio, 1);
++		ticks = (ticks > counter.clockRemain) ? (ticks - counter.clockRemain) : 0;
++		result = std::min(result, ticks);
++	}
++	return static_cast<uint32>(result);
++}
+diff --git a/Source/iop/Iop_RootCounters.h b/Source/iop/Iop_RootCounters.h
+--- a/Source/iop/Iop_RootCounters.h
++++ b/Source/iop/Iop_RootCounters.h
+@@ -36,6 +36,9 @@
+ 		void SaveState(Framework::CZipArchiveWriter&);
+ 
+ 		void Update(unsigned int);
++		//IOP cycles until a counter reaches its target or wraps (the idle stretch stops there: Update
++		//handles one wrap per call, and raises the interrupt then)
++		uint32 GetTicksToNextEvent() const;
+ 
+ 		uint32 ReadRegister(uint32);
+ 		uint32 WriteRegister(uint32, uint32);
+diff --git a/Source/iop/Iop_SubSystem.cpp b/Source/iop/Iop_SubSystem.cpp
+--- a/Source/iop/Iop_SubSystem.cpp
++++ b/Source/iop/Iop_SubSystem.cpp
+@@ -575,3 +575,19 @@
+ 	}
+ 	return executed;
+ }
++
++uint32 CSubSystem::GetIdleTicksToNextEvent()
++{
++	if(m_cpu.m_State.nHasException || !IsCpuIdle()) return 0;
++	if(m_intc.HasPendingInterrupt()) return 0;
++	//(an SPU DMA is resumed every g_dmaUpdateDelay cycles: only while its channel is active)
++	if(m_dmac.IsAnyChannelActive()) return 0;
++	uint64 result = std::min(m_counters.GetTicksToNextEvent(), m_bios->GetTicksToNextEvent());
++	if(((m_spuCore0.GetControl() | m_spuCore1.GetControl()) & CSpuBase::CONTROL_IRQ) != 0)
++	{
++		//As in CountTicks
++		int spuIrqDelay = (g_spuIrqAdaptive && m_spuIrqDelay) ? m_spuIrqDelay : g_spuIrqCheckDelay;
++		result = std::min<uint64>(result, static_cast<uint64>(std::max(spuIrqDelay - m_spuIrqUpdateTicks, 0)));
++	}
++	return static_cast<uint32>(result);
++}
+diff --git a/Source/iop/Iop_SubSystem.h b/Source/iop/Iop_SubSystem.h
+--- a/Source/iop/Iop_SubSystem.h
++++ b/Source/iop/Iop_SubSystem.h
+@@ -30,6 +30,9 @@
+ 		void Reset();
+ 		int ExecuteCpu(int);
+ 		bool IsCpuIdle();
++		//IOP cycles the idle IOP can be given in one slice: nothing it schedules (a counter target,
++		//a thread waking, a module command, an SPU IRQ check) comes sooner. 0: busy or unknown
++		uint32 GetIdleTicksToNextEvent();
+ 		//ExecuteCpu handles kernel calls and interrupt checks and goes on with its quota
+ 		//instead of returning after each one (on by default)
+ 		static inline bool g_stayInSlice = true;
+diff --git a/Source/iop/Iop_Usbd.h b/Source/iop/Iop_Usbd.h
+--- a/Source/iop/Iop_Usbd.h
++++ b/Source/iop/Iop_Usbd.h
+@@ -21,6 +21,10 @@
+ 		void LoadState(Framework::CZipArchiveReader&) override;
+ 
+ 		void CountTicks(uint32);
++		bool HasActiveDevices() const
++		{
++			return !m_activeDeviceIds.empty();
++		}
+ 
+ 		template <typename DeviceType>
+ 		DeviceType* GetDevice()
+diff --git a/Source/ee/PS2OS.cpp b/Source/ee/PS2OS.cpp
+--- a/Source/ee/PS2OS.cpp
++++ b/Source/ee/PS2OS.cpp
+@@ -293,6 +293,11 @@
+ 	       ((m_currentThreadId == m_idleThreadId) || m_idleEvaluator.IsIdle());
+ }
+ 
++bool CPS2OS::IsInIdleThread() const
++{
++	return m_ee.CanGenerateInterrupt() && (m_currentThreadId == m_idleThreadId);
++}
++
+ void CPS2OS::BootFromFile(const fs::path& execPath)
+ {
+ 	auto stream = [&]() -> std::unique_ptr<Framework::CStream> {
+diff --git a/Source/ee/PS2OS.h b/Source/ee/PS2OS.h
+--- a/Source/ee/PS2OS.h
++++ b/Source/ee/PS2OS.h
+@@ -33,6 +33,7 @@
+ 	void Release();
+ 
+ 	bool IsIdle() const;
++	bool IsInIdleThread() const; //IsIdle without the idle evaluator: no thread can run
+ 
+ 	void BootFromFile(const fs::path&);
+ 	void BootFromVirtualPath(const char*, const ArgumentList&);
+diff --git a/Source/PS2VM.cpp b/Source/PS2VM.cpp
+--- a/Source/PS2VM.cpp
++++ b/Source/PS2VM.cpp
+@@ -29,7 +29,6 @@
+ #include "AppConfig.h"
+ #include "PathUtils.h"
+ #include "ThreadUtils.h"
+-#include "iop/IopBios.h"
+ #include "iop/ioman/HardDiskDevice.h"
+ #include "iop/ioman/OpticalMediaDevice.h"
+ #include "iop/ioman/PreferenceDirectoryDevice.h"
+@@ -760,7 +759,8 @@
+ 		CPS2OS::g_hleIdleRequest = false;
+ 		if(hleIdle) EmuProfile::g_idleTriggers[EmuProfile::IDLE_HLE_POLL].fetch_add(1, std::memory_order_relaxed);
+ 		g_eeSlices++;
+-		if(hleIdle || m_ee->IsCpuIdle())
++		m_eeIdleLast = hleIdle || m_ee->IsCpuIdle();
++		if(m_eeIdleLast)
+ 		{
+ 			EmuProfile::CScope idleScope(EmuProfile::SECTION_EE_IDLE);
+ 			g_eeIdleSlices++;
+@@ -792,6 +792,26 @@
+ 	}
+ }
+ 
++int CPS2VM::GetIdleStretch()
++{
++	//A slice's events are handled at its end. Stretching k slices into one so that the next
++	//event falls at or after its end keeps each event in the same slice: the IOP's and EE's
++	//state at every handled event is the same, only the idle loops ran fewer times.
++	if((m_eeTickStep <= 0) || (m_iopTickStep <= 0)) return 1;
++	int64 cap = std::min<int64>(m_vblankTicks, m_spuUpdateTicks >> SPU_UPDATE_TICKS_PRECISION);
++	if(m_ee->m_gs && m_ee->m_gs->IsHBlankInterruptEnabled()) cap = std::min<int64>(cap, m_hblankTicks);
++	if(cap < 2 * m_eeTickStep) return 1;
++	cap = std::min<int64>(cap, m_ee->GetIdleTicksToNextEvent());
++	if(cap < 2 * m_eeTickStep) return 1;
++	int64 stretch = std::min<int64>(cap / m_eeTickStep, g_idleStretch);
++	if(!m_iop->IsCpuIdle()) return 1;
++	stretch = std::min<int64>(stretch, m_iop->GetIdleTicksToNextEvent() / m_iopTickStep);
++	if(stretch < 2) return 1;
++	g_stretchedSlices++;
++	g_stretchedSteps += stretch;
++	return static_cast<int>(stretch);
++}
++
+ void CPS2VM::UpdateIop()
+ {
+ #ifdef PROFILE
+@@ -1178,7 +1198,8 @@
+ 			}
+ 
+ 			{
+-				if(m_hblankTicks <= 0)
++				//(a stretched idle slice can pass several: the flag is set once per hblank, as before)
++				while(m_hblankTicks <= 0)
+ 				{
+ 					m_hblankTicks += m_hblankTicksTotal;
+ 					if(m_ee->m_gs)
+@@ -1239,15 +1260,30 @@
+ 					}
+ 				}
+ 
+-				m_eeExecutionTicks += m_eeTickStep;
+ 				if(ParallelIop::g_state.active.load(std::memory_order_relaxed))
+ 				{
++					m_eeExecutionTicks += m_eeTickStep;
+ 					GrantIop(m_iopTickStep);
+ 					UpdateEe();
+ 				}
+ 				else
+ 				{
+-					m_iopExecutionTicks += m_iopTickStep;
++					int stretch = 1;
++					if((g_idleStretch > 1) && m_eeIdleLast)
++					{
++						if(m_stretchSkip == 0 || ((m_stretchSkip-- & 15) == 0))
++						{
++							stretch = GetIdleStretch();
++							m_stretchHits += (stretch > 1);
++							if(++m_stretchChecks == 256)
++							{
++								if(m_stretchHits < 8) m_stretchSkip = 4096;
++								m_stretchChecks = m_stretchHits = 0;
++							}
++						}
++					}
++					m_eeExecutionTicks += m_eeTickStep * stretch;
++					m_iopExecutionTicks += m_iopTickStep * stretch;
+ 					UpdateEe();
+ 					UpdateIop();
+ 				}
+diff --git a/Source/PS2VM.h b/Source/PS2VM.h
+--- a/Source/PS2VM.h
++++ b/Source/PS2VM.h
+@@ -177,6 +177,11 @@
+ 	void ReloadSpuBlockCountImpl();
+ 
+ 	void UpdateEe();
++	int GetIdleStretch();
++	//Checks that found no room to stretch cost time each idle slice: where few succeed, check one
++	//idle slice in 16 for a while (stretching less often changes nothing but speed)
++	uint32 m_stretchChecks = 0, m_stretchHits = 0, m_stretchSkip = 0;
++	bool m_eeIdleLast = false; //the last EE slice ended idle
+ 	void UpdateIop();
+ 	void UpdateSpu();
+ 
+@@ -191,6 +196,12 @@
+ public:
+ 	//Set before the VM starts (Vita: iop_thread). g_iopThreadInit runs first on that thread.
+ 	static inline uint64 g_eeSlices = 0, g_eeIdleSlices = 0; //UpdateEe passes, and those ending with the EE idle (diagnostics)
++	//idle_stretch: while the EE and IOP are both idle and nothing is in flight, a slice is up to
++	//this many slices long, ending no later than the next scheduled event (timers, counters,
++	//thread wake-ups, vblank, SPU blocks): each is handled at the same emulated time as with
++	//normal slices, with fewer passes through the idle loops and the per-slice bookkeeping
++	static inline int g_idleStretch = 8;
++	static inline uint64 g_stretchedSlices = 0, g_stretchedSteps = 0; //stretched slices, and the normal slices they replaced
+ 	static inline bool g_parallelIop = false;
+ 	static inline std::function<void()> g_iopThreadInit;
+ 	//Credit (in IOP slices) that wakes the parked IOP thread, and at which the EE thread waits for it
+diff --git a/Source/ee/SIF.h b/Source/ee/SIF.h
+--- a/Source/ee/SIF.h
++++ b/Source/ee/SIF.h
+@@ -22,6 +22,10 @@
+ 	void Reset();
+ 
+ 	void CountTicks(uint32);
++	bool HasPendingWork() const
++	{
++		return (m_pendingBinds.load(std::memory_order_relaxed) != 0) || (m_queuedPackets.load(std::memory_order_relaxed) != 0);
++	}
+ 	void MarkPacketProcessed();
+ 
+ 	void RegisterModule(uint32, CSifModule*);
+diff --git a/Source/ee/Timer.cpp b/Source/ee/Timer.cpp
+--- a/Source/ee/Timer.cpp
++++ b/Source/ee/Timer.cpp
+@@ -98,6 +98,41 @@
+ 	}
+ }
+ 
++uint32 CTimer::GetTicksToNextEvent() const
++{
++	uint32 result = UINT32_MAX;
++	for(unsigned int i = 0; i < MAX_TIMER; i++)
++	{
++		const auto& timer = m_timer[i];
++		if(!(timer.nMODE & MODE_COUNT_ENABLE)) continue;
++		//As in Count
++		uint32 divider = 1;
++		switch(timer.nMODE & MODE_CLOCK_SELECT)
++		{
++		case MODE_CLOCK_SELECT_BUSCLOCK:
++			divider = 1 * 2;
++			break;
++		case MODE_CLOCK_SELECT_BUSCLOCK16:
++			divider = 16 * 2;
++			break;
++		case MODE_CLOCK_SELECT_BUSCLOCK256:
++			divider = 256 * 2;
++			break;
++		case MODE_CLOCK_SELECT_EXTERNAL:
++			if(!m_gs) return 0;
++			divider = PS2::EE_CLOCK_FREQ / m_gs->GetCrtHSyncFrequency();
++			break;
++		}
++		uint32 compare = (timer.nCOMP == 0) ? 0x10000 : timer.nCOMP;
++		uint32 target = (timer.nCOUNT < compare) ? compare : 0x10000;
++		if(timer.nCOUNT >= target) return 0;
++		uint64 ticks = static_cast<uint64>(target - timer.nCOUNT) * divider;
++		ticks = (ticks > timer.clockRemain) ? (ticks - timer.clockRemain) : 0;
++		if(ticks < result) result = static_cast<uint32>(ticks);
++	}
++	return result;
++}
++
+ uint32 CTimer::GetRegister(uint32 nAddress)
+ {
+ 	DisassembleGet(nAddress);
+diff --git a/Source/ee/Timer.h b/Source/ee/Timer.h
+--- a/Source/ee/Timer.h
++++ b/Source/ee/Timer.h
+@@ -56,6 +56,9 @@
+ 	void Reset();
+ 
+ 	void Count(unsigned int);
++	//EE cycles until a running timer reaches its compare value or wraps (the idle stretch stops
++	//there: Count handles one of each per call, and raises the interrupt then)
++	uint32 GetTicksToNextEvent() const;
+ 
+ 	uint32 GetRegister(uint32);
+ 	void SetRegister(uint32, uint32);
+diff --git a/Source/ee/Vif.h b/Source/ee/Vif.h
+--- a/Source/ee/Vif.h
++++ b/Source/ee/Vif.h
+@@ -86,6 +86,10 @@
+ 	virtual uint32 ReceiveDMA(uint32, uint32, uint32, bool);
+ 
+ 	bool IsWaitingForProgramEnd() const;
++	bool HasInterruptDelay() const
++	{
++		return m_interruptDelayTicks != 0;
++	}
+ 
+ 	//Asynchronous VIF1 (VU1 worker): process a copy of DMA data. Continue returns true once
+ 	//all of it was taken, false when VIF1 stalls (the worker tries again when the EE resumes it).
+diff --git a/Source/ee/Ee_SubSystem.cpp b/Source/ee/Ee_SubSystem.cpp
+--- a/Source/ee/Ee_SubSystem.cpp
++++ b/Source/ee/Ee_SubSystem.cpp
+@@ -287,11 +287,16 @@
+ 
+ 	m_statusRegisterCheckers.clear();
+ 	m_isIdle = false;
++	m_idleFromIo = false;
++	m_lastIdlePc = MIPS_INVALID_PC;
++	m_idleRepeat = false;
+ }
+ 
+ int CSubSystem::ExecuteCpu(int quota)
+ {
+ 	m_isIdle = false;
++	m_idleFromIo = false;
++	m_idleRepeat = false;
+ 	//relay_thread: this thread holds the GS front end lock except while EE code runs
+ 	if(GsFrontLock::g_enabled && !GsFrontLock::HeldHere()) GsFrontLock::Lock();
+ 	int executed = 0;
+@@ -358,6 +363,8 @@
+ 		case MIPS_EXCEPTION_IDLE:
+ 		{
+ 			m_isIdle = true;
++			m_idleRepeat = (m_EE.m_State.nPC == m_lastIdlePc);
++			m_lastIdlePc = m_EE.m_State.nPC;
+ 			m_EE.m_State.nHasException = MIPS_EXCEPTION_NONE;
+ 		}
+ 		break;
+@@ -756,6 +763,7 @@
+ 				if(checkCount == checkCountMax)
+ 				{
+ 					m_EE.m_State.nHasException = MIPS_EXCEPTION_IDLE;
++					m_idleFromIo = true;
+ 					auto source = EmuProfile::IDLE_VIF_GIF;
+ 					if(nAddress == CINTC::INTC_STAT) source = EmuProfile::IDLE_INTC;
+ 					else if(nAddress == CGSHandler::GS_CSR) source = EmuProfile::IDLE_GS_CSR;
+@@ -1187,3 +1195,19 @@
+ 	m_vpu1->WaitPath3Delivered();
+ 	m_dmac.ResumeDMA2();
+ }
++
++uint32 CSubSystem::GetIdleTicksToNextEvent()
++{
++	//Only a wait that cannot end by itself: the idle thread, or a loop over memory nothing else
++	//writes now. The idle evaluator's guesses (threads passing a semaphore) and status register
++	//loops do work or see time pass each slice
++	if(!m_os->IsInIdleThread() && !(m_isIdle && m_idleRepeat && !m_idleFromIo)) return 0;
++	if(m_EE.m_State.nHasException) return 0;
++	if(m_intc.IsInterruptPending()) return 0;
++	if(m_dmac.IsAnyChannelRunning() || m_dmac.IsInterruptPending()) return 0;
++	if(m_vpu0->IsVuRunning() || m_vpu1->IsVuRunning()) return 0;
++	if(m_vpu0->GetVif().HasInterruptDelay() || m_vpu1->GetVif().HasInterruptDelay()) return 0;
++	if(m_vpu1->IsAsync() && !m_vpu1->IsAsyncQuiet()) return 0;
++	if(m_ipu.IsCommandActive() || m_sif.HasPendingWork()) return 0;
++	return m_timer.GetTicksToNextEvent();
++}
+diff --git a/Source/ee/Ee_SubSystem.h b/Source/ee/Ee_SubSystem.h
+--- a/Source/ee/Ee_SubSystem.h
++++ b/Source/ee/Ee_SubSystem.h
+@@ -30,6 +30,9 @@
+ 		void Reset(uint32);
+ 		int ExecuteCpu(int);
+ 		bool IsCpuIdle() const;
++		//EE cycles the idle EE can be given in one slice: no timer event comes sooner and no DMA,
++		//VIF, IPU or SIF work is in flight. 0: busy or unknown
++		uint32 GetIdleTicksToNextEvent();
+ 		void WaitVu1WhileIdle();
+ 		//ExecuteCpu handles kernel calls and interrupt checks and goes on with its quota
+ 		//instead of returning after each one (on by default)
+@@ -156,6 +159,11 @@
+ 
+ 		StatusRegisterCheckerMap m_statusRegisterCheckers;
+ 		bool m_isIdle = false;
++		bool m_idleFromIo = false; //m_isIdle came from a status register wait (not a memory wait)
++		//A loop wait is a pure wait only when this slice ended at the same loop head as the last idle
++		//slice: an idle-loop block flags idle on its exit too, when the loop has just been left
++		uint32 m_lastIdlePc = MIPS_INVALID_PC;
++		bool m_idleRepeat = false;
+ 
+ 		CMA_VU m_MAVU0;
+ 		CMA_VU m_MAVU1;
+diff --git a/Source/gs/GSHandler.h b/Source/gs/GSHandler.h
+--- a/Source/gs/GSHandler.h
++++ b/Source/gs/GSHandler.h
+@@ -847,6 +847,11 @@
+ 	static std::string DisassembleWrite(uint8, uint64);
+ 
+ 	void SetHBlank();
++	//An hblank raises the GS interrupt (HSINT not masked in IMR)
++	bool IsHBlankInterruptEnabled() const
++	{
++		return (((~m_nIMR >> 8) & 0x1F) & CSR_HSYNC_INT) != 0;
++	}
+ 	void SetVBlank();
+ 	void ResetVBlank();
+ 

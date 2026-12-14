@@ -82,6 +82,15 @@ public:
 	//budget was checked only when an entry was made, so up to MAX_TEXTURES decoded entries were
 	//kept whatever their size: Sonic Riders' menus grew the Vita heap past 240 MB (std::bad_alloc)
 	static inline bool g_lazyBudget = true;
+	//texture_tile_reset (on): a texture whose pages do not make whole rows of its buffer (wider than the buffer)
+	//drops only the tiles in pages written since its decode, not all of them
+	static inline bool g_tileReset = true;
+	//texture_region_decode (on): a texture sampled in a smaller region (clamped) decodes only that region's tiles
+	static inline bool g_regionDecode = true;
+	static inline uint64 g_regionDecodes = 0, g_fullDecodes = 0;
+	static inline uint64 g_sourceTiles16 = 0, g_sourceTiles32 = 0; //tiles filled from 16 bit image sources, from movie pictures
+	static inline size_t g_source16Bytes = 1u << 20; //most bytes of 16 bit image sources kept (the oldest go first)
+	static inline size_t g_source16Peak = 0;
 	static inline uint64 g_texelBytesPeak = 0, g_lazyEvictions = 0;
 
 	class CTexture
@@ -146,6 +155,8 @@ public:
 		void DecodeAll();
 		// Same for the tiles of rows [v0, v1) only.
 		void DecodeRows(uint32 v0, uint32 v1);
+		// Same for the tiles holding texels [u0, u1) x [v0, v1) only.
+		void DecodeRegion(uint32 u0, uint32 u1, uint32 v0, uint32 v1);
 		const uint32* Texels() const
 		{
 			return m_texels.data();
@@ -197,7 +208,7 @@ public:
 	// MarkBytesWritten: decodes of CT32 textures at the same base and width copy those
 	// texels from there instead of de-swizzling GS memory, until something else writes
 	// over them.
-	void AddPictureSource(uint32 dbp, uint32 dbw, uint32 x, uint32 y, uint32 w, uint32 h, std::shared_ptr<const uint8> data);
+	void AddPictureSource(uint32 psm, uint32 dbp, uint32 dbw, uint32 x, uint32 y, uint32 w, uint32 h, std::shared_ptr<const uint8> data);
 
 	struct PICTURE_RECT
 	{
@@ -253,6 +264,7 @@ private:
 
 	struct PICTURE_SOURCE
 	{
+		uint32 psm = 0; //PSMCT32 (movie pictures), PSMCT16 or PSMCT16S (image_sources)
 		uint32 dbp = 0, dbw = 0, x = 0, y = 0, w = 0, h = 0;
 		uint32 start = 0, end = 0; //GS memory bytes it may span (whole page rows)
 		std::shared_ptr<const uint8> data;
@@ -268,7 +280,7 @@ private:
 	bool m_pendingWrite = false;
 	uint32 m_pendingStart = 0, m_pendingSize = 0;
 	void ApplyPendingWrite();
-	// Fills the tiles of a CT32 texture that picture sources cover; returns how many
+	// Fills the tiles of a CT32 or CT16(S) texture that picture sources cover
 	void FillFromPictures(CTexture&);
 	uint64 HashPages(const CTexture&) const;
 

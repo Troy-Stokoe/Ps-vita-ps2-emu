@@ -485,6 +485,12 @@ int main(int argc, char** argv)
 		else if(!std::strcmp(argv[i], "--no-path3-past-stall")) CVpu::g_path3PastStall = false; //GIF DMA data queued behind a stalled VIF1 packet waits for it
 		else if(!std::strcmp(argv[i], "--no-poll-loop-idle")) CEeBasicBlock::g_pollLoopIdle = false; //polling loops over several blocks (timeouts) are not idle (the default)
 		else if(!std::strcmp(argv[i], "--poll-loop-idle")) CEeBasicBlock::g_pollLoopIdle = true; //polling loops over several blocks (timeouts) are idle
+		else if(!std::strcmp(argv[i], "--no-picture-textures")) CGSH_Hardware::g_pictureTextures = false; //movie pictures and 16 bit images decoded from GS memory, not from their sources
+		else if(!std::strcmp(argv[i], "--no-image-sources")) CGSHandler::g_imageSources = false; //whole 16 bit image transfers are not kept as their textures' source
+		else if(!std::strcmp(argv[i], "--image-source-kb") && (i + 1 < argc)) CTextureCache::g_source16Bytes = static_cast<size_t>(std::atoi(argv[++i])) << 10; //most KB of 16 bit image sources kept
+		else if(!std::strcmp(argv[i], "--no-texture-tile-reset")) CTextureCache::g_tileReset = false; //a texture wider than its buffer drops all its tiles at a write to any of its pages
+		else if(!std::strcmp(argv[i], "--no-poll-loop-flag")) CEeBasicBlock::g_pollLoopFlag = false; //polling loops with no counter are not idle unless --poll-loop-idle
+		else if(!std::strcmp(argv[i], "--idle-stretch") && (i + 1 < argc)) CPS2VM::g_idleStretch = std::max(1, std::atoi(argv[++i])); //idle EE and IOP slices up to N slices long, ending by the next event (8; 1: off)
 		else if(!std::strcmp(argv[i], "--no-poll-loop-calls")) CEeBasicBlock::g_pollLoopCalls = false; //polling loops calling constant-returning functions are not idle
 		else if(!std::strcmp(argv[i], "--vu1-async-no-p3sync")) CVpu::g_asyncPath3Sync = false; //PATH3 does not wait for queued VIF1 work
 		else if(!std::strcmp(argv[i], "--vu1-async-no-p3queue")) CVpu::g_asyncPath3Queue = false; //PATH3 waits for queued VIF1 work instead of queueing after it
@@ -704,7 +710,6 @@ int main(int argc, char** argv)
 			}
 		}
 		if(statsFile) std::fclose(statsFile);
-		mpegHle.Disable();
 		if(Re4Skin::g_stats.verified != 0) Re4Skin::WriteReport("skinverify.txt");
 		else if(!Vu1Capture::g_dir.empty()) Vu1Capture::Write();
 		else if(CVpu::g_programHook) Vu1Verify::Write("vu1verify.txt");
@@ -736,6 +741,7 @@ int main(int argc, char** argv)
 		auto threadUsage = ThreadProfiler::Sample();
 		auto profile = session.TakeProfile();
 		session.Pause();
+		mpegHle.Disable(); //after the pause: the emulation thread's vblank hook reads EE RAM through it
 		std::printf("emulation thread (%u samples):", profile.samples);
 		for(unsigned int i = 0; i < EmuProfile::SECTION_COUNT; i++)
 			if(profile.share[i] >= 0.005f) std::printf(" %s %.0f%%", EmuProfile::GetSectionName(i), profile.share[i] * 100.0f);
@@ -906,6 +912,7 @@ int main(int argc, char** argv)
 		if(CGSH_Hardware::g_re4SkipDof) std::printf("draws skipped (re4_skip_dof): %llu\n", (unsigned long long)CGSH_Hardware::g_skippedDraws);
 #endif
 			std::printf("EE slices: %llu, %llu idle; polling loops compiled as idle: %u\n", (unsigned long long)CPS2VM::g_eeSlices, (unsigned long long)CPS2VM::g_eeIdleSlices, CEeBasicBlock::g_pollLoopBlocks);
+			std::printf("idle stretch: %llu stretched slices in place of %llu\n", (unsigned long long)CPS2VM::g_stretchedSlices, (unsigned long long)CPS2VM::g_stretchedSteps);
 			std::printf("VIF0/VIF1 i-bits %llu/%llu, interrupts %llu/%llu, STC writes %llu/%llu\n", (unsigned long long)CVif::g_intBits[0], (unsigned long long)CVif::g_intBits[1], (unsigned long long)CVif::g_intRaised[0],
 			            (unsigned long long)CVif::g_intRaised[1], (unsigned long long)CVif::g_stcWrites[0], (unsigned long long)CVif::g_stcWrites[1]);
 		if(CVpu::g_asyncVif1)
@@ -1008,6 +1015,7 @@ int main(int argc, char** argv)
 		{
 			std::printf("host to local transfers: %llu, changing no byte of GS memory: %llu\n", (unsigned long long)CGSH_Hardware::g_transfersInTotal, (unsigned long long)CGSH_Hardware::g_unchangedTransfersTotal);
 			std::printf("alpha CLUT passes: %llu, results reused: %llu\n", (unsigned long long)CGSH_Hardware::g_alphaClutPassesTotal, (unsigned long long)CGSH_Hardware::g_alphaClutReuses);
+			std::printf("texture decodes: %llu of a region, %llu whole; tiles from 16 bit sources %llu (most kept %zu KB), from movie pictures %llu\n", (unsigned long long)CTextureCache::g_regionDecodes, (unsigned long long)CTextureCache::g_fullDecodes, (unsigned long long)CTextureCache::g_sourceTiles16, CTextureCache::g_source16Peak >> 10, (unsigned long long)CTextureCache::g_sourceTiles32);
 			std::printf("solid read-backs: %llu (%llu pixels), colours learned %llu, pixels differing from the GPU %llu\n", (unsigned long long)CGSH_Hardware::g_solidReadbacks, (unsigned long long)CGSH_Hardware::g_solidReadbackPixels, (unsigned long long)CGSH_Hardware::g_solidLearned, (unsigned long long)CGSH_Hardware::g_solidReadbackMismatches);
 			std::printf("solid colours not learned (read-back not one colour): %llu; first difference at %u,%u: GPU %08X, written %08X\n", (unsigned long long)CGSH_Hardware::g_solidLearnFailures, CGSH_Hardware::g_solidFirstMismatch[0], CGSH_Hardware::g_solidFirstMismatch[1], CGSH_Hardware::g_solidFirstMismatch[2], CGSH_Hardware::g_solidFirstMismatch[3]);
 			std::printf("solid uploads: %llu (%llu pixels), pixels differing from memory %llu\n", (unsigned long long)CGSH_Hardware::g_solidUploads, (unsigned long long)CGSH_Hardware::g_solidUploadPixels, (unsigned long long)CGSH_Hardware::g_solidUploadMismatches);

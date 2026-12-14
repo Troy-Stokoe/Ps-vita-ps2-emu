@@ -186,6 +186,8 @@ public:
 		GPU_PART_DRAWS_FF,        //not times: draw calls (count = value) by fixed function batches,
 		GPU_PART_DRAWS_PROGRAM,   //batches with a program,
 		GPU_PART_DRAWS_RETAINED,  //retained world draws
+		GPU_PART_DISPLAY_CONVERT, //flip from GS memory: the picture read out of GS memory
+		GPU_PART_DISPLAY_UPLOAD,  //flip from GS memory: the picture given to the GPU
 		GPU_PART_COUNT
 	};
 	struct GPU_TIMES
@@ -217,9 +219,9 @@ protected:
 	void OnDraw(CSoftwareRasterizer::PRIMITIVE_KIND, const CSoftwareRasterizer::VERTEX*) override;
 	void OnDrawStripTriangle(const CSoftwareRasterizer::VERTEX*, bool continues) override;
 	// Movie pictures' texels come from the decoder's buffer, not from GS memory (TextureCache)
-	void OnImageDataSource(uint32 dbp, uint32 dbw, uint32 x, uint32 y, uint32 w, uint32 h, const std::shared_ptr<const uint8>& data) override
+	void OnImageDataSource(uint32 psm, uint32 dbp, uint32 dbw, uint32 x, uint32 y, uint32 w, uint32 h, const std::shared_ptr<const uint8>& data) override
 	{
-		if(g_pictureTextures) m_textureCache.AddPictureSource(dbp, dbw, x, y, w, h, data);
+		if(g_pictureTextures) m_textureCache.AddPictureSource(psm, dbp, dbw, x, y, w, h, data);
 	}
 
 public:

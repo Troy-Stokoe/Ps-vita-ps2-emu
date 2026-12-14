@@ -3301,7 +3301,14 @@ void CGSH_Hardware::BindTexture()
 		if(!glTexture.texture) g_texUploadNew++;
 		else g_texUploadGen++;
 		uint64 decodeStart = NowUs();
-		texture->DecodeAll();
+		//(only the tiles the copy below takes, when it takes a part: CT32 keeps its page-order decode)
+		bool regionOnly = CTextureCache::g_regionDecode && ((regionU.size != s.tw) || (regionV.size != s.th)) &&
+		                  (s.tpsm != CGSHandler::PSMCT32) && (s.tpsm != CGSHandler::PSMCT32_UNK);
+		if(regionOnly)
+			texture->DecodeRegion(regionU.origin, regionU.origin + regionU.size, regionV.origin, regionV.origin + regionV.size);
+		else
+			texture->DecodeAll();
+		(regionOnly ? CTextureCache::g_regionDecodes : CTextureCache::g_fullDecodes)++;
 		GetTimes().texDecodeUs += NowUs() - decodeStart;
 		GetTimes().partUs[GPU_PART_TEX_DECODE] += NowUs() - decodeStart;
 		if(!glTexture.texture) glTexture.texture = NewTexture();
@@ -7246,6 +7253,23 @@ void CGSH_Hardware::WriteFrameDump(const uint32* pixels, uint32 width, uint32 he
 	std::fclose(file);
 }
 
+//16 bit colours to opaque 32 bit ones, 4 at a time (NEON on the Vita)
+static void Color16ToOpaque32(const uint16* in, uint32* out, uint32 n)
+{
+	typedef uint16 V4U16 __attribute__((vector_size(8)));
+	typedef uint32 V4U32 __attribute__((vector_size(16)));
+	uint32 i = 0;
+	for(; i + 4 <= n; i += 4)
+	{
+		V4U16 c16;
+		std::memcpy(&c16, in + i, sizeof(c16));
+		V4U32 c = __builtin_convertvector(c16, V4U32);
+		V4U32 rgb = ((c & 0x001F) << 3) | ((c & 0x03E0) << 6) | ((c & 0x7C00) << 9) | 0xFF000000;
+		std::memcpy(out + i, &rgb, sizeof(rgb));
+	}
+	for(; i < n; i++) out[i] = GsMemory::Color16To32(in[i]) | 0xFF000000;
+}
+
 void CGSH_Hardware::FlipImpl(const DISPLAY_INFO& dispInfo)
 {
 	ROUND_TRIP_CAUSE roundTripCause(m_roundTripCause, 12);
@@ -7321,6 +7345,7 @@ void CGSH_Hardware::FlipImpl(const DISPLAY_INFO& dispInfo)
 			uint32 pageRows = ((layer.offsetY + height) + surface.phMask) >> surface.phShift;
 			if(g_readbackLiveness) LivenessRead(layer.bufPtr, std::max<uint32>(surface.pagesPerRow, 1) * pageRows * 8192, 4);
 			DownloadTargetsOverlapping(layer.bufPtr, std::max<uint32>(surface.pagesPerRow, 1) * pageRows * 8192);
+			uint64 convertStart = NowUs();
 			m_frameBuffer.resize(width * height);
 			bool is16 = (layer.psm == CGSHandler::PSMCT16) || (layer.psm == CGSHandler::PSMCT16S);
 			bool is32 = (layer.psm == CGSHandler::PSMCT32) || (layer.psm == CGSHandler::PSMCT24);
@@ -7334,6 +7359,15 @@ void CGSH_Hardware::FlipImpl(const DISPLAY_INFO& dispInfo)
 					uint32 rowBase = surface.RowBase(gsY);
 					const uint32* rowTable = surface.RowTable(gsY);
 					uint32* dst = m_frameBuffer.data() + y * width;
+					if(is16)
+					{
+						//the row's texels first, then all converted at once
+						uint16 row[1024];
+						for(uint32 x = 0; x < width; x++)
+							row[x] = *reinterpret_cast<const uint16*>(m_pRAM + surface.Offset(rowBase, rowTable, (layer.offsetX + x) & 2047));
+						Color16ToOpaque32(row, dst, width);
+						continue;
+					}
 					for(uint32 x = 0; x < width; x++)
 					{
 						uint32 offset = surface.Offset(rowBase, rowTable, (layer.offsetX + x) & 2047);
@@ -7348,12 +7382,17 @@ void CGSH_Hardware::FlipImpl(const DISPLAY_INFO& dispInfo)
 					for(uint32 x = 0; x < width; x++)
 						m_frameBuffer[x + y * width] = CSoftwareRasterizer::ReadColor32(m_pRAM, layer.psm, layer.bufPtr, bufWidth, layer.offsetX + x, layer.offsetY + y) | 0xFF000000;
 			}
+			uint64 uploadStart = NowUs();
+			GetTimes().partUs[GPU_PART_DISPLAY_CONVERT] += uploadStart - convertStart;
 			if(!m_frameDumpPath.empty()) WriteFrameDump(m_frameBuffer.data(), width, height);
+			//A whole image of the picture's size: updating part of a larger texture the GPU still reads
+			//copied all of it out of GPU memory first (4 MB, tens of ms on the Vita each flip)
 			BindTex(m_displayUploadTexture);
-			Dev().UpdateTexture(CurrentTex(), 0, 0, width, height, m_frameBuffer.data(), 0);
+			Dev().SetTextureImage(CurrentTex(), width, height, m_frameBuffer.data());
+			GetTimes().partUs[GPU_PART_DISPLAY_UPLOAD] += NowUs() - uploadStart;
 			m_display.texture = m_displayUploadTexture;
-			m_display.textureWidth = 1024;
-			m_display.textureHeight = 1024;
+			m_display.textureWidth = width;
+			m_display.textureHeight = height;
 			m_display.x = 0;
 			m_display.y = 0;
 			m_display.width = width;

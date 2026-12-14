@@ -89,6 +89,21 @@ void CTextureCache::Reset(CTexture& texture)
 			for(uint32 i = tileBegin; i < tileEnd; i++) texture.m_tileValid[i].store(0, std::memory_order_relaxed);
 		}
 	}
+	else if(g_tileReset && texture.m_hasSurface && !surface.nibbles && ((texture.m_key.tbp & ((1u << GS_SURFACE::PAGE_SHIFT) - 1)) == 0))
+	{
+		//A texture wider than its buffer (Namco Museum: a 640 pixel picture in a 1024 wide texture)
+		//reaches pages of the next page row: tile by tile, each in one page, as Offset addresses it
+		uint32 basePage = texture.m_key.tbp >> GS_SURFACE::PAGE_SHIFT;
+		for(uint32 ty = 0; ty < tilesH; ty++)
+		{
+			uint32 rowPage = basePage + ((ty * 8) >> surface.phShift) * pagesPerRow;
+			for(uint32 tx = 0; tx < texture.m_tilesW; tx++)
+			{
+				uint32 page = (rowPage + ((tx * 8) >> surface.pwShift)) & (PAGE_COUNT - 1);
+				if(m_pageStamps[page] > texture.m_decodeStamp) texture.m_tileValid[ty * texture.m_tilesW + tx].store(0, std::memory_order_relaxed);
+			}
+		}
+	}
 	else
 	{
 		for(uint32 i = 0; i < texture.m_tileCount; i++)
@@ -182,11 +197,14 @@ void CTextureCache::ApplyPendingWrite()
 	                       m_pictureSources.end());
 }
 
-void CTextureCache::AddPictureSource(uint32 dbp, uint32 dbw, uint32 x, uint32 y, uint32 w, uint32 h, std::shared_ptr<const uint8> data)
+void CTextureCache::AddPictureSource(uint32 psm, uint32 dbp, uint32 dbw, uint32 x, uint32 y, uint32 w, uint32 h, std::shared_ptr<const uint8> data)
 {
 	GS_SURFACE surface;
-	if(!data || (w == 0) || (h == 0) || !surface.Init(CGSHandler::PSMCT32, dbp, dbw)) return;
+	bool psm16 = (psm == CGSHandler::PSMCT16) || (psm == CGSHandler::PSMCT16S);
+	if(!psm16) psm = CGSHandler::PSMCT32;
+	if(!data || (w == 0) || (h == 0) || !surface.Init(psm, dbp, dbw)) return;
 	PICTURE_SOURCE added;
+	added.psm = psm;
 	added.dbp = dbp;
 	added.dbw = dbw;
 	added.x = x;
@@ -195,6 +213,8 @@ void CTextureCache::AddPictureSource(uint32 dbp, uint32 dbw, uint32 x, uint32 y,
 	added.h = h;
 	added.start = surface.RowBase(y);
 	added.end = surface.RowBase(y + h - 1) + (surface.pagesPerRow << GS_SURFACE::PAGE_SHIFT);
+	//(a rectangle wider than its buffer reaches pages of the next page rows)
+	added.end = std::max(added.end, surface.RowBase(y + h - 1) + ((((x + w - 1) >> surface.pwShift) + 1) << GS_SURFACE::PAGE_SHIFT));
 	added.data = std::move(data);
 	// The transfer that wrote it (pending) overwrote only its own rectangle among the
 	// sources on the same buffer; others it may overlap go.
@@ -205,7 +225,7 @@ void CTextureCache::AddPictureSource(uint32 dbp, uint32 dbw, uint32 x, uint32 y,
 		m_pictureSources.erase(std::remove_if(m_pictureSources.begin(), m_pictureSources.end(),
 		                                      [&](const PICTURE_SOURCE& source) {
 			                                      if(!((source.start < end) && (start < source.end))) return false;
-			                                      if((source.dbp != dbp) || (source.dbw != dbw)) return true;
+			                                      if((source.psm != psm) || (source.dbp != dbp) || (source.dbw != dbw)) return true;
 			                                      return (source.x < x + w) && (x < source.x + source.w) && (source.y < y + h) && (y < source.y + source.h);
 		                                      }),
 		                       m_pictureSources.end());
@@ -219,69 +239,186 @@ void CTextureCache::AddPictureSource(uint32 dbp, uint32 dbw, uint32 x, uint32 y,
 	                       m_pictureSources.end());
 	if(m_pictureSources.size() >= MAX_PICTURE_SOURCES) m_pictureSources.erase(m_pictureSources.begin());
 	m_pictureSources.push_back(std::move(added));
+	//16 bit sources (copies of game uploads) under g_source16Bytes, the oldest go first: the Vita
+	//has a few MB of heap free in a game (4 MB here left Resident Evil 4 under 1 MB free)
+	size_t bytes16 = 0;
+	for(const auto& source : m_pictureSources)
+	{
+		if(source.psm != CGSHandler::PSMCT32) bytes16 += static_cast<size_t>(source.w) * source.h * 2;
+	}
+	g_source16Peak = std::max(g_source16Peak, std::min(bytes16, g_source16Bytes));
+	for(auto it = m_pictureSources.begin(); (bytes16 > g_source16Bytes) && (it != m_pictureSources.end());)
+	{
+		if(it->psm == CGSHandler::PSMCT32)
+		{
+			++it;
+			continue;
+		}
+		bytes16 -= static_cast<size_t>(it->w) * it->h * 2;
+		it = m_pictureSources.erase(it);
+	}
+}
+
+// n PSMCT16 texels (in order, unaligned) to 32 bit ones with TEXA, as DecodeSpan's PSMCT16.
+// Four at a time with GCC vector types (NEON on the Vita, SSE on the PC): about 25 cycles a
+// texel on the Vita one at a time, and a game redrawing a 16 bit picture every frame (Namco
+// Museum: 120k texels) spent a third of the GS thread here.
+static void Convert16Span(const uint8* in, uint32* out, uint32 n, uint32 ta0, uint32 ta1, bool aem)
+{
+	typedef uint16 V4U16 __attribute__((vector_size(8)));
+	typedef uint32 V4U32 __attribute__((vector_size(16)));
+	const V4U32 ta0v = {ta0, ta0, ta0, ta0};
+	const V4U32 ta1v = {ta1, ta1, ta1, ta1};
+	const V4U32 aemMask = aem ? V4U32{~0u, ~0u, ~0u, ~0u} : V4U32{0, 0, 0, 0};
+	uint32 i = 0;
+	for(; i + 4 <= n; i += 4)
+	{
+		V4U16 c16;
+		std::memcpy(&c16, in + i * 2, sizeof(c16));
+		V4U32 c = __builtin_convertvector(c16, V4U32);
+		V4U32 rgb = ((c & 0x001F) << 3) | ((c & 0x03E0) << 6) | ((c & 0x7C00) << 9);
+		V4U32 high = (V4U32)((c & 0x8000) != 0);
+		V4U32 zero = (V4U32)((c & 0x7FFF) == 0) & aemMask;
+		V4U32 alpha = (high & ta1v) | (~high & ~zero & ta0v);
+		V4U32 result = rgb | alpha;
+		std::memcpy(out + i, &result, sizeof(result));
+	}
+	for(; i < n; i++)
+	{
+		uint32 color16 = in[i * 2] | (in[i * 2 + 1] << 8);
+		uint32 rgb = ((color16 & 0x001F) << 3) | ((color16 & 0x03E0) << 6) | ((color16 & 0x7C00) << 9);
+		uint32 alpha = (color16 & 0x8000) ? ta1 : ((aem && ((color16 & 0x7FFF) == 0)) ? 0 : ta0);
+		out[i] = rgb | alpha;
+	}
 }
 
 void CTextureCache::FillFromPictures(CTexture& texture)
 {
 	ApplyPendingWrite();
 	const auto& key = texture.m_key;
-	// Spans of invalid tiles a source covers, per tile row; written row by row so that
-	// the texels are written in order (tile by tile, each 32 byte piece lands 2 KB from
-	// the previous one: as slow as de-swizzling).
-	struct SPAN
+	bool texture16 = (key.tpsm == CGSHandler::PSMCT16) || (key.tpsm == CGSHandler::PSMCT16S);
+	uint32 bytesPerTexel = texture16 ? 2 : 4;
+	// The invalid tiles a source holds, per tile row; written row by row so that the texels
+	// are written in order (tile by tile, each 32 byte piece lands 2 KB from the previous
+	// one: as slow as de-swizzling).
+	struct PIECE
 	{
-		const uint32* texels;
-		uint32 sourceX, sourceY, sourceW;
-		uint32 tx0, tx1;
+		uint32 tx;
+		const uint8* data; //the tile's first texel in the source
+		uint32 stride;     //bytes from one source row to the next
 	};
 	uint32 tilesH = texture.m_tileCount / texture.m_tilesW;
-	std::vector<std::vector<SPAN>> rows(tilesH);
-	for(const auto& source : m_pictureSources)
-	{
-		if((source.dbp != key.tbp) || (source.dbw != key.tbw)) continue;
-		// Whole 8x8 tiles inside both the source and the texture
-		uint32 tx0 = (source.x + 7) / 8, ty0 = (source.y + 7) / 8;
-		uint32 tx1 = std::min(source.x + source.w, key.tw) / 8, ty1 = std::min(std::min(source.y + source.h, key.th) / 8, tilesH);
-		auto texels = reinterpret_cast<const uint32*>(source.data.get());
-		for(uint32 ty = ty0; ty < ty1; ty++)
-		{
-			for(uint32 tx = tx0; tx < tx1;)
-			{
-				if(texture.m_tileValid[ty * texture.m_tilesW + tx].load(std::memory_order_relaxed))
-				{
-					tx++;
-					continue;
-				}
-				uint32 end = tx + 1;
-				while((end < tx1) && !texture.m_tileValid[ty * texture.m_tilesW + end].load(std::memory_order_relaxed)) end++;
-				rows[ty].push_back(SPAN{texels, source.x, source.y, source.w, tx, end});
-				tx = end;
-			}
-		}
-	}
+	std::vector<std::vector<PIECE>> rows(tilesH);
+	// A texel and a source pixel are the same when they have the same GS memory address:
+	// page (y / page height) * pages per row + x / page width from the buffer's start, and
+	// the same place in that page. A texture wider than its buffer reaches the next page rows
+	// (Namco Museum: a 640 pixel picture in a 1024 wide texture), so does a transfer, and a
+	// picture sent as strips each to its own buffer address lies whole page rows further.
+	const auto& surface = texture.m_surface;
+	if(!texture.m_hasSurface || surface.nibbles) return;
+	uint32 pagesPerRow = std::max<uint32>(surface.pagesPerRow, 1);
+	const uint32 pageMask = (1u << GS_SURFACE::PAGE_SHIFT) - 1;
+	bool pageAligned = (key.tbp & pageMask) == 0;
+	uint32 bufferWidth = pagesPerRow << surface.pwShift;
+	uint32 found = 0;
 	for(uint32 ty = 0; ty < tilesH; ty++)
 	{
-		auto& spans = rows[ty];
-		if(spans.empty()) continue;
-		std::sort(spans.begin(), spans.end(), [](const SPAN& a, const SPAN& b) { return a.tx0 < b.tx0; });
-		for(uint32 r = 0; r < 8; r++)
+		uint32 v0 = ty * 8;
+		if(v0 + 8 > key.th) break;
+		for(uint32 tx = 0; tx < texture.m_tilesW; tx++)
 		{
-			uint32 v = ty * 8 + r;
-			uint32* row = texture.m_texels.data() + v * key.tw;
-			for(const auto& span : spans)
+			if(texture.m_tileValid[ty * texture.m_tilesW + tx].load(std::memory_order_relaxed)) continue;
+			uint32 u0 = tx * 8;
+			if(u0 + 8 > key.tw) break;
+			uint32 texturePage = (v0 >> surface.phShift) * pagesPerRow + (u0 >> surface.pwShift);
+			uint32 inX = u0 & surface.pwMask, inY = v0 & surface.phMask;
+			// The newest source holding it (a later transfer over an older one removed it)
+			for(auto source = m_pictureSources.rbegin(); source != m_pictureSources.rend(); ++source)
 			{
-				std::memcpy(row + span.tx0 * 8, span.texels + (v - span.sourceY) * span.sourceW + (span.tx0 * 8 - span.sourceX), (span.tx1 - span.tx0) * 8 * 4);
-			}
-		}
-		for(const auto& span : spans)
-		{
-			for(uint32 tx = span.tx0; tx < span.tx1; tx++)
-			{
-				texture.m_tileValid[ty * texture.m_tilesW + tx].store(1, std::memory_order_release);
-				m_decodedTiles++;
+				if((source->psm != key.tpsm) || (source->dbw != key.tbw)) continue;
+				int64 sourcePage = 0;
+				if(source->dbp == key.tbp)
+				{
+					sourcePage = texturePage;
+				}
+				else
+				{
+					if(!pageAligned || ((source->dbp & pageMask) != 0)) continue;
+					sourcePage = static_cast<int64>(texturePage) - ((static_cast<int64>(source->dbp) - static_cast<int64>(key.tbp)) >> GS_SURFACE::PAGE_SHIFT);
+					if(sourcePage < 0) continue;
+				}
+				if(!pageAligned && ((u0 + 8 > bufferWidth) || (source->x + source->w > bufferWidth))) continue;
+				// Pixels at that address: page row r, page column sourcePage - r * pages per row.
+				// The transfer wrote rows in order, so the last one (largest r) is what memory holds
+				bool hit = false;
+				int64 firstRow = source->y >> surface.phShift, lastRow = (source->y + source->h - 1) >> surface.phShift;
+				if((sourcePage < firstRow * pagesPerRow) || (sourcePage > lastRow * pagesPerRow + ((source->x + source->w - 1) >> surface.pwShift))) continue;
+				for(int64 r = std::min<int64>(sourcePage / pagesPerRow, lastRow); (r >= firstRow) && !hit; r--)
+				{
+					uint32 x = static_cast<uint32>((sourcePage - r * pagesPerRow) << surface.pwShift) + inX;
+					uint32 y = (static_cast<uint32>(r) << surface.phShift) + inY;
+					if((x < source->x) || (x + 8 > source->x + source->w) || (y < source->y) || (y + 8 > source->y + source->h)) continue;
+					uint32 stride = source->w * bytesPerTexel;
+					rows[ty].push_back(PIECE{tx, source->data.get() + (y - source->y) * stride + (x - source->x) * bytesPerTexel, stride});
+					hit = true;
+				}
+				if(hit) break;
+				// (an older source the newest one did not cover may still hold it)
 			}
 		}
 	}
+	uint32 ta0 = (key.texa & 0xFF) << 24;
+	uint32 ta1 = ((key.texa >> 8) & 0xFF) << 24;
+	bool aem = (key.texa >> 16) & 1;
+	struct RUN
+	{
+		PIECE piece;
+		uint32 tiles;
+	};
+	std::vector<RUN> runs;
+	for(uint32 ty = 0; ty < tilesH; ty++)
+	{
+		const auto& pieces = rows[ty];
+		if(pieces.empty()) continue;
+		// Tiles next to each other in the texture and in the same source: one run
+		runs.clear();
+		for(const auto& piece : pieces)
+		{
+			if(!runs.empty())
+			{
+				auto& run = runs.back();
+				if((run.piece.tx + run.tiles == piece.tx) && (run.piece.stride == piece.stride) &&
+				   (run.piece.data + run.tiles * 8 * bytesPerTexel == piece.data))
+				{
+					run.tiles++;
+					continue;
+				}
+			}
+			runs.push_back(RUN{piece, 1});
+		}
+		for(uint32 r = 0; r < 8; r++)
+		{
+			uint32* row = texture.m_texels.data() + (ty * 8 + r) * key.tw;
+			for(const auto& run : runs)
+			{
+				const uint8* data = run.piece.data + r * run.piece.stride;
+				uint32* out = row + run.piece.tx * 8;
+				if(texture16)
+					Convert16Span(data, out, run.tiles * 8, ta0, ta1, aem);
+				else
+					std::memcpy(out, data, run.tiles * 32);
+			}
+		}
+		for(const auto& piece : pieces)
+		{
+			texture.m_tileValid[ty * texture.m_tilesW + piece.tx].store(1, std::memory_order_release);
+			m_decodedTiles++;
+			if(texture16) g_sourceTiles16++;
+			else g_sourceTiles32++;
+		}
+		found += pieces.size();
+	}
+	(void)found;
 }
 
 CTextureCache::CTexture* CTextureCache::Get(const KEY& key)
@@ -711,7 +848,8 @@ void CTextureCache::CTexture::EnsureTexels()
 void CTextureCache::CTexture::DecodeAll()
 {
 	EnsureTexels();
-	if((m_key.tpsm == CGSHandler::PSMCT32) && !m_cache->m_pictureSources.empty()) m_cache->FillFromPictures(*this);
+	if(((m_key.tpsm == CGSHandler::PSMCT32) || (m_key.tpsm == CGSHandler::PSMCT16) || (m_key.tpsm == CGSHandler::PSMCT16S)) && !m_cache->m_pictureSources.empty())
+		m_cache->FillFromPictures(*this);
 	uint32 tilesH = m_tileCount / m_tilesW;
 	bool ct32Pages = m_hasSurface && ((m_key.tpsm == CGSHandler::PSMCT32) || (m_key.tpsm == CGSHandler::PSMCT32_UNK)) &&
 	                 ((m_key.tbp & ((1u << GS_SURFACE::PAGE_SHIFT) - 1)) == 0) && ((m_key.tw & 63) == 0) && ((m_key.th & 31) == 0) &&
@@ -764,7 +902,7 @@ uint32 CTextureCache::GetPictureBand(const CTexture& texture, std::vector<PICTUR
 	uint32 height = 0;
 	for(const auto& source : m_pictureSources)
 	{
-		if((source.dbp != key.tbp) || (source.dbw != key.tbw)) continue;
+		if((source.psm != key.tpsm) || (source.dbp != key.tbp) || (source.dbw != key.tbw)) continue;
 		if((source.y != 0) || (source.x + source.w > key.tw) || (source.h > key.th)) return 0;
 		if((height != 0) && (source.h != height)) return 0;
 		height = source.h;
@@ -796,6 +934,36 @@ void CTextureCache::CTexture::DecodeRows(uint32 v0, uint32 v1)
 	for(uint32 ty = v0 / 8; ty < ty1; ty++)
 	{
 		for(uint32 tx = 0; tx < m_tilesW; tx++)
+		{
+			if(!m_tileValid[ty * m_tilesW + tx].load(std::memory_order_acquire)) DecodeTile(tx, ty);
+		}
+	}
+}
+
+void CTextureCache::CTexture::DecodeRegion(uint32 u0, uint32 u1, uint32 v0, uint32 v1)
+{
+	EnsureTexels();
+	uint32 tilesH = m_tileCount / m_tilesW;
+	uint32 tx0 = std::min(u0 / 8, m_tilesW), tx1 = std::min((u1 + 7) / 8, m_tilesW);
+	uint32 ty0 = std::min(v0 / 8, tilesH), ty1 = std::min((v1 + 7) / 8, tilesH);
+	for(uint32 ty = ty0; ty < ty1; ty++)
+	{
+		// The region's tiles of this row all invalid: one span per texel row, as DecodeAll
+		bool wholeRow = m_hasSurface;
+		for(uint32 tx = tx0; wholeRow && (tx < tx1); tx++)
+		{
+			wholeRow = !m_tileValid[ty * m_tilesW + tx].load(std::memory_order_acquire);
+		}
+		if(wholeRow)
+		{
+			uint32 x0 = tx0 * 8, x1 = std::min(tx1 * 8, m_key.tw);
+			uint32 rowEnd = std::min((ty + 1) * 8, m_key.th);
+			for(uint32 v = ty * 8; v < rowEnd; v++) DecodeSpan(m_texels.data() + v * m_key.tw, x0, x1, v);
+			for(uint32 tx = tx0; tx < tx1; tx++) m_tileValid[ty * m_tilesW + tx].store(1, std::memory_order_release);
+			m_cache->m_decodedTiles += tx1 - tx0;
+			continue;
+		}
+		for(uint32 tx = tx0; tx < tx1; tx++)
 		{
 			if(!m_tileValid[ty * m_tilesW + tx].load(std::memory_order_acquire)) DecodeTile(tx, ty);
 		}

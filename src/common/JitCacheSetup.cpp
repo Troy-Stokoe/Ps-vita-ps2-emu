@@ -89,7 +89,7 @@ namespace
 		}
 #if defined(__arm__) && !defined(__aarch64__)
 		// Modes that change the generated code without changing the executable.
-		uint8 modes[15] = {Jitter::CCodeGen_AArch32::GetConservativeAllocation(), Jitter::CCodeGen_AArch32::GetChainedFrames(),
+		uint8 modes[16] = {Jitter::CCodeGen_AArch32::GetConservativeAllocation(), Jitter::CCodeGen_AArch32::GetChainedFrames(),
 		                  Jitter::CCodeGen_AArch32::GetGuestMemoryOps(), CBasicBlock::GetCheapExits(),
 		                  Jitter::CCodeGen_AArch32::GetPinnedFields(), CBasicBlock::GetFastRam(),
 		                  CBasicBlock::GetMemoryExceptionPoison(), static_cast<uint8>(CCOP_VU::g_macroFlagRuns ? 1 : 0),
@@ -98,7 +98,7 @@ namespace
 		                  Jitter::CCodeGen_AArch32::GetSplitCold(),
 		                  // EE block analysis decided at compile time (poll_loop_idle, poll_loop_calls): a cache made
 		                  // with other values held blocks compiled the other way, so switching them did nothing
-		                  static_cast<uint8>(CEeBasicBlock::g_pollLoopIdle ? 1 : 0), static_cast<uint8>(CEeBasicBlock::g_pollLoopCalls ? 1 : 0)};
+		                  static_cast<uint8>(CEeBasicBlock::g_pollLoopIdle ? 1 : 0), static_cast<uint8>(CEeBasicBlock::g_pollLoopCalls ? 1 : 0), static_cast<uint8>(CEeBasicBlock::g_pollLoopFlag ? 1 : 0)};
 		XXH3_64bits_update(state, modes, sizeof(modes));
 #endif
 		uint64 hash = XXH3_64bits_digest(state);
